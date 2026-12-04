@@ -260,7 +260,7 @@ class _Canonicalizer:
         cached = self._memo.get(node)
         if cached is not None:
             return cached
-        cyclic = self._cyclic_nodes()
+        cyclic = self.cyclic_nodes()
         stack = [node]
         while stack:
             current = stack[-1]
@@ -314,7 +314,7 @@ class _Canonicalizer:
         )
         return "[" + " ; ".join(parts) + "]"
 
-    def _cyclic_nodes(self) -> frozenset[BNode]:
+    def cyclic_nodes(self) -> frozenset[BNode]:
         """Return the blank nodes that lie on a blank-to-blank cycle (iterative Tarjan)."""
         if self._cyclic is not None:
             return self._cyclic
@@ -400,28 +400,59 @@ class _Canonicalizer:
         return _Value("iri", str(node), None, None)
 
 
+def _axiom_roots(graph: Graph, canon: _Canonicalizer) -> list[BNode]:
+    """Return the blank nodes that stand for anonymous axioms.
+
+    A blank subject that nothing refers to is a root. A component that named
+    statements cannot reach and that has no such root must contain a cycle (two
+    anonymous individuals that point at each other, say); each blank node on that
+    cycle becomes a root too, so its content is never hidden from review.
+    """
+    referenced: set[BNode] = set()
+    blank_subjects: set[BNode] = set()
+    anchors: list[BNode] = []
+    for s, _, o in graph:
+        if isinstance(o, BNode):
+            referenced.add(o)
+            if not isinstance(s, BNode):
+                anchors.append(o)
+        if isinstance(s, BNode):
+            blank_subjects.add(s)
+    roots = [node for node in blank_subjects if node not in referenced]
+    reached: set[BNode] = set()
+    pending = anchors + roots
+    while pending:
+        node = pending.pop()
+        if node in reached:
+            continue
+        reached.add(node)
+        pending.extend(o for o in graph.objects(node) if isinstance(o, BNode))
+    if len(reached) < len(blank_subjects):
+        cyclic = canon.cyclic_nodes()
+        roots.extend(node for node in blank_subjects - reached if node in cyclic)
+    return roots
+
+
+def axiom_statement(text: str) -> _Statement:
+    axiom_iri = AXIOM_IRI_PREFIX + hashlib.sha256(text.encode()).hexdigest()[:24]
+    return _Statement(axiom_iri, "", _Value("blank", text, None, None))
+
+
 def canonical_statements(graph: Graph) -> set[_Statement]:
     """Return the graph's statements with blank nodes replaced by their content.
 
     Statements about a blank node fold into the named statement that refers to
     it. A blank node no statement refers to (an ``owl:AllDisjointClasses``
-    axiom, for example) becomes one statement on a synthetic axiom IRI.
+    axiom, for example) becomes one statement on a synthetic axiom IRI, and so
+    does each cycle member of an anonymous component nothing named reaches.
     """
     canon = _Canonicalizer(graph)
     statements: set[_Statement] = set()
-    referenced: set[BNode] = set()
-    blank_subjects: set[BNode] = set()
     for s, p, o in graph:
-        if isinstance(o, BNode):
-            referenced.add(o)
-        if isinstance(s, BNode):
-            blank_subjects.add(s)
-            continue
-        statements.add(_Statement(str(s), str(p), canon.value(o)))
-    for root in blank_subjects - referenced:
-        text = canon.blank(root)
-        axiom_iri = AXIOM_IRI_PREFIX + hashlib.sha256(text.encode()).hexdigest()[:24]
-        statements.add(_Statement(axiom_iri, "", _Value("blank", text, None, None)))
+        if not isinstance(s, BNode):
+            statements.add(_Statement(str(s), str(p), canon.value(o)))
+    for root in _axiom_roots(graph, canon):
+        statements.add(axiom_statement(canon.blank(root)))
     return statements
 
 
