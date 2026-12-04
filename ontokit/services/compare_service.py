@@ -106,7 +106,8 @@ CHANGE_TYPE_ORDER: dict[str, int] = {
 
 # Anonymous structures nested deeper than this are cut; real OWL axioms stay far
 # below it. RDF lists render iteratively, so list length does not count as depth.
-_MAX_BLANK_DEPTH = 200
+# Child renderings longer than this collapse to a digest, bounding every rendering.
+_MAX_INLINE_BLANK = 256
 # Prefix for axioms whose root blank node no named entity references.
 AXIOM_IRI_PREFIX = "urn:ontokit:axiom:"
 
@@ -216,33 +217,130 @@ class ComparePage:
 
 
 class _Canonicalizer:
-    """Render each blank node as text that depends only on its content."""
+    """Render each blank node as text that depends only on its content.
+
+    Renderings are built bottom-up without recursion and cached per node, so shared
+    sub-structures render once and the work stays linear in the graph's size. A
+    child rendering longer than ``_MAX_INLINE_BLANK`` collapses to a digest, which
+    bounds every rendering however deep or wide the blank-node graph grows. Blank
+    nodes on a cycle (malformed OWL) render each other as ``[...]``; that rule
+    depends on graph structure alone, never on the path that reached a node.
+    """
 
     def __init__(self, graph: Graph) -> None:
         self._graph = graph
         self._memo: dict[BNode, str] = {}
+        self._lists: dict[BNode, list[Node] | None] = {}
+        self._cyclic: frozenset[BNode] | None = None
 
-    def blank(self, node: BNode, path: frozenset[BNode] = frozenset()) -> str:
+    def blank(self, node: BNode) -> str:
         cached = self._memo.get(node)
         if cached is not None:
             return cached
-        if node in path or len(path) >= _MAX_BLANK_DEPTH:
-            return "[...]"
-        inner = path | {node}
-        members = self._list_members(node)
+        cyclic = self._cyclic_nodes()
+        stack = [node]
+        while stack:
+            current = stack[-1]
+            if current in self._memo:
+                stack.pop()
+                continue
+            pending = [
+                child for child in self._children(current, cyclic) if child not in self._memo
+            ]
+            if pending:
+                stack.extend(pending)
+                continue
+            stack.pop()
+            self._memo[current] = self._compose(current, cyclic)
+        return self._memo[node]
+
+    def _objects(self, node: BNode) -> list[Node]:
+        if node not in self._lists:
+            self._lists[node] = self._list_members(node)
+        members = self._lists[node]
         if members is not None:
-            text = "(" + " ".join(self.term(member, inner) for member in members) + ")"
-            if not path:
-                self._memo[node] = text
-            return text
-        parts = sorted(
-            f"<{p}> {self.term(o, inner)}" for p, o in self._graph.predicate_objects(node)
-        )
-        text = "[" + " ; ".join(parts) + "]"
-        if not path:
-            # Only memoize from the root so a cycle cut never leaks into another rendering.
-            self._memo[node] = text
+            return members
+        return [o for _, o in self._graph.predicate_objects(node)]
+
+    def _children(self, node: BNode, cyclic: frozenset[BNode]) -> list[BNode]:
+        on_cycle = node in cyclic
+        return [
+            o
+            for o in self._objects(node)
+            if isinstance(o, BNode) and not (on_cycle and o in cyclic)
+        ]
+
+    def _child_text(self, node: BNode, value: Node, cyclic: frozenset[BNode]) -> str:
+        if not isinstance(value, BNode):
+            return self.term(value)
+        if node in cyclic and value in cyclic:
+            return "[...]"
+        text = self._memo[value]
+        if len(text) > _MAX_INLINE_BLANK:
+            return "_:h" + hashlib.sha256(text.encode("utf-8")).hexdigest()[:32]
         return text
+
+    def _compose(self, node: BNode, cyclic: frozenset[BNode]) -> str:
+        self._objects(node)
+        members = self._lists[node]
+        if members is not None:
+            return "(" + " ".join(self._child_text(node, m, cyclic) for m in members) + ")"
+        parts = sorted(
+            f"<{p}> {self._child_text(node, o, cyclic)}"
+            for p, o in self._graph.predicate_objects(node)
+        )
+        return "[" + " ; ".join(parts) + "]"
+
+    def _cyclic_nodes(self) -> frozenset[BNode]:
+        """Return the blank nodes that lie on a blank-to-blank cycle (iterative Tarjan)."""
+        if self._cyclic is not None:
+            return self._cyclic
+        graph = self._graph
+        successors: dict[BNode, list[BNode]] = defaultdict(list)
+        for s, _, o in graph:
+            if isinstance(s, BNode) and isinstance(o, BNode):
+                successors[s].append(o)
+        index: dict[BNode, int] = {}
+        low: dict[BNode, int] = {}
+        on_stack: set[BNode] = set()
+        stack: list[BNode] = []
+        cyclic: set[BNode] = set()
+        counter = 0
+        for root in list(successors):
+            if root in index:
+                continue
+            work: list[tuple[BNode, int]] = [(root, 0)]
+            while work:
+                node, position = work.pop()
+                if position == 0:
+                    index[node] = low[node] = counter
+                    counter += 1
+                    stack.append(node)
+                    on_stack.add(node)
+                children = successors.get(node, [])
+                if position < len(children):
+                    work.append((node, position + 1))
+                    child = children[position]
+                    if child not in index:
+                        work.append((child, 0))
+                    elif child in on_stack:
+                        low[node] = min(low[node], index[child])
+                    continue
+                if work:
+                    parent = work[-1][0]
+                    low[parent] = min(low[parent], low[node])
+                if low[node] == index[node]:
+                    component: list[BNode] = []
+                    while True:
+                        member = stack.pop()
+                        on_stack.discard(member)
+                        component.append(member)
+                        if member == node:
+                            break
+                    if len(component) > 1 or node in successors.get(node, []):
+                        cyclic.update(component)
+        self._cyclic = frozenset(cyclic)
+        return self._cyclic
 
     def _list_members(self, node: BNode) -> list[Node] | None:
         """Return the members of a well-formed RDF list, or None."""
@@ -262,9 +360,9 @@ class _Canonicalizer:
             current = rests[0]
         return members
 
-    def term(self, node: Node, path: frozenset[BNode] = frozenset()) -> str:
+    def term(self, node: Node) -> str:
         if isinstance(node, BNode):
-            return self.blank(node, path)
+            return self.blank(node)
         if isinstance(node, RDFLiteral):
             return node.n3()
         return f"<{node}>"
@@ -405,6 +503,54 @@ def _public(value: _Value | None) -> ChangeValue | None:
     return ChangeValue(value.kind, value.value, value.language, value.datatype)
 
 
+def _has_remote_context(value: object, *, in_context: bool = False) -> bool:
+    """Return True when a JSON-LD value names a context the parser would fetch."""
+    if isinstance(value, str):
+        return in_context
+    if isinstance(value, list):
+        return any(_has_remote_context(item, in_context=in_context) for item in value)
+    if isinstance(value, dict):
+        return (in_context and "@import" in value) or any(
+            _has_remote_context(item, in_context=key == "@context") for key, item in value.items()
+        )
+    return False
+
+
+def reject_remote_jsonld(content: bytes, rdf_format: str) -> None:
+    """Refuse JSON-LD whose ``@context`` names a URL.
+
+    rdflib fetches a remote context while parsing, so an uploaded or committed file
+    could make the server issue requests to any host. Raise ``ValueError`` instead.
+    """
+    if rdf_format != "json-ld":
+        return
+    try:
+        document = json.loads(content)
+        remote = _has_remote_context(document)
+    except (ValueError, RecursionError) as exc:
+        raise ValueError("The JSON-LD document could not be read") from exc
+    if remote:
+        raise ValueError("JSON-LD with a remote @context is not supported")
+
+
+def _single_order(entry: tuple[str, str, _Statement]) -> tuple[bool, int, str, str, str, str]:
+    """Order declarations first, by entity-type rank, then by content.
+
+    The first declaration of a new entity becomes its ``entity_added`` item, so the
+    order must not depend on set iteration or the process's hash seed.
+    """
+    direction, kind, statement = entry
+    rank = _ENTITY_TYPE_RANK.get(statement.obj.value, len(_ENTITY_TYPE_RANK))
+    return (
+        kind != "declaration",
+        rank,
+        statement.subject,
+        statement.predicate,
+        statement.obj.value,
+        direction,
+    )
+
+
 def compare_graphs(base: Graph, head: Graph, *, max_changes: int | None = None) -> CompareResult:
     """Compute every entity-level change from ``base`` to ``head``."""
     base_statements = canonical_statements(base)
@@ -478,7 +624,7 @@ def compare_graphs(base: Graph, head: Graph, *, max_changes: int | None = None) 
                 singles.append((direction, kind, statement))
 
     # Declarations first so dependent items can point at the entity item.
-    singles.sort(key=lambda entry: entry[1] != "declaration")
+    singles.sort(key=_single_order)
     for direction, kind, statement in singles:
         iri, value = statement.subject, statement.obj
         before = value if direction == "removed" else None
