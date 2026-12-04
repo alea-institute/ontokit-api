@@ -105,3 +105,13 @@ def test_missing_head_statement_is_an_error(graphs: tuple[Graph, Graph]) -> None
     added = next(i for i in items if i.change_type == "label_added")
     with pytest.raises(ApplyError):
         apply_accepted(base, base, [added])
+
+
+def test_removal_keeps_blank_nodes_shared_with_surviving_statements() -> None:
+    shared = ':B :shape _:shared .\n_:shared :value "kept" .\n'
+    base = _graph(PREFIXES + ":A :shape [ :inner _:shared ] .\n" + shared)
+    head = _graph(PREFIXES + shared)
+    items = compare_graphs(base, head).items
+    assert [i.change_type for i in items] == ["edge_removed"]
+    result = apply_accepted(base, head, items)
+    assert canonical_statements(result) == canonical_statements(head)

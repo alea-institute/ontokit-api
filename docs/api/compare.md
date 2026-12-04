@@ -116,7 +116,7 @@ The server starts from the base commit and applies every `accepted` change, remo
 | 403 | The caller is below editor. |
 | 409 | `base` or `head` moved since `base_sha` and `head_sha`, or an accepted change no longer matches the head. |
 | 422 | No accepted changes; `base` is not a branch; the project is not stored as Turtle; or an accepted change depends on an `entity_added` that is not accepted (`detail.missing_entity_changes` lists those IDs). |
-| 503 | The review branch could not be created. If opening the pull request fails, the branch is removed and that error is returned. |
+| 503 | The review branch could not be created. If opening the pull request fails before its record is saved, the branch is removed and that error is returned. If the record was saved and a later step failed, the branch stays and the response is 201 with that pull request. |
 
 ## Draft intake
 

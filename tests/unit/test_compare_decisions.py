@@ -419,11 +419,25 @@ class TestApplyRoute:
         assert client.post(APPLY, json=_target(listing)).status_code == 409
         pull_requests.assert_not_awaited()
 
-    def test_pull_request_failure_removes_the_branch(
+    @pytest.mark.parametrize(
+        ("saved", "code", "branch_kept"),
+        [
+            # No PR row was saved: the review branch goes.
+            (AsyncMock(return_value=None), 403, False),
+            # The row committed before a later step failed: keep its branch.
+            (AsyncMock(return_value=MagicMock(pr_number=12, id=UUID(int=7))), 201, True),
+            # The check itself failed: keep the branch, report the original error.
+            (AsyncMock(side_effect=RuntimeError("db down")), 403, True),
+        ],
+    )
+    def test_pull_request_failure_cleans_up_only_unsaved_branches(
         self,
         authed_client: tuple[TestClient, AsyncMock],
         git: BareGitRepositoryService,
         pull_requests: AsyncMock,
+        saved: AsyncMock,
+        code: int,
+        branch_kept: bool,
     ) -> None:
         from fastapi import HTTPException
 
@@ -435,8 +449,13 @@ class TestApplyRoute:
             listing,
             [{"change_id": _item(listing, "es")["change_id"], "decision": "accepted"}],
         )
-        assert client.post(APPLY, json=_target(listing)).status_code == 403
-        assert [b.name for b in git.list_branches(PROJECT_ID)] == ["draft", "main"]
+        with patch("ontokit.api.routes.compare._persisted_pull_request", saved):
+            response = client.post(APPLY, json=_target(listing))
+        assert response.status_code == code, response.text
+        branches = [b.name for b in git.list_branches(PROJECT_ID)]
+        assert (len(branches) == 3) is branch_kept
+        if code == 201:
+            assert response.json()["pull_request_number"] == 12
 
 
 NEW_ENTITY_DRAFT = ORIGINAL + b':Lease a owl:Class ; rdfs:label "Lease"@en .\n'

@@ -12,11 +12,13 @@ from uuid import UUID, uuid4
 from fastapi import APIRouter, Depends, HTTPException, Query, status
 from pydantic import StringConstraints
 from rdflib import Graph
+from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from ontokit.core.auth import CurrentUser, OptionalUser, RequiredUser
 from ontokit.core.database import get_db
 from ontokit.git import GitRepositoryService, get_git_service, serialize_deterministic
+from ontokit.models.pull_request import PullRequest
 from ontokit.schemas.compare import (
     ApplyRequest,
     ApplyResponse,
@@ -502,10 +504,30 @@ async def apply_accepted_changes(
             ),
             user,
         )
-    except Exception:
+    except Exception as failure:
         await db.rollback()
-        await _drop_branch(git, project_id, branch)
-        raise
+        try:
+            persisted = await _persisted_pull_request(db, project_id, branch)
+        except Exception:
+            # Unknown state: an orphaned branch is harmless, a PR without one is not.
+            logger.exception("Could not check for a saved pull request on %s", branch)
+            raise failure from None
+        if persisted is None:
+            await _drop_branch(git, project_id, branch)
+            raise
+        # The PR row committed before a later step failed; it needs its branch.
+        logger.exception(
+            "Pull request #%s for review branch %s was saved but not finalized",
+            persisted.pr_number,
+            branch,
+        )
+        return ApplyResponse(
+            branch=branch,
+            commit_sha=commit.hash,
+            applied=count,
+            pull_request_number=persisted.pr_number,
+            pull_request_id=str(persisted.id),
+        )
 
     return ApplyResponse(
         branch=branch,
@@ -514,6 +536,18 @@ async def apply_accepted_changes(
         pull_request_number=pull_request.pr_number,
         pull_request_id=str(pull_request.id),
     )
+
+
+async def _persisted_pull_request(
+    db: AsyncSession, project_id: UUID, branch: str
+) -> PullRequest | None:
+    """Return the saved PR whose source is the review branch, or None."""
+    saved: PullRequest | None = await db.scalar(
+        select(PullRequest).where(
+            PullRequest.project_id == project_id, PullRequest.source_branch == branch
+        )
+    )
+    return saved
 
 
 async def _drop_branch(git: GitRepositoryService, project_id: UUID, branch: str) -> None:

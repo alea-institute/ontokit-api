@@ -870,16 +870,29 @@ def _closure(graph: Graph, node: Node) -> list[_Triple]:
     return found
 
 
+def _prune(graph: Graph, node: Node) -> None:
+    """Delete blank nodes reachable from ``node`` that nothing references any more.
+
+    A blank node that another statement still points at survives, with its
+    descendants, so removing one expression never empties a shared one.
+    """
+    pending = [node]
+    while pending:
+        current = pending.pop()
+        if not isinstance(current, BNode) or any(True for _ in graph.subjects(None, current)):
+            continue
+        for p, o in list(graph.predicate_objects(current)):
+            graph.remove((current, p, o))
+            pending.append(o)
+
+
 def _remove(graph: Graph, triple: _Triple) -> None:
     s, p, o = triple
     if p == RDF.nil and o == RDF.nil:  # An anonymous axiom root.
-        for t in _closure(graph, s):
-            graph.remove(t)
+        _prune(graph, s)
         return
     graph.remove(triple)
-    if isinstance(o, BNode) and not any(True for _ in graph.subjects(None, o)):
-        for t in _closure(graph, o):
-            graph.remove(t)
+    _prune(graph, o)
 
 
 def _copy(source: Graph, target: Graph, triple: _Triple) -> None:
