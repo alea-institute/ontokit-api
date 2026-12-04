@@ -529,3 +529,17 @@ class TestRemoteJsonLdContext:
     def test_refuses_unreadable_json(self) -> None:
         with pytest.raises(ValueError, match="could not be read"):
             reject_remote_jsonld(b"[" * 100_000, "json-ld")
+
+
+def test_unanchored_cyclic_blank_components_are_reported() -> None:
+    text = (
+        PREFIXES
+        + '_:a a owl:NamedIndividual ; rdfs:label "A"@en ; :knows _:b .\n'
+        + '_:b a owl:NamedIndividual ; rdfs:label "B"@en ; :knows _:a .\n'
+    )
+    first = compare_graphs(Graph(), Graph().parse(data=text, format="turtle"))
+    again = compare_graphs(Graph(), Graph().parse(data=text, format="turtle"))
+    assert [i.change_type for i in first.items] == ["axiom_added", "axiom_added"]
+    values = sorted(i.after.value for i in first.items)  # type: ignore[union-attr]
+    assert any('"A"@en' in v for v in values) and any('"B"@en' in v for v in values)
+    assert [i.change_id for i in first.items] == [i.change_id for i in again.items]
