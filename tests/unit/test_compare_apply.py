@@ -115,3 +115,39 @@ def test_removal_keeps_blank_nodes_shared_with_surviving_statements() -> None:
     assert [i.change_type for i in items] == ["edge_removed"]
     result = apply_accepted(base, head, items)
     assert canonical_statements(result) == canonical_statements(head)
+
+
+CYCLE = (
+    PREFIXES
+    + '_:a a owl:NamedIndividual ; rdfs:label "A"@en ; :knows _:b .\n'
+    + '_:b a owl:NamedIndividual ; rdfs:label "B"@en ; :knows _:a .\n'
+)
+
+
+def test_unanchored_cycle_is_added_and_removed_whole() -> None:
+    empty, cycle = _graph(PREFIXES), _graph(CYCLE)
+    added = compare_graphs(empty, cycle).items
+    assert [i.change_type for i in added] == ["axiom_added", "axiom_added"]
+    result = apply_accepted(empty, cycle, added)
+    assert canonical_statements(result) == canonical_statements(cycle)
+    assert len(result) == len(cycle)
+
+    removed = compare_graphs(cycle, empty).items
+    assert canonical_statements(apply_accepted(cycle, empty, removed)) == set()
+
+
+def test_removing_one_cycle_member_keeps_the_other() -> None:
+    cycle = _graph(CYCLE)
+    removed = compare_graphs(cycle, _graph(PREFIXES)).items
+    first = next(i for i in removed if '"A"@en' in i.before.value)  # type: ignore[union-attr]
+    result = apply_accepted(cycle, _graph(PREFIXES), [first])
+    labels = {str(o) for o in result.objects(None, None) if str(o) in {"A", "B"}}
+    assert labels == {"B"}
+
+
+def test_head_blank_node_shared_by_two_additions_is_copied_once() -> None:
+    shared = ':A :shape _:s .\n:B :shape _:s .\n_:s :value "x" .\n'
+    base, head = _graph(PREFIXES), _graph(PREFIXES + shared)
+    result = apply_accepted(base, head, compare_graphs(base, head).items)
+    assert canonical_statements(result) == canonical_statements(head)
+    assert len(result) == len(head)

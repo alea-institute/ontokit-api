@@ -863,25 +863,14 @@ class ApplyError(ValueError):
 _Triple = tuple[Node, Node, Node]
 
 
-def _index(graph: Graph) -> dict[_Statement, list[_Triple]]:
+def _index(graph: Graph, canon: _Canonicalizer) -> dict[_Statement, list[_Triple]]:
     """Map each canonical statement to the triples (or axiom roots) that carry it."""
-    canon = _Canonicalizer(graph)
     index: dict[_Statement, list[_Triple]] = defaultdict(list)
-    referenced: set[BNode] = set()
-    blank_subjects: set[BNode] = set()
     for s, p, o in graph:
-        if isinstance(o, BNode):
-            referenced.add(o)
-        if isinstance(s, BNode):
-            blank_subjects.add(s)
-            continue
-        index[_Statement(str(s), str(p), canon.value(o))].append((s, p, o))
-    for root in blank_subjects - referenced:
-        text = canon.blank(root)
-        axiom_iri = AXIOM_IRI_PREFIX + hashlib.sha256(text.encode()).hexdigest()[:24]
-        index[_Statement(axiom_iri, "", _Value("blank", text, None, None))].append(
-            (root, RDF.nil, RDF.nil)
-        )
+        if not isinstance(s, BNode):
+            index[_Statement(str(s), str(p), canon.value(o))].append((s, p, o))
+    for root in _axiom_roots(graph, canon):
+        index[axiom_statement(canon.blank(root))].append((root, RDF.nil, RDF.nil))
     return index
 
 
@@ -901,34 +890,46 @@ def _closure(graph: Graph, node: Node) -> list[_Triple]:
     return found
 
 
-def _prune(graph: Graph, node: Node) -> None:
+def _prune(graph: Graph, node: Node, keep: frozenset[BNode]) -> None:
     """Delete blank nodes reachable from ``node`` that nothing references any more.
 
     A blank node that another statement still points at survives, with its
-    descendants, so removing one expression never empties a shared one.
+    descendants, so removing one expression never empties a shared one. Nodes in
+    ``keep`` are axioms of their own and are removed only through their own item.
     """
     pending = [node]
     while pending:
         current = pending.pop()
-        if not isinstance(current, BNode) or any(True for _ in graph.subjects(None, current)):
+        if (
+            not isinstance(current, BNode)
+            or current in keep
+            or any(True for _ in graph.subjects(None, current))
+        ):
             continue
         for p, o in list(graph.predicate_objects(current)):
             graph.remove((current, p, o))
             pending.append(o)
 
 
-def _remove(graph: Graph, triple: _Triple) -> None:
+def _remove(graph: Graph, triple: _Triple, keep: frozenset[BNode]) -> None:
     s, p, o = triple
     if p == RDF.nil and o == RDF.nil:  # An anonymous axiom root.
-        _prune(graph, s)
+        # Remove the root's own statements, then whatever only it held up. A root
+        # on a cycle may still be referenced, so it is not pruned like the rest.
+        for rp, ro in list(graph.predicate_objects(s)):
+            graph.remove((s, rp, ro))
+            _prune(graph, ro, keep)
         return
     graph.remove(triple)
-    _prune(graph, o)
+    _prune(graph, o, keep)
 
 
-def _copy(source: Graph, target: Graph, triple: _Triple) -> None:
-    """Copy a statement and its blank-node closure with fresh blank nodes."""
-    fresh: dict[BNode, BNode] = {}
+def _copy(source: Graph, target: Graph, triple: _Triple, fresh: dict[BNode, BNode]) -> None:
+    """Copy a statement and its blank-node closure with fresh blank nodes.
+
+    ``fresh`` spans one apply, so a head blank node that several accepted
+    statements share maps to one new node and is copied once.
+    """
 
     def mapped(node: Node) -> Node:
         if isinstance(node, BNode):
@@ -974,19 +975,23 @@ def apply_accepted(base: Graph, head: Graph, accepted: Sequence[CompareItem]) ->
         result.bind(prefix, namespace, override=True)
     for triple in base:
         result.add(triple)
-    base_index = _index(base)
-    head_index = _index(head)
+    base_canon = _Canonicalizer(base)
+    base_index = _index(base, base_canon)
+    head_index = _index(head, _Canonicalizer(head))
+    # Cycle members of unanchored anonymous components are separate axiom items.
+    keep = frozenset(_axiom_roots(base, base_canon)) & base_canon.cyclic_nodes()
 
     for item in accepted:
         if item.change_type == "entity_removed":
             subject = URIRef(item.entity.iri)
             for p, o in list(result.predicate_objects(subject)):
-                _remove(result, (subject, p, o))
+                _remove(result, (subject, p, o), keep)
             continue
         if item.before is not None:
             for triple in base_index.get(_statement(item, item.before), []):
-                _remove(result, triple)
+                _remove(result, triple, keep)
 
+    fresh: dict[BNode, BNode] = {}
     for item in accepted:
         edited = item.decision.edited_value if item.decision else None
         if edited is not None:
@@ -998,5 +1003,5 @@ def apply_accepted(base: Graph, head: Graph, accepted: Sequence[CompareItem]) ->
         carriers = head_index.get(_statement(item, item.after))
         if not carriers:
             raise ApplyError(f"Change {item.change_id} is not in the head graph")
-        _copy(head, result, carriers[0])
+        _copy(head, result, carriers[0], fresh)
     return result
