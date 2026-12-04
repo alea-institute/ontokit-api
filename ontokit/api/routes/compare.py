@@ -52,6 +52,7 @@ from ontokit.services.compare_service import (
     compare_cache,
     compare_graphs,
     page_items,
+    reject_remote_jsonld,
 )
 from ontokit.services.compare_service import (
     CompareItem as CompareItemData,
@@ -87,6 +88,7 @@ def _parse(content: bytes, filename: str) -> Graph:
     rdf_format = FORMAT_MAP.get(ext)
     if rdf_format is None:
         raise ValueError(f"Unsupported file format: {ext}")
+    reject_remote_jsonld(content, rdf_format)
     graph = Graph()
     graph.parse(data=content, format=rdf_format)
     return graph

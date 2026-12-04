@@ -229,7 +229,7 @@ class TestRecordAndPurge:
         ]
         assert {r.source for r in rows} == {"draft_intake"}
 
-    async def test_anonymous_axioms_are_not_recorded(self, session: Session) -> None:
+    async def test_anonymous_axioms_are_recorded_and_tagged(self, session: Session) -> None:
         head = _graph(
             PREFIXES
             + ":A a owl:Class . :B a owl:Class .\n"
@@ -238,8 +238,14 @@ class TestRecordAndPurge:
         base = _graph(PREFIXES + ":A a owl:Class . :B a owl:Class .\n")
         items = compare_graphs(base, head).items
         assert [i.change_type for i in items] == ["axiom_added"]
-        await _record(session, items)
-        assert list(session.scalars(select(AIProposedStatement))) == []
+        batch = await _record(session, items)
+        (row,) = session.scalars(select(AIProposedStatement))
+        assert (row.action, row.subject, row.object_kind) == ("add", items[0].entity.iri, "blank")
+
+        tagged = await StatementOriginService(_async(session)).tag(
+            PROJECT_ID, compare_graphs(base, head)
+        )
+        assert [(i.origin, i.batch_id) for i in tagged] == [("ai", str(batch))]
 
     async def test_purge_uses_the_callers_transaction(self) -> None:
         db = AsyncMock(spec=AsyncSession)

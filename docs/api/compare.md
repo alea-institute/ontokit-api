@@ -124,7 +124,7 @@ The server starts from the base commit and applies every `accepted` change, remo
 
 | Field | Required | Notes |
 |---|---|---|
-| `file` | yes | Turtle, RDF/XML, OWL/XML (`.owl`, `.rdf`, `.xml`, `.owx`), N3, N-Triples, or JSON-LD. Same size limit as project import. |
+| `file` | yes | Turtle, RDF/XML (`.owl`, `.rdf`, `.xml`), N3, N-Triples, or JSON-LD. OWL/XML (`.owx`, or an `Ontology` root element) and JSON-LD with a remote `@context` answer 422. Same size limit as project import. |
 | `name` | no | Short label for the branch name. At most 80 characters. |
 | `base` | no | Branch to draft from; default branch if omitted. |
 | `model` | no | Name of the model that produced the draft, stored with each proposal. |

@@ -2,10 +2,12 @@
 
 from __future__ import annotations
 
+import subprocess
+import sys
 import time
 
 import pytest
-from rdflib import Graph, Literal, Namespace, URIRef
+from rdflib import BNode, Graph, Literal, Namespace, URIRef
 from rdflib.namespace import OWL, RDF, RDFS, SKOS
 
 from ontokit.services.compare_service import (
@@ -21,6 +23,7 @@ from ontokit.services.compare_service import (
     canonical_statements,
     compare_graphs,
     page_items,
+    reject_remote_jsonld,
 )
 
 EX = Namespace("http://example.org/onto#")
@@ -413,3 +416,116 @@ class TestScale:
         assert page.total == 20_000
         assert len(page.items) == 500
         assert page_seconds < 1.0, f"page took {page_seconds:.3f}s"
+
+
+def _diamond_chain(depth: int, *, loop: bool) -> Graph:
+    """A blank-node chain where each level points twice at the next: 2**depth paths."""
+    graph = Graph()
+    nodes = [BNode() for _ in range(depth)]
+    graph.add((EX.Contract, RDF.type, OWL.Class))
+    graph.add((EX.Contract, EX.shape, nodes[0]))
+    for upper, lower in zip(nodes, nodes[1:], strict=False):
+        graph.add((upper, EX.left, lower))
+        graph.add((upper, EX.right, lower))
+    graph.add((nodes[-1], EX.value, Literal("leaf")))
+    if loop:
+        graph.add((nodes[-1], EX.self, nodes[-1]))
+    return graph
+
+
+class TestHostileBlankNodes:
+    @pytest.mark.parametrize("loop", [False, True])
+    def test_shared_blank_nodes_render_in_linear_time(self, loop: bool) -> None:
+        started = time.perf_counter()
+        statements = canonical_statements(_diamond_chain(60, loop=loop))
+        assert time.perf_counter() - started < 1.0
+        assert max(len(statement.obj.value) for statement in statements) < 2_000
+
+    def test_deep_nesting_does_not_exhaust_the_stack(self) -> None:
+        graph = Graph()
+        node = BNode()
+        graph.add((EX.Contract, EX.shape, node))
+        for _ in range(5_000):
+            child = BNode()
+            graph.add((node, EX.inner, child))
+            node = child
+        graph.add((node, EX.value, Literal("leaf")))
+        (statement,) = canonical_statements(graph)
+        assert len(statement.obj.value) < 2_000
+
+    def test_digest_tracks_deep_content(self) -> None:
+        def chain(leaf: str) -> str:
+            graph = _diamond_chain(30, loop=False)
+            graph.set((next(iter(graph.subjects(EX.value, None))), EX.value, Literal(leaf)))
+            (shape,) = (st for st in canonical_statements(graph) if st.predicate == str(EX.shape))
+            return shape.obj.value
+
+        assert chain("a") == chain("a")
+        assert chain("a") != chain("b")
+
+    def test_cycles_render_the_same_from_every_entry(self) -> None:
+        def cyclic() -> Graph:
+            graph = Graph()
+            first, second = BNode(), BNode()
+            graph.add((EX.Contract, EX.shape, first))
+            graph.add((first, EX.next, second))
+            graph.add((second, EX.next, first))
+            graph.add((second, EX.value, Literal("x")))
+            return graph
+
+        assert canonical_statements(cyclic()) == canonical_statements(cyclic())
+
+
+_MULTI_TYPED = (
+    PREFIXES
+    + """
+:Pun a owl:Class , owl:NamedIndividual , owl:ObjectProperty ; rdfs:label "Pun"@en .
+"""
+)
+
+_CHANGE_IDS = """
+import json, sys
+from rdflib import Graph
+from ontokit.services.compare_service import compare_graphs
+head = Graph().parse(data=sys.stdin.read(), format="turtle")
+result = compare_graphs(Graph(), head)
+print(json.dumps(sorted((i.change_type, i.change_id) for i in result.items)))
+"""
+
+
+def test_multi_typed_entity_ids_ignore_the_hash_seed() -> None:
+    outputs = {
+        subprocess.run(
+            [sys.executable, "-c", _CHANGE_IDS],
+            input=_MULTI_TYPED,
+            capture_output=True,
+            text=True,
+            check=True,
+            env={"PYTHONHASHSEED": seed, "PATH": ""},
+        ).stdout
+        for seed in ("1", "2", "3", "4", "5")
+    }
+    assert len(outputs) == 1
+    assert '"entity_added"' in outputs.pop()
+
+
+class TestRemoteJsonLdContext:
+    @pytest.mark.parametrize(
+        "document",
+        [
+            b'{"@context": "http://internal.invalid/ctx.jsonld", "@id": "x"}',
+            b'{"@context": ["http://internal.invalid/a"], "@id": "x"}',
+            b'{"@graph": [{"@context": {"@import": "http://internal.invalid/b"}}]}',
+        ],
+    )
+    def test_refuses_remote_context(self, document: bytes) -> None:
+        with pytest.raises(ValueError, match="remote @context"):
+            reject_remote_jsonld(document, "json-ld")
+
+    def test_allows_inline_context_and_other_formats(self) -> None:
+        reject_remote_jsonld(b'{"@context": {"ex": "http://example.org/"}}', "json-ld")
+        reject_remote_jsonld(b"not json at all", "turtle")
+
+    def test_refuses_unreadable_json(self) -> None:
+        with pytest.raises(ValueError, match="could not be read"):
+            reject_remote_jsonld(b"[" * 100_000, "json-ld")
