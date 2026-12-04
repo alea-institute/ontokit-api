@@ -11,7 +11,7 @@ import pytest
 from fastapi.testclient import TestClient
 from rdflib import Graph
 
-from ontokit.api.routes.drafts import get_git
+from ontokit.api.routes.drafts import _is_owl_xml, _parse_upload, get_git
 from ontokit.git.bare_repository import BareGitRepositoryService
 from ontokit.main import app
 from ontokit.services.compare_service import compare_cache
@@ -89,6 +89,19 @@ def record() -> Iterator[AsyncMock]:
     ):
         cls.return_value.record = recorder
         yield recorder
+
+
+OWL_XML = b"""<?xml version="1.0"?>
+<Ontology xmlns="http://www.w3.org/2002/07/owl#" ontologyIRI="http://example.org/onto">
+  <Declaration><Class IRI="http://example.org/onto#Lease"/></Declaration>
+</Ontology>
+"""
+RDF_XML_TYPED_ROOT = b"""<?xml version="1.0"?>
+<owl:Ontology xmlns:owl="http://www.w3.org/2002/07/owl#"
+    xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#"
+    rdf:about="http://example.org/onto"/>
+"""
+REMOTE_JSONLD = b'{"@context": "http://internal.invalid/ctx", "@id": "http://example.org/x"}'
 
 
 def _post(client: TestClient, content: bytes, filename: str, **form: str):  # type: ignore[no-untyped-def]
@@ -169,6 +182,9 @@ class TestDraftIntake:
             (b"not turtle at all {", "bad.ttl", 422),
             (b"", "empty.ttl", 422),
             (b"x", "draft.pdf", 422),
+            (OWL_XML, "draft.owl", 422),
+            (OWL_XML, "draft.owx", 422),
+            (REMOTE_JSONLD, "draft.jsonld", 422),
         ],
     )
     def test_rejects_unreadable_files(
@@ -250,3 +266,18 @@ class TestDraftIntake:
 def test_requires_authentication(client: TestClient) -> None:
     response = client.post(URL, files={"file": ("d.ttl", ORIGINAL)})
     assert response.status_code == 401
+
+
+class TestUploadFormats:
+    def test_owl_xml_is_detected_and_typed_rdf_xml_is_not(self) -> None:
+        assert _is_owl_xml(OWL_XML)
+        assert not _is_owl_xml(RDF_XML_TYPED_ROOT)
+        assert not _is_owl_xml(b"<not xml")
+
+    def test_owl_xml_and_remote_context_fail_before_parsing(self) -> None:
+        with patch("ontokit.api.routes.drafts.Graph.parse") as parse:
+            with pytest.raises(ValueError, match="OWL/XML"):
+                _parse_upload(OWL_XML, "draft.owl")
+            with pytest.raises(ValueError, match="remote @context"):
+                _parse_upload(REMOTE_JSONLD, "draft.jsonld")
+        parse.assert_not_called()

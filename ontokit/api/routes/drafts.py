@@ -6,6 +6,7 @@ import asyncio
 import logging
 import os
 import re
+import xml.parsers.expat
 from typing import Annotated, Any
 from urllib.parse import quote
 from uuid import UUID, uuid4
@@ -28,6 +29,7 @@ from ontokit.services.compare_service import (
     CompareTooLarge,
     compare_cache,
     compare_graphs,
+    reject_remote_jsonld,
 )
 from ontokit.services.llm.rate_limiter import FAIL_OPEN_EVENT, check_rate_limit
 from ontokit.services.ontology import FORMAT_MAP
@@ -63,11 +65,45 @@ def _slug(name: str | None) -> str:
     return slug or "ai"
 
 
+# OWL/XML is not RDF; rdflib would read it as RDF/XML and invent statements.
+_DRAFT_FORMATS = {ext: fmt for ext, fmt in FORMAT_MAP.items() if ext != ".owx"}
+_OWL_ONTOLOGY = "http://www.w3.org/2002/07/owl# Ontology"
+_RDF_NS = "http://www.w3.org/1999/02/22-rdf-syntax-ns#"
+
+
+class _RootFound(Exception):
+    def __init__(self, name: str, attributes: dict[str, str]) -> None:
+        super().__init__(name)
+        self.name = name
+        self.attributes = attributes
+
+
+def _is_owl_xml(content: bytes) -> bool:
+    """Return True when the document's root is an OWL/XML ``Ontology`` element."""
+    parser = xml.parsers.expat.ParserCreate(namespace_separator=" ")
+
+    def start(name: str, attributes: dict[str, str]) -> None:
+        raise _RootFound(name, attributes)
+
+    parser.StartElementHandler = start
+    try:
+        parser.Parse(content, True)
+    except _RootFound as root:
+        rdf_node = any(key.startswith(_RDF_NS) for key in root.attributes)
+        return root.name == _OWL_ONTOLOGY and not rdf_node
+    except xml.parsers.expat.ExpatError:
+        return False
+    return False
+
+
 def _parse_upload(content: bytes, filename: str) -> Graph:
     ext = "." + filename.rsplit(".", 1)[-1].lower() if "." in filename else ""
-    rdf_format = FORMAT_MAP.get(ext)
+    rdf_format = _DRAFT_FORMATS.get(ext)
     if rdf_format is None:
         raise ValueError(f"Unsupported file format: {ext or 'none'}")
+    if rdf_format == "xml" and _is_owl_xml(content):
+        raise ValueError("OWL/XML is not supported; upload RDF/XML or Turtle")
+    reject_remote_jsonld(content, rdf_format)
     graph = Graph()
     graph.parse(data=content, format=rdf_format)
     if len(graph) == 0:

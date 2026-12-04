@@ -31,7 +31,6 @@ from ontokit.models.ai_proposed_statement import AIProposedStatement
 from ontokit.models.translation import TranslationRecord
 from ontokit.services.ai_origin_service import AIOriginService
 from ontokit.services.compare_service import (
-    AXIOM_IRI_PREFIX,
     CompareItem,
     CompareResult,
     apply_origins,
@@ -42,9 +41,7 @@ _Slot = tuple[str, str, str | None]
 
 
 def _item_statement(item: CompareItem) -> tuple[str, str] | None:
-    """Return the item's (action, statement hash), or None for anonymous axioms."""
-    if item.entity.iri.startswith(AXIOM_IRI_PREFIX):
-        return None
+    """Return the item's (action, statement hash), or None when it carries no value."""
     action, value = ("add", item.after) if item.after is not None else ("remove", item.before)
     if value is None:
         return None
@@ -71,9 +68,7 @@ class StatementOriginService:
         items = result.items
         if not items:
             return items
-        subjects = sorted(
-            {i.entity.iri for i in items if not i.entity.iri.startswith(AXIOM_IRI_PREFIX)}
-        )
+        subjects = sorted({i.entity.iri for i in items})
 
         exact: dict[tuple[str, str], AIProposedStatement] = {}
         slots: dict[_Slot, AIProposedStatement] = {}
@@ -161,13 +156,11 @@ class StatementOriginService:
         """Write one ledger row per statement the items add or remove.
 
         A ``*_changed`` item records both the removed and the added value.
-        Anonymous axioms are skipped: their identity is a hash of their content,
-        which the compare items already carry.
+        Anonymous axioms are recorded under their content-derived IRI, so a
+        proposed axiom reads ``ai`` while its exact content survives.
         """
         rows: list[AIProposedStatement] = []
         for item in items:
-            if item.entity.iri.startswith(AXIOM_IRI_PREFIX):
-                continue
             for action, value in (("remove", item.before), ("add", item.after)):
                 if value is None:
                     continue
