@@ -63,7 +63,9 @@ Experts must review an AI-enriched ontology draft against the original quickly: 
   - Anonymous axioms were left out of the statement-origin ledger, so they never read as `ai`.
   - Apply deleted blank nodes still shared with surviving statements.
   - Apply could delete the branch of a pull request whose record was already saved.
-- **Tests** (`pytest tests/unit -q --no-cov`, exit 0 on each branch): Unit 1 4,370 passed; Unit 2 4,381; Unit 3 4,401; Unit 4 4,410; Unit 5 4,425. Each run had 1 skip.
+  - An anonymous component with a cycle and no named statement pointing at it was missing from the comparison. Each blank node on that cycle is now an axiom item, and apply handles them.
+  - Apply copied a head blank node once per accepted statement that shared it. It now copies the node once.
+- **Tests** (`pytest tests/unit -q --no-cov`, exit 0 on each branch): Unit 1 4,371 passed; Unit 2 4,381; Unit 3 4,401; Unit 4 4,410; Unit 5 4,429. The counts for Units 2 to 4 predate the last fix merged into them; CI ran the full suite on each final head. Each run had 1 skip.
 - **Gates on every branch.** `ruff check ontokit/ tests/` passed. `ruff format --check` passed on the changed files. `bash scripts/typecheck.sh` found no issues, and `uv run pyright ontokit/` reported 0 errors.
 - **PostgreSQL.** Tested on a local PostgreSQL 16:
   - Both new migrations (`c0m1p2a3r4e5`, `d1e2c3i4s5n6`) went up, down, and up again.
@@ -81,3 +83,4 @@ Experts must review an AI-enriched ontology draft against the original quickly: 
   - An exact origin match is not scoped to a branch.
   - `language` (35 characters) and `subject` (2,000 characters) column limits can fail an intake with 503.
   - The draft cache entry assumes an exact round trip.
+  - Accepting only some cycle members of an anonymous component is approximate: the survivors' renderings change, so a recompare shows them as changed.
