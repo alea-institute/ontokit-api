@@ -2,13 +2,30 @@
 
 from __future__ import annotations
 
-from rdflib import Graph, Namespace
+from rdflib import BNode, Graph, Namespace, URIRef
 from rdflib import Literal as RDFLiteral
 from rdflib.namespace import OWL, RDF, RDFS, SKOS
+from rdflib.term import Node
 
 from ontokit.services.embedding_text_builder import _local_name, build_embedding_text
 
 EX = Namespace("http://example.org/ontology#")
+
+
+def _assert_embedding_text_for_both_orders(
+    triples: list[tuple[Node, Node, Node]], entity: URIRef, entity_type: str, expected: str
+) -> None:
+    forward = Graph()
+    backward = Graph()
+    for triple in triples:
+        forward.add(triple)
+    for triple in reversed(triples):
+        backward.add(triple)
+
+    forward_text = build_embedding_text(forward, entity, entity_type)
+    backward_text = build_embedding_text(backward, entity, entity_type)
+    assert forward_text.encode("utf-8") == backward_text.encode("utf-8")
+    assert forward_text == expected
 
 
 # ---------------------------------------------------------------------------
@@ -92,3 +109,50 @@ class TestBuildEmbeddingText:
 
         result = build_embedding_text(g, EX.Concept, "class")
         assert "A general idea" in result
+
+    def test_class_text_is_independent_of_triple_order(self) -> None:
+        triples: list[tuple[Node, Node, Node]] = [
+            (EX.Student, RDF.type, OWL.Class),
+            (EX.Student, RDFS.label, RDFLiteral("Student", lang="en")),
+            (EX.Student, RDFS.label, RDFLiteral("Learner", lang="en")),
+            (EX.Student, RDFS.label, RDFLiteral("Pupil", lang="en")),
+            (EX.Student, RDFS.comment, RDFLiteral("Studies at a school")),
+            (EX.Student, RDFS.comment, RDFLiteral("Takes classes")),
+            (EX.Student, SKOS.definition, RDFLiteral("A person enrolled at a school")),
+            (EX.Student, RDFS.subClassOf, EX.Person),
+            (EX.Student, RDFS.subClassOf, EX.SchoolMember),
+            (EX.Student, RDFS.subClassOf, OWL.Thing),
+            (EX.Student, RDFS.subClassOf, BNode()),
+            (EX.SchoolMember, RDFS.label, RDFLiteral("School member")),
+            (EX.SchoolMember, RDFS.label, RDFLiteral("Member")),
+            (EX.Student, SKOS.altLabel, RDFLiteral("Scholar")),
+            (EX.Student, SKOS.altLabel, RDFLiteral("Enrollee")),
+        ]
+        expected = (
+            "class: Learner. Studies at a school. Parents: Member, Person. "
+            "Also known as: Enrollee, Pupil, Scholar, Student"
+        )
+        _assert_embedding_text_for_both_orders(triples, EX.Student, "class", expected)
+
+    def test_property_text_is_independent_of_triple_order(self) -> None:
+        triples: list[tuple[Node, Node, Node]] = [
+            (EX.worksAt, RDF.type, OWL.ObjectProperty),
+            (EX.worksAt, RDFS.label, RDFLiteral("works at")),
+            (EX.worksAt, RDFS.label, RDFLiteral("employed by")),
+            (EX.worksAt, SKOS.definition, RDFLiteral("Links a worker to a workplace")),
+            (EX.worksAt, SKOS.definition, RDFLiteral("Connects an employee to an employer")),
+            (EX.worksAt, RDFS.subPropertyOf, EX.relatedTo),
+            (EX.worksAt, RDFS.subPropertyOf, EX.connectedTo),
+            (EX.worksAt, RDFS.subClassOf, EX.Person),
+            (EX.relatedTo, RDFS.label, RDFLiteral("related to")),
+            (EX.relatedTo, RDFS.label, RDFLiteral("associated with")),
+            (EX.connectedTo, RDFS.label, RDFLiteral("affiliated with")),
+            (EX.worksAt, SKOS.altLabel, RDFLiteral("has employer")),
+            (EX.worksAt, SKOS.altLabel, RDFLiteral("employed at")),
+        ]
+        expected = (
+            "property: employed by. Connects an employee to an employer. "
+            "Parents: affiliated with, associated with. Also known as: employed at, "
+            "has employer, works at"
+        )
+        _assert_embedding_text_for_both_orders(triples, EX.worksAt, "property", expected)
