@@ -14,7 +14,7 @@ from dataclasses import dataclass
 from datetime import datetime
 from typing import TYPE_CHECKING
 
-from rdflib import Graph, Literal, Namespace, URIRef
+from rdflib import BNode, Graph, Literal, Namespace, URIRef
 from rdflib.namespace import OWL, RDF
 from rdflib.term import Node
 
@@ -53,7 +53,9 @@ def annotate(
 ) -> None:
     """Add or replace the single provenance axiom for an exact translated literal."""
     remove_annotation(graph, subject, predicate, literal)
-    axiom = _axiom_identifier(subject, predicate, literal)
+    axiom: Node = _axiom_identifier(subject, predicate, literal)
+    if (axiom, None, None) in graph:
+        axiom = BNode()
     graph.add((axiom, RDF.type, OWL.Axiom))
     graph.add((axiom, OWL.annotatedSource, subject))
     graph.add((axiom, OWL.annotatedProperty, predicate))
@@ -71,33 +73,28 @@ def read_annotation(
     literal: Literal,
 ) -> TranslationAnnotation | None:
     """Read provenance for an exact literal, or return ``None`` for human-authored text."""
-    axioms = _matching_axioms(graph, subject, predicate, literal)
-    if not axioms:
-        return None
+    for axiom in _matching_translation_axioms(graph, subject, predicate, literal):
+        method = graph.value(axiom, ONTOKIT_TRANSLATION.method)
+        state = graph.value(axiom, ONTOKIT_TRANSLATION.state)
+        created = graph.value(axiom, DCTERMS.created)
+        digest = graph.value(axiom, ONTOKIT_TRANSLATION.recordDigest)
+        if not (
+            isinstance(method, Literal)
+            and isinstance(state, Literal)
+            and isinstance(created, Literal)
+            and isinstance(digest, Literal)
+        ):
+            continue
 
-    axiom = axioms[0]
-    method = graph.value(axiom, ONTOKIT_TRANSLATION.method)
-    state = graph.value(axiom, ONTOKIT_TRANSLATION.state)
-    created = graph.value(axiom, DCTERMS.created)
-    digest = graph.value(axiom, ONTOKIT_TRANSLATION.recordDigest)
-    if not isinstance(method, Literal):
-        return None
-    if not isinstance(state, Literal):
-        return None
-    if not isinstance(created, Literal):
-        return None
-    if not isinstance(digest, Literal):
-        return None
-
-    created_value = created.toPython()
-    if not isinstance(created_value, datetime):
-        return None
-    return TranslationAnnotation(
-        method=str(method),
-        state=str(state),
-        created=created_value,
-        record_digest=str(digest),
-    )
+        created_value = created.toPython()
+        if isinstance(created_value, datetime):
+            return TranslationAnnotation(
+                method=str(method),
+                state=str(state),
+                created=created_value,
+                record_digest=str(digest),
+            )
+    return None
 
 
 def remove_annotation(
@@ -106,12 +103,12 @@ def remove_annotation(
     predicate: Node,
     literal: Literal,
 ) -> None:
-    """Remove all matching axiom blocks without changing the annotated label triple."""
-    for axiom in _matching_axioms(graph, subject, predicate, literal):
+    """Remove matching OntoKit provenance blocks while keeping the base label triple."""
+    for axiom in _matching_translation_axioms(graph, subject, predicate, literal):
         graph.remove((axiom, None, None))
 
 
-def _matching_axioms(
+def _matching_translation_axioms(
     graph: Graph,
     subject: Node,
     predicate: Node,
@@ -123,6 +120,9 @@ def _matching_axioms(
         if (axiom, RDF.type, OWL.Axiom) in graph
         and (axiom, OWL.annotatedProperty, predicate) in graph
         and (axiom, OWL.annotatedTarget, literal) in graph
+        and (axiom, ONTOKIT_TRANSLATION.method, None) in graph
+        and (axiom, ONTOKIT_TRANSLATION.state, None) in graph
+        and (axiom, ONTOKIT_TRANSLATION.recordDigest, None) in graph
     ]
 
 

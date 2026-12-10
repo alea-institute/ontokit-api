@@ -5,8 +5,9 @@ from __future__ import annotations
 import uuid
 from datetime import UTC, datetime
 
-from rdflib import Graph, Literal, Namespace
-from rdflib.namespace import OWL, RDF, SKOS
+import pytest
+from rdflib import BNode, Graph, Literal, Namespace
+from rdflib.namespace import OWL, RDF, RDFS, SKOS
 from rdflib.term import Node
 
 from ontokit.models.translation import TranslationRecord, hash_literal_value
@@ -35,6 +36,17 @@ def _meta(*, state: str = "provisional", method: str = "consensus") -> Translati
 
 def _axioms(graph: Graph) -> set[Node]:
     return set(graph.subjects(RDF.type, OWL.Axiom))
+
+
+def _curator_axiom(axiom: Node, literal: Literal) -> set[tuple[Node, Node, Node]]:
+    return {
+        (axiom, RDF.type, OWL.Axiom),
+        (axiom, OWL.annotatedSource, EX.cathedral),
+        (axiom, OWL.annotatedProperty, SKOS.prefLabel),
+        (axiom, OWL.annotatedTarget, literal),
+        (axiom, RDFS.comment, Literal("Curator reviewed this label")),
+        (axiom, DCTERMS.created, Literal(CREATED)),
+    }
 
 
 def test_annotation_round_trips_as_one_compact_axiom_block() -> None:
@@ -94,6 +106,83 @@ def test_human_authored_label_is_untouched() -> None:
     remove_annotation(graph, EX.cathedral, SKOS.prefLabel, literal)
 
     assert set(graph) == {(EX.cathedral, SKOS.prefLabel, literal)}
+
+
+@pytest.mark.parametrize("curator_first", [True, False], ids=["curator-first", "machine-first"])
+def test_translation_provenance_coexists_with_curator_axiom(curator_first: bool) -> None:
+    literal = Literal("Catedral", lang="es")
+    label = (EX.cathedral, SKOS.prefLabel, literal)
+    curator = BNode()
+    curator_triples = _curator_axiom(curator, literal)
+    machine_graph = Graph()
+    annotate(machine_graph, *label, _meta())
+    graph = Graph().add(label)
+    blocks = (curator_triples, machine_graph) if curator_first else (machine_graph, curator_triples)
+    for triples in blocks:
+        for triple in triples:
+            graph.add(triple)
+
+    assert read_annotation(graph, *label) == _meta()
+
+    replacement = _meta(state="verified")
+    annotate(graph, *label, replacement)
+
+    assert read_annotation(graph, *label) == replacement
+    assert len(_axioms(graph)) == 2
+    assert set(graph.triples((curator, None, None))) == curator_triples
+
+    remove_annotation(graph, *label)
+
+    assert read_annotation(graph, *label) is None
+    assert set(graph) == curator_triples | {label}
+
+
+def test_blank_node_translation_provenance_round_trip_and_replacement() -> None:
+    literal = Literal("Catedral", lang="es")
+    label = (EX.cathedral, SKOS.prefLabel, literal)
+    graph = Graph().add(label)
+    annotate(graph, *label, _meta())
+    named_axiom = _axioms(graph).pop()
+    blank_axiom = BNode()
+    for _, predicate, value in list(graph.triples((named_axiom, None, None))):
+        graph.add((blank_axiom, predicate, value))
+    graph.remove((named_axiom, None, None))
+    restored = Graph().parse(data=graph.serialize(format="turtle"), format="turtle")
+    restored_axiom = _axioms(restored).pop()
+    assert isinstance(restored_axiom, BNode)
+    assert read_annotation(restored, *label) == _meta()
+
+    curator_triples = _curator_axiom(EX.review, literal)
+    for triple in curator_triples:
+        restored.add(triple)
+    replacement = _meta(state="verified")
+    annotate(restored, *label, replacement)
+
+    assert read_annotation(restored, *label) == replacement
+    assert not list(restored.triples((restored_axiom, None, None)))
+    assert len(_axioms(restored)) == 2
+    assert set(restored.triples((EX.review, None, None))) == curator_triples
+
+
+def test_annotation_preserves_curator_axiom_at_deterministic_identifier() -> None:
+    literal = Literal("Catedral", lang="es")
+    label = (EX.cathedral, SKOS.prefLabel, literal)
+    graph = Graph().add(label)
+    annotate(graph, *label, _meta())
+    curator = _axioms(graph).pop()
+    remove_annotation(graph, *label)
+    curator_triples = _curator_axiom(curator, literal)
+    for triple in curator_triples:
+        graph.add(triple)
+
+    annotate(graph, *label, _meta())
+
+    assert read_annotation(graph, *label) == _meta()
+    assert len(_axioms(graph)) == 2
+
+    remove_annotation(graph, *label)
+
+    assert set(graph) == curator_triples | {label}
 
 
 def test_reannotating_same_literal_keeps_one_axiom_block() -> None:
