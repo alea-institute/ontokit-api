@@ -370,7 +370,7 @@ class OntologyMetadataExtractor:
             for prop in title_properties:
                 for obj in graph.objects(subject, prop):
                     value = str(obj)
-                    if value:
+                    if value.strip():
                         return value
 
         # If no ontology IRI, search globally for any title on owl:Ontology subjects
@@ -378,7 +378,7 @@ class OntologyMetadataExtractor:
             for prop in title_properties:
                 for obj in graph.objects(ont_subject, prop):
                     value = str(obj)
-                    if value:
+                    if value.strip():
                         return value
 
         return None
@@ -401,7 +401,7 @@ class OntologyMetadataExtractor:
             for prop in desc_properties:
                 for obj in graph.objects(subject, prop):
                     value = str(obj)
-                    if value:
+                    if value.strip():
                         return value
 
         # If no ontology IRI, search globally for any description on owl:Ontology subjects
@@ -409,7 +409,7 @@ class OntologyMetadataExtractor:
             for prop in desc_properties:
                 for obj in graph.objects(ont_subject, prop):
                     value = str(obj)
-                    if value:
+                    if value.strip():
                         return value
 
         return None
