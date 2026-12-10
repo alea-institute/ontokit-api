@@ -1,6 +1,9 @@
 """Tests for cross-reference service (ontokit/services/cross_reference_service.py)."""
 
-from rdflib import BNode, Graph, Literal, Namespace
+from unittest.mock import call, patch
+
+import pytest
+from rdflib import BNode, Graph, Literal, Namespace, URIRef
 from rdflib.namespace import OWL, RDF, RDFS
 
 from ontokit.services.cross_reference_service import get_cross_references
@@ -56,6 +59,44 @@ def test_references_with_blank_node() -> None:
     assert result.total >= 1
     all_source_iris = [ref.source_iri for grp in result.groups for ref in grp.references]
     assert str(EX.Dog) in all_source_iris
+
+
+@pytest.mark.parametrize(
+    ("predicate", "declared_annotation", "expected_context"),
+    [
+        pytest.param(EX.ignored, False, None, id="ignored"),
+        pytest.param(OWL.someValuesFrom, True, "some_values_from", id="mapped-predicate"),
+        pytest.param(EX.annotation, True, "annotation_value", id="declared-annotation"),
+    ],
+)
+def test_nested_blank_node_reference_walk(
+    predicate: URIRef, declared_annotation: bool, expected_context: str | None
+) -> None:
+    """Only predicates that qualify as references need an owner walk."""
+    graph = Graph()
+    outer, middle, inner = BNode(), BNode(), BNode()
+    graph.add((EX.Owner, RDF.type, OWL.Class))
+    graph.add((EX.Owner, EX.hasPart, outer))
+    graph.add((outer, EX.hasPart, middle))
+    graph.add((middle, EX.hasPart, inner))
+    graph.add((inner, predicate, EX.Target))
+    if declared_annotation:
+        graph.add((predicate, RDF.type, OWL.AnnotationProperty))
+
+    with patch.object(graph, "subjects", wraps=graph.subjects) as subjects:
+        result = get_cross_references(graph, str(EX.Target))
+
+    if expected_context is None:
+        assert result.total == 0
+        assert result.groups == []
+        subjects.assert_not_called()
+    else:
+        assert result.total == 1
+        (group,) = result.groups
+        assert group.context == expected_context
+        (reference,) = group.references
+        assert reference.source_iri == str(EX.Owner)
+        assert subjects.call_args_list == [call(None, inner), call(None, middle), call(None, outer)]
 
 
 def test_subclass_reference() -> None:
