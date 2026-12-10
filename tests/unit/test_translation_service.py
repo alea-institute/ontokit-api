@@ -231,6 +231,50 @@ async def test_confidence_low_self_report_is_below_threshold() -> None:
     assert result.method_inputs["self_reported_confidence"] == 0.2
 
 
+@pytest.mark.parametrize(
+    "response",
+    [
+        pytest.param('{"translation":"Chat","confidence":null}', id="null"),
+        pytest.param('{"translation":"Chat"}', id="missing"),
+        pytest.param('{"translation":"Chat","confidence":"0.5"}', id="string"),
+    ],
+)
+def test_translation_parser_rejects_invalid_required_confidence(response: str) -> None:
+    with pytest.raises(ValueError):
+        parse_translation_response(response, require_confidence=True)
+
+
+def test_translation_parser_accepts_zero_required_confidence() -> None:
+    response = '{"translation":"Chat","confidence":0}'
+
+    assert parse_translation_response(response, require_confidence=True) == ("Chat", 0.0)
+
+
+@pytest.mark.parametrize(
+    "response",
+    [
+        pytest.param('{"translation":"Chat","confidence":null}', id="null"),
+        pytest.param('{"translation":"Chat"}', id="missing"),
+    ],
+)
+def test_translation_parser_allows_absent_optional_confidence(response: str) -> None:
+    assert parse_translation_response(response) == ("Chat", None)
+
+
+@pytest.mark.asyncio
+async def test_null_confidence_returns_invalid_response_before_back_translation() -> None:
+    primary = FakeProvider(['{"translation":"Chat","confidence":null}'])
+    verifier = FakeProvider([])
+    service, _, _ = _service(primary, verifier, mechanism="confidence")
+
+    result = (await service.translate("Cat", "en", ["fr"]))["fr"]
+
+    assert result.succeeded is False
+    assert result.error_code is TranslationErrorCode.invalid_response
+    assert len(primary.calls) == 1
+    assert verifier.calls == []
+
+
 @pytest.mark.asyncio
 async def test_provider_error_fails_one_language_without_stopping_others() -> None:
     primary = FakeProvider(['{"translation":"Gato"}', '{"translation":"Chat"}'])

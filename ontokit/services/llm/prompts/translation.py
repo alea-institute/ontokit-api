@@ -111,9 +111,10 @@ def parse_translation_response(
     if not isinstance(translation, str) or not translation.strip():
         raise ValueError("translation must be a non-empty string")
     confidence = value.get("confidence")
-    return translation.strip(), None if confidence is None else _normalized_score(
-        confidence, "confidence"
-    )
+    score = None
+    if require_confidence or confidence is not None:
+        score = _normalized_score(confidence, "confidence")
+    return translation.strip(), score
 
 
 def parse_verification_response(text: str) -> float:
