@@ -112,6 +112,54 @@ class TestExtractMetadataTurtle:
         assert meta.title == "RDFS Label Title"
         assert meta.description == "Description via rdfs:comment"
 
+    @pytest.mark.parametrize(
+        "subject", ["<http://example.org/onto>", "_:ont"], ids=["iri", "blank"]
+    )
+    def test_extracts_lower_priority_metadata_after_blank_values(
+        self, extractor: OntologyMetadataExtractor, subject: str
+    ) -> None:
+        turtle = rf"""
+@prefix owl: <http://www.w3.org/2002/07/owl#> .
+@prefix dc: <http://purl.org/dc/elements/1.1/> .
+@prefix dcterms: <http://purl.org/dc/terms/> .
+@prefix rdfs: <http://www.w3.org/2000/01/rdf-schema#> .
+
+{subject} a owl:Ontology ;
+    dc:title "   " ;
+    dc:description "\t\n" ;
+    dcterms:title "  Ontology title  "@en ;
+    dcterms:description "  Ontology description  " ;
+    rdfs:label "Lower priority title" ;
+    rdfs:comment "Lower priority description" .
+"""
+        meta = extractor.extract_metadata(turtle.encode(), "ontology.ttl")
+
+        assert (meta.title, meta.description) == ("  Ontology title  ", "  Ontology description  ")
+
+    @pytest.mark.parametrize(
+        "subject", ["<http://example.org/onto>", "_:ont"], ids=["iri", "blank"]
+    )
+    def test_extracts_none_when_all_metadata_is_blank(
+        self, extractor: OntologyMetadataExtractor, subject: str
+    ) -> None:
+        turtle = rf"""
+@prefix owl: <http://www.w3.org/2002/07/owl#> .
+@prefix dc: <http://purl.org/dc/elements/1.1/> .
+@prefix dcterms: <http://purl.org/dc/terms/> .
+@prefix rdfs: <http://www.w3.org/2000/01/rdf-schema#> .
+
+{subject} a owl:Ontology ;
+    dc:title "" ;
+    dc:description "   " ;
+    dcterms:title "\t" ;
+    dcterms:description "" ;
+    rdfs:label " " ;
+    rdfs:comment "\n" .
+"""
+        meta = extractor.extract_metadata(turtle.encode(), "ontology.ttl")
+
+        assert (meta.title, meta.description) == (None, None)
+
     def test_no_ontology_declaration(self, extractor: OntologyMetadataExtractor) -> None:
         """Returns None IRI, title, description when no owl:Ontology is declared."""
         meta = extractor.extract_metadata(TURTLE_NO_ONTOLOGY, "classes.ttl")
