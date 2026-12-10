@@ -35,6 +35,12 @@ The December 5 drain handoff records both defects. At `52be7828`, planner accept
 
 Run the focused tests before and after each fix with the installed Python 3.13 environment. Before each commit run `python -m pytest tests/ -v --cov=ontokit` with the same interpreter and record the counts and any offline limits. Run lint checks on changed Python files.
 
+## Review fixes
+
+- Count decided move members introduced by a bulk orphan cascade in the preview's overwrite confirmation. Recompute that count from the cascade plan under both branch locks before writing. Test another reviewer accepting the move between preview and retry.
+- Use the same decision-filter rules for direct selections in preview and bulk write. Test preview and confirmation against the same undecided scope with an accepted orphan.
+- Preserve the declaration-removal behavior. The [review tree contract](../api/compare-review-tree-contract.md) requires move partners to receive the same decision. Accepting the owned parent removal therefore also accepts its paired parent addition, with the existing reversal confirmation for a rejected dependency.
+
 ## Definition of Done
 
 Both fixes and their regressions are in focused local commits. The untracked worker report records the commit tips, exact verification commands and results, and any checks the orchestrator still owns.
