@@ -43,6 +43,28 @@ def _get_redis() -> aioredis.Redis:
     return redis_pool
 
 
+def _quality_job_status_response(job_status: bytes | str, job_id: str) -> JSONResponse:
+    if job_status in (b"pending", "pending"):
+        return JSONResponse(
+            status_code=status.HTTP_202_ACCEPTED,
+            content=QualityJobPendingResponse(job_id=job_id).model_dump(),
+        )
+
+    try:
+        status_text = job_status.decode("utf-8") if isinstance(job_status, bytes) else job_status
+        failure = json.loads(status_text)
+    except (ValueError, RecursionError):
+        failure = None
+
+    error_message = failure.get("error") if isinstance(failure, dict) else None
+    if not isinstance(error_message, str):
+        error_message = "Unknown error"
+    raise HTTPException(
+        status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+        detail=f"Job failed: {error_message}",
+    )
+
+
 @router.get(
     "/{project_id}/entities/{iri:path}/references",
     response_model=CrossReferencesResponse,
@@ -142,21 +164,7 @@ async def get_quality_job_result(
     # No result yet — check if the job is still pending or failed
     job_status = await redis.get(f"quality_job_status:{project_id}:{job_id}")
     if job_status is not None:
-        status_str = job_status.decode() if isinstance(job_status, bytes) else str(job_status)
-        if status_str != "pending":
-            try:
-                failure = json.loads(status_str)
-                error_msg = failure.get("error", "Unknown error")
-            except json.JSONDecodeError:
-                error_msg = "Unknown error"
-            raise HTTPException(
-                status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-                detail=f"Job failed: {error_msg}",
-            )
-        return JSONResponse(
-            status_code=status.HTTP_202_ACCEPTED,
-            content=QualityJobPendingResponse(job_id=job_id).model_dump(),
-        )
+        return _quality_job_status_response(job_status, job_id)
 
     raise HTTPException(
         status_code=status.HTTP_404_NOT_FOUND,
@@ -287,21 +295,7 @@ async def get_duplicate_job_result(
     # No result yet — check if the job is still pending or failed
     job_status = await redis.get(f"duplicates_job_status:{project_id}:{job_id}")
     if job_status is not None:
-        status_str = job_status.decode() if isinstance(job_status, bytes) else str(job_status)
-        if status_str != "pending":
-            try:
-                failure = json.loads(status_str)
-                error_msg = failure.get("error", "Unknown error")
-            except json.JSONDecodeError:
-                error_msg = "Unknown error"
-            raise HTTPException(
-                status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-                detail=f"Job failed: {error_msg}",
-            )
-        return JSONResponse(
-            status_code=status.HTTP_202_ACCEPTED,
-            content=QualityJobPendingResponse(job_id=job_id).model_dump(),
-        )
+        return _quality_job_status_response(job_status, job_id)
 
     raise HTTPException(
         status_code=status.HTTP_404_NOT_FOUND,
