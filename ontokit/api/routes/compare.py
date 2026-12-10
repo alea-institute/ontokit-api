@@ -767,6 +767,10 @@ async def _marked_items(
     return decisions.apply(comparison.items, marks, comparison.base_sha, comparison.head_sha)
 
 
+def _has_decided_filter(wanted: CompareFilterSet) -> bool:
+    return bool({"accepted", "rejected"}.intersection(wanted.decision))
+
+
 def _scoped_inputs(
     items: list[CompareItemData],
     hierarchy: CompareHierarchy,
@@ -776,7 +780,7 @@ def _scoped_inputs(
     overwrite: bool,
     comment: str | None = None,
 ) -> list[DecisionInput]:
-    if overwrite and not {"accepted", "rejected"}.intersection(wanted.decision):
+    if overwrite and not _has_decided_filter(wanted):
         raise HTTPException(
             status.HTTP_422_UNPROCESSABLE_CONTENT,
             "Overwrite requires a decision filter including accepted or rejected",
@@ -1178,6 +1182,31 @@ async def _write_reparent(
     )
 
 
+def _require_bulk_overwrite(
+    request: BulkDecisionRequest,
+    hierarchy: CompareHierarchy,
+    plan: DecisionPlan,
+    move_scope: DecisionPlan,
+) -> None:
+    move_overwrites = {
+        current_decision(item)
+        for item in move_scope.closure
+        if item.change_id in hierarchy.move_changes
+        and current_decision(item) in ("accepted", "rejected")
+    }
+    if (
+        request.overwrite
+        and _has_decided_filter(request.filters)
+        and request.expected_count != plan.will_overwrite
+        or move_overwrites
+        and (not request.overwrite or not move_overwrites.issubset(request.filters.decision))
+    ):
+        raise HTTPException(
+            status.HTTP_409_CONFLICT,
+            {"code": "count_mismatch", "will_overwrite": plan.will_overwrite},
+        )
+
+
 async def _write_decision_plan(
     project_id: UUID,
     db: AsyncSession,
@@ -1189,6 +1218,33 @@ async def _write_decision_plan(
     direct: list[DecisionInput],
     plan: DecisionPlan,
 ) -> DecisionSetResponse:
+    hierarchy = comparison.hierarchy
+    summary = (
+        _cascade_summary(items, hierarchy, direct, plan)
+        if plan.orphans and request.orphan_policy == "reject_descendants"
+        else None
+    )
+    if (
+        isinstance(request, BulkDecisionRequest)
+        and request.overwrite
+        and not _has_decided_filter(request.filters)
+        and (summary is None or not summary[1].will_overwrite.accepted)
+    ):
+        raise HTTPException(
+            status.HTTP_422_UNPROCESSABLE_CONTENT,
+            "Overwrite requires a decided filter or a cascade that would overturn accepted marks",
+        )
+
+    _require_orphan_policy(plan, request, items, hierarchy, direct)
+    if isinstance(request, BulkDecisionRequest):
+        move_scope = plan
+        if summary and (request.overwrite or not summary[1].will_overwrite.accepted):
+            move_scope = summary[0]
+        _require_bulk_overwrite(request, hierarchy, plan, move_scope)
+        if not plan.inputs:
+            await db.commit()
+            return DecisionSetResponse(updated=0, closure_applied=0)
+
     direct_ids = {entry.change_id for entry in direct}
     if plan.orphans:
         policy = request.orphan_policy
@@ -1197,7 +1253,6 @@ async def _write_decision_plan(
                 project_id, db, git, user, request, comparison, items, plan, direct_ids
             )
         if policy == "reject_descendants":
-            summary = _cascade_summary(items, comparison.hierarchy, direct, plan)
             if summary is None:
                 raise _orphan_conflict(plan)
             cascaded, cascade = summary
@@ -1302,7 +1357,6 @@ async def set_decisions(
         await _require_current_refs(git, project_id, request.base, request.head, comparison)
         items = await _marked_items(db, project_id, request.base, request.head, comparison)
         plan = _decision_plan(items, comparison.hierarchy, inputs)
-        _require_orphan_policy(plan, request, items, comparison.hierarchy, inputs)
         return await _write_decision_plan(
             project_id, db, git, user, request, comparison, items, inputs, plan
         )
@@ -1330,30 +1384,10 @@ async def set_decisions_by_filter(
             comparison.hierarchy,
             request.filters,
             request.decision,
-            overwrite=request.overwrite,
+            overwrite=request.overwrite and _has_decided_filter(request.filters),
             comment=request.comment,
         )
         plan = _decision_plan(items, comparison.hierarchy, inputs)
-        _require_orphan_policy(plan, request, items, comparison.hierarchy, inputs)
-        move_overwrites = {
-            current_decision(item)
-            for item in plan.closure
-            if item.change_id in comparison.hierarchy.move_changes
-            and current_decision(item) in ("accepted", "rejected")
-        }
-        if (
-            request.overwrite
-            and request.expected_count != plan.will_overwrite
-            or move_overwrites
-            and (not request.overwrite or not move_overwrites.issubset(request.filters.decision))
-        ):
-            raise HTTPException(
-                status.HTTP_409_CONFLICT,
-                {"code": "count_mismatch", "will_overwrite": plan.will_overwrite},
-            )
-        if not plan.inputs:
-            await db.commit()
-            return DecisionSetResponse(updated=0, closure_applied=0)
         return await _write_decision_plan(
             project_id, db, git, user, request, comparison, items, inputs, plan
         )
