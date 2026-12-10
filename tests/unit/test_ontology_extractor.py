@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import pytest
+from rdflib import Graph, Literal, URIRef
+from rdflib.namespace import DC
 
 from ontokit.services.ontology_extractor import (
     OntologyMetadataExtractor,
@@ -18,6 +20,15 @@ TURTLE_WITH_DC = b"""\
 <http://example.org/onto> rdf:type owl:Ontology ;
     dc:title "My Ontology" ;
     dc:description "A test ontology for unit tests." .
+"""
+
+TURTLE_MULTILINGUAL = b"""\
+@prefix owl: <http://www.w3.org/2002/07/owl#> .
+@prefix dc: <http://purl.org/dc/elements/1.1/> .
+
+<http://example.org/onto> a owl:Ontology ;
+    dc:title "Project title"@en, "Titre du projet"@fr, "Alternate title"@en ;
+    dc:description "Project description"@en, "Description du projet"@fr .
 """
 
 TURTLE_WITH_RDFS = b"""\
@@ -374,6 +385,33 @@ class TestOntologyMetadataUpdater:
         )
         assert any("Description" in c for c in changes)
         assert b"New description" in content
+
+    @pytest.mark.parametrize(
+        ("field", "predicate", "replacement"),
+        [
+            ("new_title", DC.title, "Updated title"),
+            ("new_description", DC.description, "Updated description"),
+        ],
+    )
+    def test_update_metadata_preserves_other_values(
+        self, field: str, predicate: URIRef, replacement: str
+    ) -> None:
+        from ontokit.services.ontology_extractor import OntologyMetadataUpdater
+
+        original = Graph().parse(data=TURTLE_MULTILINGUAL, format="turtle")
+        subject = URIRef("http://example.org/onto")
+        # The updater selects the first object on the matching predicate.
+        selected = next(original.objects(subject, predicate))
+        assert isinstance(selected, Literal)
+        expected = set(original)
+        expected.remove((subject, predicate, selected))
+        expected.add((subject, predicate, Literal(replacement, lang=selected.language)))
+
+        content, _ = OntologyMetadataUpdater().update_metadata(
+            TURTLE_MULTILINGUAL, "onto.ttl", **{field: replacement}
+        )
+
+        assert set(Graph().parse(data=content, format="turtle")) == expected
 
     def test_update_metadata_no_existing_title(self) -> None:
         """update_metadata adds dc:title when no title property exists."""

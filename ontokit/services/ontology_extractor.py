@@ -6,6 +6,7 @@ from pathlib import Path
 from rdflib import Graph, Literal, Namespace, URIRef
 from rdflib.compare import to_canonical_graph
 from rdflib.namespace import DC, DCTERMS, OWL, RDF, RDFS
+from rdflib.term import Node
 
 
 @dataclass
@@ -427,6 +428,7 @@ class DetectedMetadataProperty:
     property_uri: URIRef
     property_curie: str  # e.g., "dc:title"
     current_value: str | None
+    current_term: Node
     language: str | None = None
 
 
@@ -484,6 +486,7 @@ class OntologyMetadataUpdater:
                     property_uri=prop_uri,
                     property_curie=prop_curie,
                     current_value=value,
+                    current_term=obj,
                     language=language,
                 )
 
@@ -517,6 +520,7 @@ class OntologyMetadataUpdater:
                     property_uri=prop_uri,
                     property_curie=prop_curie,
                     current_value=value,
+                    current_term=obj,
                     language=language,
                 )
 
@@ -589,19 +593,14 @@ class OntologyMetadataUpdater:
         if new_title is not None:
             title_prop = self.detect_title_property(graph, ontology_iri)
             if title_prop:
-                # Remove old triple(s)
-                graph.remove((ontology_iri, title_prop.property_uri, None))
-                # Add new triple with same language tag if it had one
-                if title_prop.language:
-                    graph.add(
-                        (
-                            ontology_iri,
-                            title_prop.property_uri,
-                            Literal(new_title, lang=title_prop.language),
-                        )
+                graph.remove((ontology_iri, title_prop.property_uri, title_prop.current_term))
+                graph.add(
+                    (
+                        ontology_iri,
+                        title_prop.property_uri,
+                        Literal(new_title, lang=title_prop.language),
                     )
-                else:
-                    graph.add((ontology_iri, title_prop.property_uri, Literal(new_title)))
+                )
                 old_val = title_prop.current_value or "(empty)"
                 changes.append(f'Title ({title_prop.property_curie}): "{old_val}" → "{new_title}"')
             else:
@@ -614,19 +613,14 @@ class OntologyMetadataUpdater:
         if new_description is not None:
             desc_prop = self.detect_description_property(graph, ontology_iri)
             if desc_prop:
-                # Remove old triple(s)
-                graph.remove((ontology_iri, desc_prop.property_uri, None))
-                # Add new triple with same language tag if it had one
-                if desc_prop.language:
-                    graph.add(
-                        (
-                            ontology_iri,
-                            desc_prop.property_uri,
-                            Literal(new_description, lang=desc_prop.language),
-                        )
+                graph.remove((ontology_iri, desc_prop.property_uri, desc_prop.current_term))
+                graph.add(
+                    (
+                        ontology_iri,
+                        desc_prop.property_uri,
+                        Literal(new_description, lang=desc_prop.language),
                     )
-                else:
-                    graph.add((ontology_iri, desc_prop.property_uri, Literal(new_description)))
+                )
                 old_desc = desc_prop.current_value
                 if old_desc and len(old_desc) > 50:
                     old_desc = old_desc[:50] + "..."
