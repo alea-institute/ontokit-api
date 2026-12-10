@@ -61,18 +61,6 @@ def get_cross_references(graph: Graph, target_iri: str) -> CrossReferencesRespon
     refs_by_context: dict[ReferenceContext, dict[str, CrossReference]] = {}
 
     for s, p, _o in graph.triples((None, None, target)):
-        # Resolve the referencing subjects to named entities (URIRefs).
-        # Blank-node subjects (e.g. OWL restrictions) are traced back to
-        # the named entities that own them.
-        if isinstance(s, URIRef):
-            source_iris = [s]
-        elif isinstance(s, BNode):
-            source_iris = _resolve_bnode_owners(graph, s)
-            if not source_iris:
-                continue
-        else:
-            continue
-
         # Determine context from predicate
         # Cast predicate to URIRef for typed dict lookup (p is always URIRef here)
         context = _PREDICATE_CONTEXT.get(URIRef(str(p)))
@@ -84,6 +72,18 @@ def get_cross_references(graph: Graph, target_iri: str) -> CrossReferencesRespon
                 context = "annotation_value"
             else:
                 continue
+
+        # Resolve the referencing subjects to named entities (URIRefs).
+        # Blank-node subjects (e.g. OWL restrictions) are traced back to
+        # the named entities that own them.
+        if isinstance(s, URIRef):
+            source_iris = [s]
+        elif isinstance(s, BNode):
+            source_iris = _resolve_bnode_owners(graph, s)
+            if not source_iris:
+                continue
+        else:
+            continue
 
         seen = refs_by_context.setdefault(context, {})
         for source in source_iris:
