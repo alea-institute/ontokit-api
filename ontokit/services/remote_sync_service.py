@@ -52,7 +52,7 @@ class RemoteSyncService:
         ):
             raise HTTPException(
                 status_code=status.HTTP_403_FORBIDDEN,
-                detail="Admin access required to manage remote sync configuration",
+                detail="Admin access required for remote sync",
             )
 
         return project_response.user_role
@@ -62,9 +62,11 @@ class RemoteSyncService:
     ) -> RemoteSyncConfigResponse | None:
         """Get remote sync configuration for a project.
 
-        Returns None if no configuration exists.
+        Returns None if no configuration exists. The configuration names the
+        upstream repository owner, so only project owners, admins, and
+        superadmins may read it.
         """
-        await self._verify_access(project_id, user)
+        await self._verify_access(project_id, user, require_admin=True)
 
         result = await self.db.execute(
             select(RemoteSyncConfig).where(RemoteSyncConfig.project_id == project_id)
@@ -180,8 +182,13 @@ class RemoteSyncService:
     async def get_job_status(
         self, project_id: UUID, job_id: str, user: CurrentUser
     ) -> SyncJobStatusResponse:
-        """Get the status of a background sync job."""
-        await self._verify_access(project_id, user)
+        """Get the status of a background sync job.
+
+        A failed job's error text can quote the upstream repository URL, which
+        names its owner, so only project owners, admins, and superadmins may
+        read job status, as with the configuration.
+        """
+        await self._verify_access(project_id, user, require_admin=True)
 
         pool = await get_arq_pool()
         job = Job(job_id, redis=pool)
@@ -229,8 +236,13 @@ class RemoteSyncService:
     async def get_history(
         self, project_id: UUID, limit: int, user: CurrentUser
     ) -> SyncHistoryResponse:
-        """Get sync event history for a project."""
-        await self._verify_access(project_id, user)
+        """Get sync event history for a project.
+
+        Stored error messages can quote the upstream repository URL, which names
+        its owner, so only project owners, admins, and superadmins may read the
+        history, as with the configuration.
+        """
+        await self._verify_access(project_id, user, require_admin=True)
 
         # Get total count
         count_result = await self.db.execute(

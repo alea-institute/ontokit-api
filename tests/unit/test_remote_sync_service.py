@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import uuid
+from datetime import UTC, datetime
 from unittest.mock import AsyncMock, MagicMock, Mock, patch
 
 import pytest
@@ -154,6 +155,39 @@ class TestGetConfig:
 
             result = await service.get_config(PROJECT_ID, _make_user())
             assert result is None
+
+
+class TestGetConfigRoles:
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("role", ["viewer", "editor", "suggester", None])
+    async def test_non_admin_roles_denied(
+        self, service: RemoteSyncService, mock_db: AsyncMock, role: str | None
+    ) -> None:
+        """Roles below admin cannot read the config (it exposes repo_owner)."""
+        with patch("ontokit.services.remote_sync_service.get_project_service") as mock_factory:
+            mock_ps = MagicMock()
+            mock_ps.get = AsyncMock(return_value=_make_project_response(role))
+            mock_factory.return_value = mock_ps
+
+            with pytest.raises(HTTPException) as exc_info:
+                await service.get_config(PROJECT_ID, _make_user(VIEWER_ID))
+            assert exc_info.value.status_code == 403
+            mock_db.execute.assert_not_called()
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("role", ["owner", "admin"])
+    async def test_owner_and_admin_allowed(
+        self, service: RemoteSyncService, mock_db: AsyncMock, role: str
+    ) -> None:
+        with patch("ontokit.services.remote_sync_service.get_project_service") as mock_factory:
+            mock_ps = MagicMock()
+            mock_ps.get = AsyncMock(return_value=_make_project_response(role))
+            mock_factory.return_value = mock_ps
+            mock_result = MagicMock()
+            mock_result.scalar_one_or_none.return_value = None
+            mock_db.execute.return_value = mock_result
+
+            assert await service.get_config(PROJECT_ID, _make_user()) is None
 
 
 # ---------------------------------------------------------------------------
@@ -489,3 +523,101 @@ class TestGetJobStatus:
             result = await service.get_job_status(PROJECT_ID, "fail-job", _make_user())
             assert result.status == "failed"
             assert result.error == "Connection refused"
+
+
+# ---------------------------------------------------------------------------
+# history and job status share the configuration's role rule
+# ---------------------------------------------------------------------------
+
+
+class TestHistoryAndJobStatusRoles:
+    """History and job errors can quote the upstream URL, which names repo_owner."""
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("role", ["viewer", "editor", "suggester", None])
+    async def test_non_admin_roles_denied_history(
+        self, service: RemoteSyncService, mock_db: AsyncMock, role: str | None
+    ) -> None:
+        with patch("ontokit.services.remote_sync_service.get_project_service") as mock_factory:
+            mock_ps = MagicMock()
+            mock_ps.get = AsyncMock(return_value=_make_project_response(role))
+            mock_factory.return_value = mock_ps
+
+            with pytest.raises(HTTPException) as exc_info:
+                await service.get_history(PROJECT_ID, limit=10, user=_make_user(VIEWER_ID))
+            assert exc_info.value.status_code == 403
+            mock_db.execute.assert_not_called()
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("role", ["viewer", "editor", "suggester", None])
+    async def test_non_admin_roles_denied_job_status(
+        self,
+        service: RemoteSyncService,
+        mock_db: AsyncMock,  # noqa: ARG002
+        role: str | None,
+    ) -> None:
+        with (
+            patch("ontokit.services.remote_sync_service.get_project_service") as mock_factory,
+            patch("ontokit.services.remote_sync_service.get_arq_pool") as mock_pool_fn,
+        ):
+            mock_ps = MagicMock()
+            mock_ps.get = AsyncMock(return_value=_make_project_response(role))
+            mock_factory.return_value = mock_ps
+
+            with pytest.raises(HTTPException) as exc_info:
+                await service.get_job_status(PROJECT_ID, "job-1", _make_user(VIEWER_ID))
+            assert exc_info.value.status_code == 403
+            mock_pool_fn.assert_not_called()
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("role", ["owner", "admin"])
+    async def test_owner_and_admin_read_history_error(
+        self, service: RemoteSyncService, mock_db: AsyncMock, role: str
+    ) -> None:
+        """Admins still see the full stored error, upstream URL included."""
+        error = "404 Not Found for url 'https://api.github.com/repos/acme/onto/contents/x.ttl'"
+        with patch("ontokit.services.remote_sync_service.get_project_service") as mock_factory:
+            mock_ps = MagicMock()
+            mock_ps.get = AsyncMock(return_value=_make_project_response(role))
+            mock_factory.return_value = mock_ps
+            event = MagicMock()
+            event.id = uuid.uuid4()
+            event.project_id = PROJECT_ID
+            event.config_id = uuid.uuid4()
+            event.event_type = "error"
+            event.remote_commit_sha = None
+            event.pr_id = None
+            event.changes_summary = None
+            event.error_message = error
+            event.created_at = datetime.now(UTC)
+            count_result = MagicMock()
+            count_result.scalar.return_value = 1
+            events_result = MagicMock()
+            events_result.scalars.return_value.all.return_value = [event]
+            mock_db.execute.side_effect = [count_result, events_result]
+
+            result = await service.get_history(PROJECT_ID, limit=10, user=_make_user())
+            assert result.items[0].error_message == error
+
+    @pytest.mark.asyncio
+    async def test_superadmin_without_role_reads_job_status(
+        self,
+        service: RemoteSyncService,
+        mock_db: AsyncMock,  # noqa: ARG002
+    ) -> None:
+        with (
+            patch("ontokit.services.remote_sync_service.get_project_service") as mock_factory,
+            patch("ontokit.services.remote_sync_service.get_arq_pool") as mock_pool_fn,
+            patch("ontokit.services.remote_sync_service.Job") as mock_job_cls,
+            patch.object(CurrentUser, "is_superadmin", new=True),
+        ):
+            mock_ps = MagicMock()
+            mock_ps.get = AsyncMock(return_value=_make_project_response(None))
+            mock_factory.return_value = mock_ps
+            mock_pool_fn.return_value = AsyncMock()
+            mock_job = MagicMock()
+            mock_job.status = AsyncMock(return_value=JobStatus.queued)
+            mock_job_cls.return_value = mock_job
+
+            result = await service.get_job_status(PROJECT_ID, "job-1", _make_user(VIEWER_ID))
+            assert result.status == "pending"
