@@ -62,9 +62,11 @@ class RemoteSyncService:
     ) -> RemoteSyncConfigResponse | None:
         """Get remote sync configuration for a project.
 
-        Returns None if no configuration exists.
+        Returns None if no configuration exists. The configuration names the
+        upstream repository owner, so only project owners, admins, and
+        superadmins may read it.
         """
-        await self._verify_access(project_id, user)
+        await self._verify_access(project_id, user, require_admin=True)
 
         result = await self.db.execute(
             select(RemoteSyncConfig).where(RemoteSyncConfig.project_id == project_id)

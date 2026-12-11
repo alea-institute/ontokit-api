@@ -156,6 +156,39 @@ class TestGetConfig:
             assert result is None
 
 
+class TestGetConfigRoles:
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("role", ["viewer", "editor", "suggester", None])
+    async def test_non_admin_roles_denied(
+        self, service: RemoteSyncService, mock_db: AsyncMock, role: str | None
+    ) -> None:
+        """Roles below admin cannot read the config (it exposes repo_owner)."""
+        with patch("ontokit.services.remote_sync_service.get_project_service") as mock_factory:
+            mock_ps = MagicMock()
+            mock_ps.get = AsyncMock(return_value=_make_project_response(role))
+            mock_factory.return_value = mock_ps
+
+            with pytest.raises(HTTPException) as exc_info:
+                await service.get_config(PROJECT_ID, _make_user(VIEWER_ID))
+            assert exc_info.value.status_code == 403
+            mock_db.execute.assert_not_called()
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("role", ["owner", "admin"])
+    async def test_owner_and_admin_allowed(
+        self, service: RemoteSyncService, mock_db: AsyncMock, role: str
+    ) -> None:
+        with patch("ontokit.services.remote_sync_service.get_project_service") as mock_factory:
+            mock_ps = MagicMock()
+            mock_ps.get = AsyncMock(return_value=_make_project_response(role))
+            mock_factory.return_value = mock_ps
+            mock_result = MagicMock()
+            mock_result.scalar_one_or_none.return_value = None
+            mock_db.execute.return_value = mock_result
+
+            assert await service.get_config(PROJECT_ID, _make_user()) is None
+
+
 # ---------------------------------------------------------------------------
 # save_config
 # ---------------------------------------------------------------------------
