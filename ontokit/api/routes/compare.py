@@ -1270,7 +1270,15 @@ async def _write_decision_plan(
         if policy == "reject_descendants":
             if cascaded is None or cascade is None:
                 raise _orphan_conflict(plan)
-            if cascade.will_overwrite.accepted and not request.overwrite:
+            expected = (
+                request.expected_overturns if isinstance(request, DecisionSetRequest) else None
+            )
+            overturns = cascade.will_overwrite.accepted
+            # Checked under the branch write lock, so no acceptance can land between
+            # this count and the write below.
+            if (overturns and not request.overwrite) or (
+                expected is not None and expected != overturns
+            ):
                 raise HTTPException(
                     status.HTTP_409_CONFLICT,
                     {
