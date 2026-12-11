@@ -16,7 +16,7 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
-from ontokit.core.auth import CurrentUser
+from ontokit.core.auth import CurrentUser, has_project_admin_access
 from ontokit.core.config import settings
 from ontokit.core.encryption import decrypt_token
 from ontokit.core.exceptions import GuidedHTTPException
@@ -1768,7 +1768,7 @@ class PullRequestService:
         project = await self._get_project(project_id)
         user_role = self._get_user_role(project, user)
 
-        if user_role not in ("owner", "admin"):
+        if not has_project_admin_access(user_role, user):
             raise HTTPException(
                 status_code=status.HTTP_403_FORBIDDEN,
                 detail="Only admins and owners can view GitHub integration",

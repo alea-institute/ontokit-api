@@ -9,7 +9,7 @@ from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from ontokit.api.utils.redis import get_arq_pool
-from ontokit.core.auth import CurrentUser
+from ontokit.core.auth import CurrentUser, has_project_admin_access
 from ontokit.models.remote_sync import RemoteSyncConfig, SyncEvent
 from ontokit.schemas.remote_sync import (
     RemoteSyncConfigCreate,
@@ -45,11 +45,7 @@ class RemoteSyncService:
         service = get_project_service(self.db)
         project_response = await service.get(project_id, user)
 
-        if (
-            require_admin
-            and project_response.user_role not in ("owner", "admin")
-            and not user.is_superadmin
-        ):
+        if require_admin and not has_project_admin_access(project_response.user_role, user):
             raise HTTPException(
                 status_code=status.HTTP_403_FORBIDDEN,
                 detail="Admin access required for remote sync",
