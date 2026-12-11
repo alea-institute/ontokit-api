@@ -115,6 +115,10 @@ class Settings(BaseSettings):
     # attendees; the default suits the open internet.
     anonymous_sessions_per_ip_per_hour: int = Field(default=5, ge=1)
 
+    # Calls per minute one signed-in caller may make to GET /users/search. The
+    # counter lives in Redis and is keyed by user ID.
+    user_search_rate_limit_per_minute: int = Field(default=30, ge=1)
+
     # Reverse proxies whose forwarded client-IP headers are believed, as
     # comma-separated IPs or CIDRs (e.g. the cloudflared connector's address).
     # Only when the immediate peer is in this set does the API read

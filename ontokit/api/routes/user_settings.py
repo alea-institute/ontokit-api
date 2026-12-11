@@ -21,14 +21,16 @@ a GitHub credential, and nothing here comes back.
 """
 
 import logging
-from typing import Annotated
+from typing import Annotated, cast
 from uuid import UUID
 
 from fastapi import APIRouter, Depends, HTTPException, Query, status
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from ontokit.api.utils.redis import get_arq_pool
 from ontokit.core.auth import RequiredUser, require_authenticated_identity
+from ontokit.core.config import settings
 from ontokit.core.database import get_db
 from ontokit.core.encryption import decrypt_token
 from ontokit.models.user_github_token import UserGitHubToken
@@ -41,12 +43,27 @@ from ontokit.schemas.user_settings import (
     UserSearchResponse,
     UserSearchResult,
 )
+from ontokit.services.caller_rate_limiter import (
+    CallerLimiterRedis,
+    LimiterOutcome,
+    check_caller_limit,
+)
 from ontokit.services.commit_identity import CommitIdentityService, noreply_alias
 from ontokit.services.github_service import GitHubService, get_github_service
 from ontokit.services.project_service import get_project_service
 from ontokit.services.user_service import UserService, get_user_service
 
 logger = logging.getLogger(__name__)
+
+
+async def get_limiter_redis() -> CallerLimiterRedis | None:
+    """Redis client for the caller limiter, or ``None`` when unreachable."""
+    try:
+        return cast("CallerLimiterRedis", await get_arq_pool())
+    except Exception:  # noqa: BLE001 — an unreachable pool is a limiter outcome
+        logger.warning("Redis unavailable for the caller rate limiter")
+        return None
+
 
 router = APIRouter()
 
@@ -132,6 +149,7 @@ async def search_users(
     user: RequiredUser,
     db: Annotated[AsyncSession, Depends(get_db)],
     user_service: Annotated[UserService, Depends(get_user_service)],
+    limiter_redis: Annotated[CallerLimiterRedis | None, Depends(get_limiter_redis)],
     project_id: Annotated[
         UUID,
         Query(description="Project the caller is adding a member to; the caller must manage it"),
@@ -156,6 +174,21 @@ async def search_users(
     await get_project_service(db).require_member_manager(
         project_id, user, detail="Only a project owner or admin can search users"
     )
+    # Meter after authorization so refused callers cannot spend a budget, and
+    # before the directory lookup. Fail open: the route is read-only and already
+    # limited to project administrators.
+    decision = await check_caller_limit(
+        limiter_redis,
+        "user_search",
+        user.id,
+        limit=settings.user_search_rate_limit_per_minute,
+    )
+    if decision.outcome is LimiterOutcome.OVER_LIMIT:
+        raise HTTPException(
+            status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+            detail="Too many user searches. Try again shortly.",
+            headers={"Retry-After": str(decision.retry_after)},
+        )
     results, total = await user_service.search_users(query=q, limit=limit)
 
     items = [
