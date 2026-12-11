@@ -103,6 +103,34 @@ class _PendingSuggestionPullRequest:
     external_finalization: _ExternalPRFinalization | None = None
 
 
+SUGGESTION_BRANCH_PREFIX = "suggest/"
+_MEMBER_SEGMENT = "member"
+
+
+def suggestion_branch_name(session_id: str) -> str:
+    """Return the branch name for a signed-in suggestion session.
+
+    The name carries no user material. Older branches embed the first eight
+    characters of the user ID in the middle segment; they stay valid and
+    ``parse_suggestion_branch`` still reads them.
+    """
+    return f"{SUGGESTION_BRANCH_PREFIX}{_MEMBER_SEGMENT}/{session_id}"
+
+
+def parse_suggestion_branch(branch: str) -> str | None:
+    """Return the session ID of a suggestion branch, or None for other branches.
+
+    Reads the current shape (``suggest/member/<session>``), the anonymous shape
+    (``suggest/anonymous/<session>``), and the legacy shape
+    (``suggest/<user-id-prefix>/<session>``). The middle segment is never
+    interpreted.
+    """
+    parts = branch.split("/")
+    if len(parts) != 3 or parts[0] != "suggest" or not parts[1] or not parts[2]:
+        return None
+    return parts[2]
+
+
 AUTO_ACCEPT_BATCH_SIZE = 100
 AUTO_ACCEPT_LEASE = timedelta(minutes=15)
 ANONYMOUS_REAPER_BATCH_SIZE = 100
@@ -635,8 +663,7 @@ class SuggestionService:
 
         # Generate identifiers
         session_id = f"s_{secrets.token_hex(8)}"
-        user_prefix = user.id[:8]
-        branch = f"suggest/{user_prefix}/{session_id}"
+        branch = suggestion_branch_name(session_id)
         beacon_token = create_beacon_token(session_id)
 
         # Create the git branch

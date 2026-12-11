@@ -483,7 +483,8 @@ class TestCreateSession:
             result = await service.create_session(PROJECT_ID, user)
 
         assert result.session_id is not None
-        assert result.branch.startswith("suggest/")
+        assert result.branch.startswith("suggest/member/s_")
+        assert user.id[:8] not in result.branch
         mock_git.create_branch.assert_called_once()
 
     @pytest.mark.asyncio
