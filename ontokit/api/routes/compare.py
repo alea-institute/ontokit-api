@@ -34,6 +34,7 @@ from ontokit.schemas.compare import (
     ApplyRequest,
     ApplyResponse,
     BulkDecisionRequest,
+    CascadeOverwrite,
     CompareChangeType,
     CompareFilterSet,
     CompareIRI,
@@ -1261,6 +1262,19 @@ async def _write_decision_plan(
             return DecisionSetResponse(updated=0, closure_applied=0)
 
     direct_ids = {entry.change_id for entry in direct}
+    if not plan.orphans and isinstance(request, DecisionSetRequest) and request.expected_overturns:
+        # The reviewer was shown N > 0 overturns but the cascade is now empty (the
+        # accepted marks or orphans are gone): the preview is stale, so refuse.
+        raise HTTPException(
+            status.HTTP_409_CONFLICT,
+            {
+                "code": "count_mismatch",
+                "will_overwrite": will_overwrite,
+                "cascade": DecisionCascade(
+                    changes=0, will_overwrite=CascadeOverwrite(accepted=0, rejected=0)
+                ).model_dump(),
+            },
+        )
     if plan.orphans:
         policy = request.orphan_policy
         if policy == "reparent":

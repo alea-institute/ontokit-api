@@ -1771,3 +1771,44 @@ def test_expected_overturns_requires_reject_descendants(
 
     assert response.status_code == 422, response.text  # type: ignore[attr-defined]
     assert _marks(store) == {}
+
+
+def test_expected_overturns_positive_with_empty_cascade_is_a_mismatch(
+    orphan_review: tuple[TestClient, dict], store: Session
+) -> None:
+    """Rejecting a leaf orphans nothing; a stale preview that promised overturns is refused."""
+    client, listing = orphan_review
+    child = _change(listing, "Child")
+    body = {
+        **_target(listing),
+        "decisions": [{"change_id": child["change_id"], "decision": "rejected"}],
+        "orphan_policy": "reject_descendants",
+    }
+
+    refused = client.put(DECISIONS, json={**body, "expected_overturns": 2})
+
+    assert refused.status_code == 409, refused.text
+    detail = refused.json()["detail"]
+    assert detail["code"] == "count_mismatch"
+    assert detail["cascade"]["will_overwrite"] == {"accepted": 0, "rejected": 0}
+    assert _marks(store) == {}
+    assert client.put(DECISIONS, json={**body, "expected_overturns": 0}).status_code == 200
+
+
+@pytest.mark.parametrize("value", ["2", 2.5, True, -1, 250_001])
+def test_expected_overturns_rejects_non_integers_and_absurd_values(
+    orphan_review: tuple[TestClient, dict], store: Session, value: object
+) -> None:
+    client, listing = orphan_review
+
+    response = _cascade_reject(client, listing, overwrite=True, expected_overturns=value)
+
+    assert response.status_code == 422, response.text  # type: ignore[attr-defined]
+    assert _marks(store) == {}
+
+
+def test_expected_overturns_bound_matches_the_comparison_limit() -> None:
+    from ontokit.api.routes.compare import MAX_COMPARE_CHANGES
+    from ontokit.schemas.compare import MAX_EXPECTED_OVERTURNS
+
+    assert MAX_EXPECTED_OVERTURNS == MAX_COMPARE_CHANGES

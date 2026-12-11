@@ -17,6 +17,8 @@ invariants below must hold:
 from __future__ import annotations
 
 import asyncio
+import contextlib
+import contextvars
 import itertools
 import os
 import random
@@ -83,6 +85,9 @@ POLICIES = ("reject_descendants", "reparent", "leave_undecided")
 FILENAME = "ontology.ttl"
 
 
+_WRITER: contextvars.ContextVar[str] = contextvars.ContextVar("writer", default="")
+
+
 class Env:
     def __init__(self, factory: async_sessionmaker[AsyncSession], git: BareGitRepositoryService):
         self.factory = factory
@@ -124,6 +129,7 @@ class Env:
     ) -> httpx.Response:
         # A random start delay lets either order, and real overlap, occur across rounds.
         await asyncio.sleep(random.uniform(0, 0.04))
+        _WRITER.set(label)
         response = await self.client.request(method, url, headers={"x-test-user": user}, **kwargs)
         self.statuses.append((label, response.status_code))
         return response
@@ -637,11 +643,57 @@ async def test_expected_overturns_match_mismatch_and_absent(env: Env) -> None:
         await _check_invariants(env, project_id)
 
 
+class _Rendezvous:
+    """Hold both writers after their requests are accepted and before either takes the lock.
+
+    Each writer's ``branch_write_locks`` call waits here until both have arrived, so the
+    two requests are provably in flight together. The designated leader then takes the lock
+    first and the follower waits for the leader to finish, which makes the winner a function
+    of the round instead of scheduler luck.
+    """
+
+    def __init__(self, real: Any, leader: str) -> None:
+        self.real = real
+        self.leader = leader
+        self.arrived: set[str] = set()
+        self.both_in_flight = asyncio.Event()
+        self.leader_done = asyncio.Event()
+        self.max_in_flight = 0
+
+    @contextlib.asynccontextmanager
+    async def __call__(self, db: Any, project_id: UUID, branches: set[str]) -> AsyncIterator[None]:
+        who = _WRITER.get()
+        if who not in ("cascade", "accept"):
+            async with self.real(db, project_id, branches):
+                yield
+            return
+        self.arrived.add(who)
+        self.max_in_flight = max(self.max_in_flight, len(self.arrived))
+        if len(self.arrived) == 2:
+            self.both_in_flight.set()
+        await asyncio.wait_for(self.both_in_flight.wait(), timeout=30)
+        if who != self.leader:
+            await asyncio.wait_for(self.leader_done.wait(), timeout=30)
+        try:
+            async with self.real(db, project_id, branches):
+                yield
+        finally:
+            if who == self.leader:
+                self.leader_done.set()
+
+
 @pytest.mark.asyncio
 async def test_cascade_with_precondition_races_an_acceptance(env: Env) -> None:
-    """The reviewer confirmed overturning Iguana (2 marks); another reviewer accepts Gecko at once."""
+    """The reviewer confirmed overturning Iguana (2 marks); another reviewer accepts Gecko at once.
+
+    Every round forces both requests to be in flight together (neither can take the lock until
+    both have reached it), alternates which writer takes the lock first, and requires exactly one
+    store plus one refusal. Across rounds each writer must win at least once.
+    """
+    from ontokit.api.routes import compare as compare_routes
+
     winners: dict[str, int] = {"cascade": 0, "accept": 0}
-    for _ in range(ITERATIONS):
+    for round_number in range(max(ITERATIONS, 2)):
         env.statuses.clear()
         project_id = await env.seed()
         listing = await _accept_baseline(env, project_id)
@@ -654,41 +706,45 @@ async def test_cascade_with_precondition_races_an_acceptance(env: Env) -> None:
         )
         assert iguana.status_code == 200, iguana.text
         gecko = _entity_changes(listing, "Gecko")
-        cascade, accept = await asyncio.gather(
-            env.call(
-                "cascade",
-                "PUT",
-                _decisions(project_id),
-                "reviewer-a",
-                json=_cascade(listing, overwrite=True, expected_overturns=2),
-            ),
-            env.call(
-                "accept",
-                "PUT",
-                _decisions(project_id),
-                "reviewer-b",
-                json=_write_body(listing, gecko, "accepted", None, None),
-            ),
-        )
+        leader = "cascade" if round_number % 2 == 0 else "accept"
+        rendezvous = _Rendezvous(compare_routes.branch_write_locks, leader)
+        with patch.object(compare_routes, "branch_write_locks", rendezvous):
+            cascade, accept = await asyncio.gather(
+                env.call(
+                    "cascade",
+                    "PUT",
+                    _decisions(project_id),
+                    "reviewer-a",
+                    json=_cascade(listing, overwrite=True, expected_overturns=2),
+                ),
+                env.call(
+                    "accept",
+                    "PUT",
+                    _decisions(project_id),
+                    "reviewer-b",
+                    json=_write_body(listing, gecko, "accepted", None, None),
+                ),
+            )
+        assert rendezvous.max_in_flight == 2, "the writers never overlapped"
         marks = await _marks(env, project_id)
-        # Exactly one writer wins; the loser stores nothing.
-        assert sorted([cascade.status_code, accept.status_code])[0] == 200, (
-            cascade.text,
-            accept.text,
-        )
-        assert 200 in (cascade.status_code, accept.status_code)
-        assert {cascade.status_code, accept.status_code} != {200}, (cascade.text, accept.text)
-        if cascade.status_code == 200:
+        if leader == "cascade":
             winners["cascade"] += 1
-            assert accept.status_code in (409, 422), accept.text
+            assert (cascade.status_code, accept.status_code) == (200, 409), (
+                cascade.text,
+                accept.text,
+            )
             assert all(marks[change] == "rejected" for change in gecko)
         else:
             winners["accept"] += 1
-            assert cascade.status_code == 409, cascade.text
+            assert (cascade.status_code, accept.status_code) == (409, 200), (
+                cascade.text,
+                accept.text,
+            )
             detail = cascade.json()["detail"]
             assert detail["code"] == "count_mismatch"
             assert detail["cascade"]["will_overwrite"]["accepted"] == 4
             assert all(marks[change] == "accepted" for change in gecko)
             assert marks[_declaration(listing, "Reptile")] == "accepted"
         await _check_invariants(env, project_id)
+    assert winners["cascade"] >= 1 and winners["accept"] >= 1, winners
     print(f"winners: {winners}")

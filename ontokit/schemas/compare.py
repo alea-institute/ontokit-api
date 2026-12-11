@@ -176,6 +176,11 @@ class _DecisionWrite(_DecisionTarget):
         return self
 
 
+#: A cascade cannot overturn more accepted marks than a comparison can hold; this matches
+#: ``MAX_COMPARE_CHANGES`` in ``ontokit.api.routes.compare`` (a test pins the two together).
+MAX_EXPECTED_OVERTURNS = 250_000
+
+
 class DecisionSetRequest(_DecisionWrite):
     decisions: list[DecisionEntry] = Field(min_length=1, max_length=500)
     overwrite: bool = Field(
@@ -188,6 +193,10 @@ class DecisionSetRequest(_DecisionWrite):
     expected_overturns: int | None = Field(
         default=None,
         ge=0,
+        # Strict so a JSON string such as "2" is a 422, not a silent coercion: the value
+        # is a count the reviewer was shown, and a precondition must not be guessed at.
+        strict=True,
+        le=MAX_EXPECTED_OVERTURNS,
         description=(
             "Optional precondition for a reject_descendants cascade: the number of accepted "
             "marks the reviewer was shown it would overturn. Checked under the write lock; "
