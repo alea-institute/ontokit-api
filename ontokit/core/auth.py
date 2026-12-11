@@ -84,6 +84,15 @@ ANONYMOUS_USER = CurrentUser(
 )
 
 
+def has_project_admin_access(user_role: str | None, user: CurrentUser) -> bool:
+    """Whether ``user`` may administer a project: its owner, an admin, or a superadmin.
+
+    One rule for the remote-sync routes and the GitHub integration reads, so the two
+    surfaces cannot disagree about who the administrators are.
+    """
+    return user_role in ("owner", "admin") or user.is_superadmin
+
+
 def require_authenticated_identity(user: CurrentUser) -> None:
     """Reject the explicit disabled-auth identity at sensitive boundaries."""
     if user.is_anonymous:

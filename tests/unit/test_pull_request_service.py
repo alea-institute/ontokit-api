@@ -14,6 +14,7 @@ from httpx import ASGITransport, AsyncClient
 
 from ontokit.api.routes import pull_requests
 from ontokit.core.auth import CurrentUser, get_current_user, get_current_user_optional
+from ontokit.core.config import settings
 from ontokit.models.pull_request import PRStatus, ReviewStatus
 from ontokit.schemas.pull_request import (
     CommentCreate,
@@ -2194,6 +2195,50 @@ class TestGitHubIntegration:
 
         result = await service.get_github_integration(PROJECT_ID, user)
         assert result is None
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("role", "superadmin", "allowed"),
+        [
+            ("owner", False, True),
+            ("admin", False, True),
+            ("editor", False, False),
+            ("viewer", False, False),
+            (None, False, False),
+            (None, True, True),  # a superadmin who is not a member
+            ("viewer", True, True),
+        ],
+    )
+    async def test_get_github_integration_role_matrix(
+        self,
+        service: PullRequestService,
+        mock_db: AsyncMock,
+        monkeypatch: pytest.MonkeyPatch,
+        role: str | None,
+        superadmin: bool,
+        allowed: bool,
+    ) -> None:
+        """Owner, admin, and superadmin read the integration, as they do for remote sync."""
+        user_id = "matrix-user-id"
+        members = [_make_member(OWNER_ID, "owner")]
+        if role:
+            members.append(_make_member(user_id, role))
+        project = _make_project(members=members)
+        monkeypatch.setattr(settings, "superadmin_user_ids", user_id if superadmin else "")
+
+        project_result = MagicMock()
+        project_result.scalar_one_or_none.return_value = project
+        gh_result = MagicMock()
+        gh_result.scalar_one_or_none.return_value = None
+        mock_db.execute.side_effect = [project_result, gh_result]
+
+        user = _make_user(user_id)
+        if allowed:
+            assert await service.get_github_integration(PROJECT_ID, user) is None
+        else:
+            with pytest.raises(HTTPException) as exc_info:
+                await service.get_github_integration(PROJECT_ID, user)
+            assert exc_info.value.status_code == 403
 
     @pytest.mark.asyncio
     async def test_create_github_integration_non_owner(
