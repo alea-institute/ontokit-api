@@ -21,14 +21,13 @@ a GitHub credential, and nothing here comes back.
 """
 
 import logging
-from typing import Annotated, cast
+from typing import Annotated
 from uuid import UUID
 
 from fastapi import APIRouter, Depends, HTTPException, Query, status
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from ontokit.api.utils.redis import get_arq_pool
 from ontokit.core.auth import RequiredUser, require_authenticated_identity
 from ontokit.core.config import settings
 from ontokit.core.database import get_db
@@ -47,6 +46,7 @@ from ontokit.services.caller_rate_limiter import (
     CallerLimiterRedis,
     LimiterOutcome,
     check_caller_limit,
+    get_limiter_redis,
 )
 from ontokit.services.commit_identity import CommitIdentityService, noreply_alias
 from ontokit.services.github_service import GitHubService, get_github_service
@@ -54,15 +54,6 @@ from ontokit.services.project_service import get_project_service
 from ontokit.services.user_service import UserService, get_user_service
 
 logger = logging.getLogger(__name__)
-
-
-async def get_limiter_redis() -> CallerLimiterRedis | None:
-    """Redis client for the caller limiter, or ``None`` when unreachable."""
-    try:
-        return cast("CallerLimiterRedis", await get_arq_pool())
-    except Exception:  # noqa: BLE001 — an unreachable pool is a limiter outcome
-        logger.warning("Redis unavailable for the caller rate limiter")
-        return None
 
 
 router = APIRouter()

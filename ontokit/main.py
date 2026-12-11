@@ -180,6 +180,14 @@ async def lifespan(_app: FastAPI) -> AsyncGenerator[None, None]:
     except Exception:
         logger.exception("Error closing ARQ Redis pool")
 
+    # Close the caller rate limiter's Redis client
+    try:
+        from ontokit.services.caller_rate_limiter import close_limiter_redis
+
+        await close_limiter_redis()
+    except Exception:
+        logger.exception("Error closing the caller rate limiter's Redis client")
+
     # Dispose of the async SQLAlchemy engine (closes the connection pool)
     try:
         await engine.dispose()
