@@ -128,6 +128,13 @@ class TestMiddlewareRegistered:
         # SecurityHeadersMiddleware should add common security headers
         assert "x-content-type-options" in response.headers
 
+    def test_cors_exposes_retry_after(self, client: TestClient) -> None:
+        """Cross-origin responses expose Retry-After so browsers can read a 429 delay."""
+        origin = settings.cors_origins[0]
+        response = client.get("/health", headers={"Origin": origin})
+        exposed = response.headers.get("access-control-expose-headers", "")
+        assert "Retry-After" in exposed
+
 
 class TestUnhandledExceptionHandler:
     """Tests for the catch-all Exception handler (issue #98 follow-up).
@@ -302,12 +309,8 @@ class TestLifespan:
         ready_hook = Mock()
         qa_hook = Mock()
         monkeypatch.setattr(settings, "auth_mode", "disabled", raising=False)
-        monkeypatch.setattr(
-            settings, "pr_party_reviewers", "zit-damien:damienriehl", raising=False
-        )
-        monkeypatch.setattr(
-            "ontokit.services.pr_party_credentials.reconcile_reviewers", reconcile
-        )
+        monkeypatch.setattr(settings, "pr_party_reviewers", "zit-damien:damienriehl", raising=False)
+        monkeypatch.setattr("ontokit.services.pr_party_credentials.reconcile_reviewers", reconcile)
         monkeypatch.setattr(
             "ontokit.services.pr_party_notifications.register_ready_hook", ready_hook
         )
