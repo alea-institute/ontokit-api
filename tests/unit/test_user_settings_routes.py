@@ -12,6 +12,7 @@ import pytest
 from fastapi.testclient import TestClient
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from ontokit.api.routes.user_settings import get_limiter_redis
 from ontokit.core.auth import CurrentUser, get_current_user, get_current_user_optional
 from ontokit.core.database import get_db
 from ontokit.main import app
@@ -172,9 +173,83 @@ def search_as() -> Generator[Callable[..., tuple[TestClient, AsyncMock]], None, 
 
     app.dependency_overrides[get_db] = _db
     app.dependency_overrides[get_user_service] = lambda: directory
+    app.dependency_overrides[get_limiter_redis] = lambda: None
     with patch.object(ProjectService, "_get_project", new_callable=AsyncMock) as loader:
         yield _sign_in
     app.dependency_overrides.clear()
+
+
+class _CountingRedis:
+    """Fake Redis whose eval counts per key, like the limiter's Lua script."""
+
+    def __init__(self) -> None:
+        self.counts: dict[str, int] = {}
+
+    async def eval(self, _script: str, _numkeys: int, key: str, _window: int) -> list[int]:
+        self.counts[key] = self.counts.get(key, 0) + 1
+        return [self.counts[key], 42]
+
+
+class TestSearchUsersRateLimit:
+    """GET /api/v1/users/search is limited per caller, not per proxy address."""
+
+    def test_caller_over_limit_gets_429_with_retry_after(
+        self,
+        search_as: Callable[..., tuple[TestClient, AsyncMock]],
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        monkeypatch.setattr("ontokit.core.config.settings.user_search_rate_limit_per_minute", 2)
+        redis = _CountingRedis()
+        app.dependency_overrides[get_limiter_redis] = lambda: redis
+        client, directory = search_as("owner-id")
+        params = {"q": "alice", "project_id": PROJECT_ID}
+        assert client.get("/api/v1/users/search", params=params).status_code == 200
+        assert client.get("/api/v1/users/search", params=params).status_code == 200
+        blocked = client.get("/api/v1/users/search", params=params)
+        assert blocked.status_code == 429
+        assert blocked.headers["Retry-After"] == "42"
+        assert directory.search_users.await_count == 2
+
+    def test_budget_is_per_user(
+        self,
+        search_as: Callable[..., tuple[TestClient, AsyncMock]],
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        monkeypatch.setattr("ontokit.core.config.settings.user_search_rate_limit_per_minute", 1)
+        redis = _CountingRedis()
+        app.dependency_overrides[get_limiter_redis] = lambda: redis
+        params = {"q": "alice", "project_id": PROJECT_ID}
+        client, _ = search_as("owner-id")
+        assert client.get("/api/v1/users/search", params=params).status_code == 200
+        assert client.get("/api/v1/users/search", params=params).status_code == 429
+        client, _ = search_as("admin-id")
+        assert client.get("/api/v1/users/search", params=params).status_code == 200
+        assert set(redis.counts) == {
+            "ratelimit:caller:user_search:owner-id",
+            "ratelimit:caller:user_search:admin-id",
+        }
+
+    def test_refused_callers_spend_no_budget(
+        self, search_as: Callable[..., tuple[TestClient, AsyncMock]]
+    ) -> None:
+        redis = _CountingRedis()
+        app.dependency_overrides[get_limiter_redis] = lambda: redis
+        client, _ = search_as("viewer-id")
+        response = client.get(
+            "/api/v1/users/search", params={"q": "alice", "project_id": PROJECT_ID}
+        )
+        assert response.status_code == 403
+        assert redis.counts == {}
+
+    def test_redis_outage_fails_open(
+        self, search_as: Callable[..., tuple[TestClient, AsyncMock]]
+    ) -> None:
+        app.dependency_overrides[get_limiter_redis] = lambda: None
+        client, _ = search_as("owner-id")
+        response = client.get(
+            "/api/v1/users/search", params={"q": "alice", "project_id": PROJECT_ID}
+        )
+        assert response.status_code == 200
 
 
 class TestSearchUsers:
