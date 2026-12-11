@@ -1677,3 +1677,97 @@ def test_cascade_without_accepted_marks_needs_no_overwrite(
         },
     )
     assert response.status_code == 200, response.text
+
+
+def _cascade_reject(client: TestClient, listing: dict, **extra: object) -> object:
+    parent = _change(listing, "Parent")
+    return client.put(
+        DECISIONS,
+        json={
+            **_target(listing),
+            "decisions": [{"change_id": parent["change_id"], "decision": "rejected"}],
+            "orphan_policy": "reject_descendants",
+            **extra,
+        },
+    )
+
+
+def _marks(store: Session) -> dict[str, str]:
+    return {r.change_id: r.decision for r in store.scalars(select(CompareDecision))}
+
+
+def test_expected_overturns_match_writes(
+    orphan_review: tuple[TestClient, dict], store: Session
+) -> None:
+    client, listing = orphan_review
+    child = _accept_child(client, listing)
+    preview = client.post(
+        f"{DECISIONS}/preview",
+        json={
+            **_target(listing),
+            "decision": "rejected",
+            "change_ids": [_change(listing, "Parent")["change_id"]],
+        },
+    ).json()
+    shown = preview["cascade"]["will_overwrite"]["accepted"]
+    assert shown >= 1
+
+    response = _cascade_reject(client, listing, overwrite=True, expected_overturns=shown)
+
+    assert response.status_code == 200, response.text  # type: ignore[attr-defined]
+    assert _marks(store)[child] == "rejected"
+
+
+@pytest.mark.parametrize("overwrite", [True, False])
+def test_expected_overturns_mismatch_refuses_without_writing(
+    orphan_review: tuple[TestClient, dict], store: Session, overwrite: bool
+) -> None:
+    client, listing = orphan_review
+    child = _accept_child(client, listing)
+    before = _marks(store)
+
+    # The dialog showed no overturned acceptance; one has landed since.
+    response = _cascade_reject(client, listing, overwrite=overwrite, expected_overturns=0)
+
+    assert response.status_code == 409, response.text  # type: ignore[attr-defined]
+    detail = response.json()["detail"]  # type: ignore[attr-defined]
+    assert detail["code"] == "count_mismatch"
+    assert detail["cascade"]["will_overwrite"]["accepted"] >= 1
+    assert _marks(store) == before
+    assert before[child] == "accepted"
+
+
+def test_expected_overturns_absent_keeps_todays_behavior(
+    orphan_review: tuple[TestClient, dict], store: Session
+) -> None:
+    client, listing = orphan_review
+    child = _accept_child(client, listing)
+
+    response = _cascade_reject(client, listing, overwrite=True)
+
+    assert response.status_code == 200, response.text  # type: ignore[attr-defined]
+    assert _marks(store)[child] == "rejected"
+
+
+def test_expected_overturns_zero_matches_a_clean_cascade(
+    orphan_review: tuple[TestClient, dict], store: Session
+) -> None:
+    client, listing = orphan_review
+
+    response = _cascade_reject(client, listing, expected_overturns=0)
+
+    assert response.status_code == 200, response.text  # type: ignore[attr-defined]
+    assert _marks(store)[_change(listing, "Child")["change_id"]] == "rejected"
+
+
+def test_expected_overturns_requires_reject_descendants(
+    orphan_review: tuple[TestClient, dict], store: Session
+) -> None:
+    client, listing = orphan_review
+
+    response = _cascade_reject(
+        client, listing, orphan_policy="leave_undecided", expected_overturns=0
+    )
+
+    assert response.status_code == 422, response.text  # type: ignore[attr-defined]
+    assert _marks(store) == {}

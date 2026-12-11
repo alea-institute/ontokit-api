@@ -576,3 +576,119 @@ async def test_branch_head_compare_and_swap_admits_one_writer(env: Env) -> None:
             == len(list(Graph().parse(data=DRAFT, format="turtle").subjects(RDF.type, OWL.Class)))
             + 1
         )
+
+
+# ``expected_overturns``: the precondition is checked under the branch write lock in the
+# same transaction as the write, so an acceptance that lands after the reviewer saw the
+# count is never overturned silently.
+
+
+async def _marks(env: Env, project_id: UUID) -> dict[str, str]:
+    async with env.factory() as db:
+        rows = await db.scalars(
+            select(CompareDecision).where(CompareDecision.project_id == project_id)
+        )
+        return {row.change_id: row.decision for row in rows}
+
+
+def _cascade(listing: dict[str, Any], **extra: Any) -> dict[str, Any]:
+    body = _write_body(
+        listing, [_declaration(listing, "Reptile")], "rejected", "reject_descendants", None
+    )
+    return {**body, **extra}
+
+
+@pytest.mark.asyncio
+async def test_expected_overturns_match_mismatch_and_absent(env: Env) -> None:
+    # Accepting Gecko accepts its declaration and its parent link: two marks.
+    for extra, accepted_first, status in (
+        ({"expected_overturns": 2, "overwrite": True}, True, 200),
+        ({"expected_overturns": 0, "overwrite": True}, True, 409),
+        ({"expected_overturns": 0}, False, 200),
+        ({"overwrite": True}, True, 200),
+    ):
+        project_id = await env.seed()
+        listing = await _accept_baseline(env, project_id)
+        gecko = _entity_changes(listing, "Gecko")
+        if accepted_first:
+            accepted = await env.call(
+                "accept",
+                "PUT",
+                _decisions(project_id),
+                "reviewer-b",
+                json=_write_body(listing, gecko, "accepted", None, None),
+            )
+            assert accepted.status_code == 200, accepted.text
+        before = await _marks(env, project_id)
+
+        response = await env.call(
+            "cascade", "PUT", _decisions(project_id), json=_cascade(listing, **extra)
+        )
+
+        assert response.status_code == status, (extra, response.text)
+        after = await _marks(env, project_id)
+        if status == 409:
+            detail = response.json()["detail"]
+            assert detail["code"] == "count_mismatch"
+            assert detail["cascade"]["will_overwrite"]["accepted"] == 2
+            assert after == before
+        else:
+            assert all(after[change] == "rejected" for change in gecko)
+        await _check_invariants(env, project_id)
+
+
+@pytest.mark.asyncio
+async def test_cascade_with_precondition_races_an_acceptance(env: Env) -> None:
+    """The reviewer confirmed overturning Iguana (2 marks); another reviewer accepts Gecko at once."""
+    winners: dict[str, int] = {"cascade": 0, "accept": 0}
+    for _ in range(ITERATIONS):
+        env.statuses.clear()
+        project_id = await env.seed()
+        listing = await _accept_baseline(env, project_id)
+        iguana = await env.call(
+            "iguana",
+            "PUT",
+            _decisions(project_id),
+            "reviewer-b",
+            json=_write_body(listing, _entity_changes(listing, "Iguana"), "accepted", None, None),
+        )
+        assert iguana.status_code == 200, iguana.text
+        gecko = _entity_changes(listing, "Gecko")
+        cascade, accept = await asyncio.gather(
+            env.call(
+                "cascade",
+                "PUT",
+                _decisions(project_id),
+                "reviewer-a",
+                json=_cascade(listing, overwrite=True, expected_overturns=2),
+            ),
+            env.call(
+                "accept",
+                "PUT",
+                _decisions(project_id),
+                "reviewer-b",
+                json=_write_body(listing, gecko, "accepted", None, None),
+            ),
+        )
+        marks = await _marks(env, project_id)
+        # Exactly one writer wins; the loser stores nothing.
+        assert sorted([cascade.status_code, accept.status_code])[0] == 200, (
+            cascade.text,
+            accept.text,
+        )
+        assert 200 in (cascade.status_code, accept.status_code)
+        assert {cascade.status_code, accept.status_code} != {200}, (cascade.text, accept.text)
+        if cascade.status_code == 200:
+            winners["cascade"] += 1
+            assert accept.status_code in (409, 422), accept.text
+            assert all(marks[change] == "rejected" for change in gecko)
+        else:
+            winners["accept"] += 1
+            assert cascade.status_code == 409, cascade.text
+            detail = cascade.json()["detail"]
+            assert detail["code"] == "count_mismatch"
+            assert detail["cascade"]["will_overwrite"]["accepted"] == 4
+            assert all(marks[change] == "accepted" for change in gecko)
+            assert marks[_declaration(listing, "Reptile")] == "accepted"
+        await _check_invariants(env, project_id)
+    print(f"winners: {winners}")

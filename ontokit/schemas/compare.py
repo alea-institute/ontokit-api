@@ -185,6 +185,22 @@ class DecisionSetRequest(_DecisionWrite):
             "has no other effect on PUT."
         ),
     )
+    expected_overturns: int | None = Field(
+        default=None,
+        ge=0,
+        description=(
+            "Optional precondition for a reject_descendants cascade: the number of accepted "
+            "marks the reviewer was shown it would overturn. Checked under the write lock; "
+            "if the cascade would overturn a different number, nothing is stored and the "
+            "response is 409 count_mismatch with the current cascade. Omit for no check."
+        ),
+    )
+
+    @model_validator(mode="after")
+    def validate_expected_overturns(self) -> DecisionSetRequest:
+        if self.expected_overturns is not None and self.orphan_policy != "reject_descendants":
+            raise ValueError("expected_overturns requires the reject_descendants policy")
+        return self
 
 
 class CompareFilterSet(BaseModel):
