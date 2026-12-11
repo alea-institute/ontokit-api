@@ -1,9 +1,11 @@
 ---
 title: "fix: translation entity-state no longer blocks the event loop"
 date: 2026-11-04
-status: active
+status: completed
 type: fix
 ---
+
+> Completed. Change 2 (thread the parse) shipped in #82 (`fd52eff6`). Change 1 (skip the parse when no record is `verified`) shipped in #111, which also added `tests/unit/test_translation_coverage_conditional_graph.py`. Change 3 held.
 
 # Translation entity-state: stop parsing the whole ontology on every click
 
