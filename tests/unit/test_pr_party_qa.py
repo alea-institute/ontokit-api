@@ -290,8 +290,8 @@ def wired(authed_client: tuple[TestClient, AsyncMock]) -> Any:
         reader = _FakeReader(prs)
         redis = redis if redis is not None else _FakeRedis()
 
-        probe_app.dependency_overrides[get_credential_service] = lambda: _FakeCredentialServiceForAuth(
-            reviewer
+        probe_app.dependency_overrides[get_credential_service] = lambda: (
+            _FakeCredentialServiceForAuth(reviewer)
         )
         probe_app.dependency_overrides[get_queue_reader] = lambda: reader
         probe_app.dependency_overrides[get_qa_service] = lambda: service

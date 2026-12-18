@@ -40,9 +40,7 @@ def _patch_access(allowed: bool = True, status_code: int = 403) -> MagicMock:
     if allowed:
         service.get = AsyncMock(return_value=MagicMock(user_role="editor"))
     else:
-        service.get = AsyncMock(
-            side_effect=HTTPException(status_code=status_code, detail="denied")
-        )
+        service.get = AsyncMock(side_effect=HTTPException(status_code=status_code, detail="denied"))
     return service
 
 
@@ -58,9 +56,7 @@ def test_private_project_denied_before_check_runs(
             "ontokit.api.routes.duplicate_check.get_project_service",
             return_value=_patch_access(allowed=False, status_code=403),
         ),
-        patch(
-            "ontokit.api.routes.duplicate_check.DuplicateCheckService"
-        ) as service_cls,
+        patch("ontokit.api.routes.duplicate_check.DuplicateCheckService") as service_cls,
     ):
         resp = authed_client[0].post(URL, json=BODY)
 
@@ -80,9 +76,7 @@ def test_unknown_project_404(authed_client: tuple[TestClient, AsyncMock]) -> Non
 
 def test_public_project_rejects_anonymous_before_check_runs(client: TestClient) -> None:
     """Anonymous callers cannot spend a public project's stored embedding key."""
-    with patch(
-        "ontokit.api.routes.duplicate_check.DuplicateCheckService"
-    ) as service_cls:
+    with patch("ontokit.api.routes.duplicate_check.DuplicateCheckService") as service_cls:
         resp = client.post(URL, json=BODY)
 
     assert resp.status_code == 401
@@ -102,9 +96,7 @@ def test_request_fields_forwarded_to_service(
             "ontokit.api.routes.duplicate_check.get_project_service",
             return_value=_patch_access(allowed=True),
         ),
-        patch(
-            "ontokit.api.routes.duplicate_check.DuplicateCheckService"
-        ) as service_cls,
+        patch("ontokit.api.routes.duplicate_check.DuplicateCheckService") as service_cls,
     ):
         service_cls.return_value.check = check
         resp = authed_client[0].post(URL, json=BODY)
@@ -137,9 +129,7 @@ def test_branch_field_removed_and_never_forwarded(
             "ontokit.api.routes.duplicate_check.get_project_service",
             return_value=_patch_access(allowed=True),
         ),
-        patch(
-            "ontokit.api.routes.duplicate_check.DuplicateCheckService"
-        ) as service_cls,
+        patch("ontokit.api.routes.duplicate_check.DuplicateCheckService") as service_cls,
     ):
         service_cls.return_value.check = check
         # A stray branch key is ignored by the schema, request still succeeds.

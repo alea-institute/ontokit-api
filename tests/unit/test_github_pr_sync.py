@@ -435,14 +435,18 @@ async def test_superseded_open_side_effect_reconciles_latest_closed_generation()
         generation=1,
     )
 
-    intents = [call.kwargs["intent"] for call in service.github_reconciler.reconcile.await_args_list]
+    intents = [
+        call.kwargs["intent"] for call in service.github_reconciler.reconcile.await_args_list
+    ]
     assert [intent.state for intent in intents] == ["open", "closed"]
     assert latest_closed.github_sync_generation == 3
     assert latest_closed.github_sync_status == GitHubSyncStatus.SYNCED.value
 
 
 @pytest.mark.asyncio
-async def test_repo_reconfiguration_ignores_stored_number_and_discovers_exact_current_mirror() -> None:
+async def test_repo_reconfiguration_ignores_stored_number_and_discovers_exact_current_mirror() -> (
+    None
+):
     github = MagicMock()
     github.get_pull_request_or_none = AsyncMock()
     github.list_pull_requests = AsyncMock(return_value=[_github_pr(number=77)])
@@ -513,7 +517,9 @@ async def test_wrong_head_or_base_is_never_mutated_even_in_same_repository() -> 
 
 
 @pytest.mark.asyncio
-async def test_transient_stored_mirror_verification_failure_never_falls_through_to_mutation() -> None:
+async def test_transient_stored_mirror_verification_failure_never_falls_through_to_mutation() -> (
+    None
+):
     github = MagicMock()
     github.get_pull_request_or_none = AsyncMock(side_effect=RuntimeError("temporary failure"))
     github.list_pull_requests = AsyncMock()

@@ -200,9 +200,13 @@ def test_pair_identity_is_canonical_when_detector_roles_reverse() -> None:
         **common,
     )
 
-    assert forward[:2] == reverse[:2] == (
-        "https://example.test/A",
-        "https://example.test/B",
+    assert (
+        forward[:2]
+        == reverse[:2]
+        == (
+            "https://example.test/A",
+            "https://example.test/B",
+        )
     )
 
 
