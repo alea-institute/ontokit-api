@@ -17,3 +17,10 @@ MAX_DRAFT_REQUEST_BYTES = MAX_TURTLE_PAYLOAD_BYTES + 64 * 1024
 # are small. These caps bound Git history growth and cumulative request work.
 MAX_ANONYMOUS_SESSION_COMMITS = 100
 MAX_ANONYMOUS_SESSION_BYTES = 250 * 1024 * 1024
+
+# Request lists that fan out into per-item work (one query, one review, one git
+# write) are capped so a single request cannot run unbounded. 500 matches the
+# compare-review bulk decision route; IRIs match the String(2000) IRI columns.
+MAX_BULK_REQUEST_ITEMS = 500
+MAX_VALIDATE_PARENT_IRIS = 100
+MAX_IRI_LENGTH = 2000

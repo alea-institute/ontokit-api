@@ -10,6 +10,8 @@ from uuid import UUID
 
 from pydantic import BaseModel, Field, field_validator
 
+from ontokit.core.limits import MAX_BULK_REQUEST_ITEMS
+
 _BCP47_RE = re.compile(r"^[A-Za-z]{2,8}(?:-[A-Za-z0-9]{1,8})*$")
 
 
@@ -139,7 +141,8 @@ class TranslationReviewRequest(BaseModel):
 
 
 class TranslationBulkConfirmRequest(TranslationReviewRequest):
-    record_ids: list[UUID] = Field(min_length=1)
+    # Each record runs a full review, git write included, inside this request.
+    record_ids: list[UUID] = Field(min_length=1, max_length=MAX_BULK_REQUEST_ITEMS)
 
 
 class TranslationRecordSummary(BaseModel):

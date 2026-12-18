@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
-from typing import Literal
+from typing import Annotated, Literal
 
-from pydantic import BaseModel
+from pydantic import BaseModel, Field, StringConstraints
+
+from ontokit.core.limits import MAX_BULK_REQUEST_ITEMS, MAX_IRI_LENGTH
 
 EmbeddingProvider = Literal["local", "openai", "voyage"]
 
@@ -65,11 +67,15 @@ class SimilarEntity(BaseModel):
     deprecated: bool = False
 
 
+_IRI = Annotated[str, StringConstraints(max_length=MAX_IRI_LENGTH)]
+
+
 class RankSuggestionRequest(BaseModel):
-    context_iri: str
-    candidates: list[str]
+    context_iri: _IRI
+    # Candidates bind one SQL parameter each; asyncpg refuses more than 32,767.
+    candidates: list[_IRI] = Field(max_length=MAX_BULK_REQUEST_ITEMS)
     relationship: Literal["parent", "equivalent", "domain", "range"]
-    branch: str | None = None
+    branch: str | None = Field(default=None, max_length=255)
 
 
 class RankedCandidate(BaseModel):

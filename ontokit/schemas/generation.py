@@ -16,10 +16,12 @@ Design decisions (per 13-CONTEXT.md):
 
 from __future__ import annotations
 
-from typing import Any, Literal
+from typing import Annotated, Any, Literal
 from uuid import uuid4
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, StringConstraints
+
+from ontokit.core.limits import MAX_BULK_REQUEST_ITEMS, MAX_IRI_LENGTH, MAX_VALIDATE_PARENT_IRIS
 
 # ---------------------------------------------------------------------------
 # Type literals
@@ -224,10 +226,17 @@ class ValidateEntityRequest(BaseModel):
     primarily for user-written suggestions.
     """
 
-    entity_iri: str | None = None  # Optional — if not set, IRI will be minted
+    entity_iri: str | None = Field(  # Optional — if not set, IRI will be minted
+        default=None, max_length=MAX_IRI_LENGTH
+    )
     label: str
-    parent_iris: list[str]
-    labels: list[dict[str, str]]  # Each entry: {"lang": "en", "value": "..."}
+    # VALID-03 runs one recursive ancestor query per parent.
+    parent_iris: list[Annotated[str, StringConstraints(max_length=MAX_IRI_LENGTH)]] = Field(
+        max_length=MAX_VALIDATE_PARENT_IRIS
+    )
+    labels: list[dict[str, str]] = Field(  # Each entry: {"lang": "en", "value": "..."}
+        max_length=MAX_BULK_REQUEST_ITEMS
+    )
     namespace: str | None = None  # Override project namespace for IRI minting
 
 
