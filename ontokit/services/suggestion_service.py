@@ -4,6 +4,7 @@ import json
 import logging
 import os
 import secrets
+import unicodedata
 from collections.abc import Mapping
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
@@ -80,6 +81,17 @@ from ontokit.services.trust_service import (
 from ontokit.services.verification import get_verification_provider
 
 logger = logging.getLogger(__name__)
+
+
+def commit_subject_label(label: str) -> str:
+    """Flatten a client-supplied entity label for a one-line commit subject.
+
+    Any whitespace run (newlines, tabs, Unicode line separators) becomes one
+    space and other control characters drop, so a label cannot start a commit
+    body or append trailers such as ``Co-authored-by:``.
+    """
+    visible = "".join(ch for ch in label if ch.isspace() or unicodedata.category(ch) != "Cc")
+    return " ".join(visible.split())
 
 
 @dataclass(frozen=True, slots=True)
@@ -842,7 +854,7 @@ class SuggestionService:
             )
             self._assert_branch_content_can_mint(project, user, current_content, data.content)
             # Commit to the suggestion branch
-            commit_message = f"Update {data.entity_label}"
+            commit_message = f"Update {commit_subject_label(data.entity_label)}"
             try:
                 commit_info = self.git_service.commit_changes(
                     project_id=project_id,
@@ -862,7 +874,7 @@ class SuggestionService:
 
             # Update session metadata
             session.changes_count += 1
-            self._update_entities_modified(session, data.entity_label)
+            self._update_entities_modified(session, commit_subject_label(data.entity_label))
             session.last_activity = datetime.now(UTC)
             try:
                 await self.db.commit()
@@ -2455,7 +2467,7 @@ class SuggestionService:
                 project_id, session.branch, filename
             )
             self._assert_branch_content_can_mint(project, None, current_content, data.content)
-            commit_message = f"Update {data.entity_label}"
+            commit_message = f"Update {commit_subject_label(data.entity_label)}"
             try:
                 commit_info = self.git_service.commit_changes(
                     project_id=project_id,
@@ -2475,7 +2487,7 @@ class SuggestionService:
 
             session.changes_count += 1
             session.anonymous_content_bytes += content_bytes
-            self._update_entities_modified(session, data.entity_label)
+            self._update_entities_modified(session, commit_subject_label(data.entity_label))
             session.last_activity = datetime.now(UTC)
             try:
                 await self.db.commit()

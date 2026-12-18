@@ -8,6 +8,10 @@ from pydantic import BaseModel, ConfigDict, Field
 from ontokit.core.limits import MAX_TURTLE_PAYLOAD_BYTES
 from ontokit.schemas.trust import TrustTier
 
+# Match the String(2000) IRI columns and the distinct-decision label bound.
+MAX_IRI_LENGTH = 2000
+MAX_LABEL_LENGTH = 2000
+
 
 class SuggestionSessionResponse(BaseModel):
     """Response when creating or reopening a suggestion session."""
@@ -28,8 +32,12 @@ class SuggestionSaveRequest(BaseModel):
         max_length=MAX_TURTLE_PAYLOAD_BYTES,
         description="Full Turtle source content",
     )
-    entity_iri: str = Field(..., description="IRI of the entity being modified")
-    entity_label: str = Field(..., description="Human-readable label of the entity")
+    entity_iri: str = Field(
+        ..., max_length=MAX_IRI_LENGTH, description="IRI of the entity being modified"
+    )
+    entity_label: str = Field(
+        ..., max_length=MAX_LABEL_LENGTH, description="Human-readable label of the entity"
+    )
     mints_entity: bool = Field(
         default=False,
         description=(
