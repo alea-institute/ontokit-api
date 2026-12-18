@@ -40,6 +40,7 @@ _METADATA_IPS = frozenset(
     {
         ipaddress.ip_address("169.254.169.254"),  # AWS/GCP/Azure IMDS (IPv4)
         ipaddress.ip_address("fd00:ec2::254"),  # AWS IMDS (IPv6)
+        ipaddress.ip_address("100.100.100.200"),  # Alibaba Cloud metadata service
     }
 )
 
@@ -104,11 +105,29 @@ def _is_metadata_ip(addr: str) -> bool:
 
 
 def _is_private_ip(addr: str) -> bool:
+    """Return whether ``addr`` is anything but a globally routable unicast address.
+
+    ``is_private`` alone misses the RFC 6598 shared address space
+    (``100.64.0.0/10``), which carrier-grade NAT, overlay networks, and Alibaba
+    Cloud's metadata service (``100.100.100.200``) use, along with multicast
+    and deprecated site-local IPv6. ``not is_global`` covers the shared space;
+    the explicit flags keep NAT64 and IPv4-compatible forms that ``is_global``
+    still reports as global.
+    """
     try:
         ip = _normalize_ip(addr)
-        return ip.is_private or ip.is_loopback or ip.is_reserved or ip.is_link_local
     except ValueError:
         return False
+    return (
+        ip.is_private
+        or ip.is_loopback
+        or ip.is_reserved
+        or ip.is_link_local
+        or ip.is_multicast
+        or ip.is_unspecified
+        or not ip.is_global
+        or (isinstance(ip, ipaddress.IPv6Address) and ip.is_site_local)
+    )
 
 
 def validate_base_url(url: str, allow_private: bool = False) -> str:
