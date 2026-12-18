@@ -30,7 +30,7 @@ Every PR body lists its own counts and a red-before check, run against the pre-c
 
 ## Held for private handling
 
-One finding touches upload parsing and is exploitable. Following `SECURITY.md`, this session pushed no branch, opened no PR, and filed no advisory for it. The owner holds a patch with tests and decides the disclosure route.
+This session held one finding back. This public file names neither its area nor its severity. Following `SECURITY.md`, this session pushed no branch, opened no PR, and filed no advisory for it. The owner holds a patch with tests and decides the disclosure route.
 
 ## Findings left open
 
