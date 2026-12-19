@@ -6,6 +6,8 @@ from uuid import UUID
 
 from pydantic import BaseModel, ConfigDict, Field
 
+from ontokit.core.limits import MAX_TEXT_BODY_LENGTH
+
 # Status types
 PRStatusType = Literal["open", "merged", "closed"]
 GitHubSyncStatusType = Literal["not_configured", "pending", "synced", "failed"]
@@ -34,6 +36,8 @@ class PRBase(BaseModel):
 class PRCreate(PRBase):
     """Schema for creating a pull request."""
 
+    # Bounded here, not on PRBase, so responses still read longer legacy rows.
+    description: str | None = Field(default=None, max_length=MAX_TEXT_BODY_LENGTH)
     source_branch: str = Field(..., min_length=1, max_length=255)
     target_branch: str = Field(default="main", min_length=1, max_length=255)
 
@@ -42,7 +46,7 @@ class PRUpdate(BaseModel):
     """Schema for updating a pull request."""
 
     title: str | None = Field(default=None, min_length=1, max_length=500)
-    description: str | None = None
+    description: str | None = Field(default=None, max_length=MAX_TEXT_BODY_LENGTH)
 
 
 class PRResponse(PRBase):
@@ -90,7 +94,9 @@ class PRListResponse(BaseModel):
 class PRMergeRequest(BaseModel):
     """Schema for merge request body."""
 
-    merge_message: str | None = Field(default=None, description="Custom merge commit message")
+    merge_message: str | None = Field(
+        default=None, max_length=MAX_TEXT_BODY_LENGTH, description="Custom merge commit message"
+    )
     delete_source_branch: bool = Field(
         default=False, description="Delete source branch after merge"
     )
@@ -112,7 +118,7 @@ class ReviewCreate(BaseModel):
     """Schema for creating a review."""
 
     status: ReviewStatusType
-    body: str | None = None
+    body: str | None = Field(default=None, max_length=MAX_TEXT_BODY_LENGTH)
 
 
 class ReviewResponse(BaseModel):
@@ -153,6 +159,7 @@ class CommentBase(BaseModel):
 class CommentCreate(CommentBase):
     """Schema for creating a comment."""
 
+    body: str = Field(..., min_length=1, max_length=MAX_TEXT_BODY_LENGTH)
     parent_id: UUID | None = Field(
         default=None,
         description=(
@@ -165,7 +172,7 @@ class CommentCreate(CommentBase):
 class CommentUpdate(BaseModel):
     """Schema for updating a comment."""
 
-    body: str = Field(..., min_length=1)
+    body: str = Field(..., min_length=1, max_length=MAX_TEXT_BODY_LENGTH)
 
 
 class CommentResponse(CommentBase):

@@ -259,7 +259,7 @@ def test_valid06_iri_minting_uses_uuid():
     ns = "http://example.org/ontology#"
     iri = mint_iri(ns)
     assert iri.startswith(ns), f"IRI {iri!r} does not start with {ns!r}"
-    local = iri[len(ns):]
+    local = iri[len(ns) :]
     assert re.match(
         r"^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$",
         local,

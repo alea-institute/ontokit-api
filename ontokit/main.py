@@ -2,6 +2,7 @@
 
 import asyncio
 import logging
+import math
 import sys
 from collections.abc import AsyncGenerator
 from contextlib import asynccontextmanager
@@ -9,6 +10,8 @@ from typing import Annotated
 
 import redis.asyncio as aioredis
 from fastapi import Depends, FastAPI, Request, Response
+from fastapi.encoders import jsonable_encoder
+from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 from slowapi import Limiter
@@ -422,6 +425,39 @@ def _error_response(
         error["detail"] = detail
     body: dict[str, object] = {"error": error}
     return JSONResponse(status_code=status_code, content=body)
+
+
+def _json_safe(value: object) -> object:
+    """Replace non-finite floats with their JSON5 spellings, recursively.
+
+    Python's JSON parser accepts the bare tokens ``NaN``, ``Infinity`` and
+    ``-Infinity`` in request bodies, but ``JSONResponse`` refuses to emit them.
+    """
+    if isinstance(value, float) and not math.isfinite(value):
+        if math.isnan(value):
+            return "NaN"
+        return "Infinity" if value > 0 else "-Infinity"
+    if isinstance(value, dict):
+        return {key: _json_safe(item) for key, item in value.items()}
+    if isinstance(value, list):
+        return [_json_safe(item) for item in value]
+    return value
+
+
+@app.exception_handler(RequestValidationError)
+async def request_validation_handler(
+    _request: Request, exc: RequestValidationError
+) -> JSONResponse:
+    """FastAPI's default 422, made safe for non-finite inputs.
+
+    The default handler echoes each offending ``input``; a ``NaN`` or
+    ``Infinity`` there made serialization raise, so the caller got a 500
+    instead of the 422 that names the bad field.
+    """
+    return JSONResponse(
+        status_code=422,
+        content={"detail": _json_safe(jsonable_encoder(exc.errors()))},
+    )
 
 
 @app.exception_handler(NotFoundError)

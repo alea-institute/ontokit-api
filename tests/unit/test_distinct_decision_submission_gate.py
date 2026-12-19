@@ -37,13 +37,9 @@ async def test_current_matching_decision_allows_exact_label_pair() -> None:
         iri_a="https://example.test/Existing",
         iri_b="https://example.test/Minted",
     )
-    check = AsyncMock(
-        return_value=MagicMock(verdict="pass", suppressed_decisions=[decision])
-    )
+    check = AsyncMock(return_value=MagicMock(verdict="pass", suppressed_decisions=[decision]))
     service = _service()
-    with patch(
-        "ontokit.services.duplicate_check_service.DuplicateCheckService"
-    ) as service_cls:
+    with patch("ontokit.services.duplicate_check_service.DuplicateCheckService") as service_cls:
         service_cls.return_value.check = check
         await service._validate_submission_content(
             uuid4(), "suggest/editor/session", "ontology.ttl", PROPOSED, "editor-1"
@@ -58,9 +54,7 @@ async def test_current_matching_decision_allows_exact_label_pair() -> None:
 async def test_stale_or_missing_decision_cannot_bypass_exact_label_gate() -> None:
     service = _service()
     check = AsyncMock(return_value=MagicMock(verdict="pass", suppressed_decisions=[]))
-    with patch(
-        "ontokit.services.duplicate_check_service.DuplicateCheckService"
-    ) as service_cls:
+    with patch("ontokit.services.duplicate_check_service.DuplicateCheckService") as service_cls:
         service_cls.return_value.check = check
         with pytest.raises(HTTPException) as exc_info:
             await service._validate_submission_content(
@@ -79,9 +73,7 @@ async def test_current_semantic_block_still_rejects_submission() -> None:
     )
     service = _service()
     check = AsyncMock(return_value=MagicMock(verdict="block", suppressed_decisions=[]))
-    with patch(
-        "ontokit.services.duplicate_check_service.DuplicateCheckService"
-    ) as service_cls:
+    with patch("ontokit.services.duplicate_check_service.DuplicateCheckService") as service_cls:
         service_cls.return_value.check = check
         with pytest.raises(HTTPException) as exc_info:
             await service._validate_submission_content(
@@ -96,9 +88,7 @@ async def test_current_semantic_block_still_rejects_submission() -> None:
 async def test_anonymous_new_entity_cannot_trigger_unbilled_semantic_compute() -> None:
     service = _service()
     with (
-        patch(
-            "ontokit.services.duplicate_check_service.DuplicateCheckService"
-        ) as service_cls,
+        patch("ontokit.services.duplicate_check_service.DuplicateCheckService") as service_cls,
         pytest.raises(HTTPException) as exc_info,
     ):
         await service._validate_submission_content(

@@ -605,4 +605,3 @@ def test_a_cycle_that_shares_a_rooted_blank_node_is_refused() -> None:
     head = _graph(PREFIXES + "_:c :q _:c ; :p _:s . _:r :q _:s ; :p _:s .")
     with pytest.raises(ValueError, match="shares a blank node"):
         compare_graphs(base, head)
-

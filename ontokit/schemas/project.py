@@ -1,5 +1,6 @@
 """Project and project member schemas."""
 
+import json
 import re
 from datetime import datetime
 from typing import Literal
@@ -11,6 +12,11 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator
 ProjectRole = Literal["owner", "admin", "editor", "suggester", "viewer"]
 
 _IRI_PATTERN = re.compile(r"^(https?://|urn:)\S+$")
+
+# ``projects.label_preferences`` stores the list as a JSON string in String(2000).
+MAX_LABEL_PREFERENCES_JSON_LENGTH = 2000
+# ``project_members.user_id`` is String(255).
+MAX_MEMBER_USER_ID_LENGTH = 255
 
 
 def _validate_iri(value: str) -> str:
@@ -50,6 +56,18 @@ class ProjectUpdate(BaseModel):
             "Format: ['rdfs:label@en', 'skos:prefLabel', ...]"
         ),
     )
+
+    @field_validator("label_preferences")
+    @classmethod
+    def _label_preferences_fit_storage(cls, value: list[str] | None) -> list[str] | None:
+        # Serialize exactly as ProjectService.update_project does, so the bound
+        # matches what reaches the column.
+        if value is not None and len(json.dumps(value)) > MAX_LABEL_PREFERENCES_JSON_LENGTH:
+            raise ValueError(
+                "label_preferences is too long: its JSON form must fit in "
+                f"{MAX_LABEL_PREFERENCES_JSON_LENGTH} characters."
+            )
+        return value
 
 
 class ProjectOwner(BaseModel):
@@ -164,7 +182,7 @@ class MemberBase(BaseModel):
 class MemberCreate(MemberBase):
     """Schema for adding a member to a project."""
 
-    pass
+    user_id: str = Field(min_length=1, max_length=MAX_MEMBER_USER_ID_LENGTH)
 
 
 class MemberUpdate(BaseModel):

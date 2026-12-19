@@ -15,6 +15,7 @@ from httpx import ASGITransport, AsyncClient
 from ontokit.api.routes import pull_requests
 from ontokit.core.auth import CurrentUser, get_current_user, get_current_user_optional
 from ontokit.core.config import settings
+from ontokit.core.database import get_db
 from ontokit.models.pull_request import PRStatus, ReviewStatus
 from ontokit.schemas.pull_request import (
     CommentCreate,
@@ -1196,6 +1197,13 @@ async def _review_client(
     app.dependency_overrides[pull_requests.get_service] = lambda: service
     app.dependency_overrides[get_current_user] = lambda: user
     app.dependency_overrides[get_current_user_optional] = lambda: user
+
+    async def _service_db() -> AsyncIterator[object]:
+        # Route-level dependencies (reader privacy) must share the mocked session;
+        # the real ``get_db`` would open a PostgreSQL connection from a unit test.
+        yield service.db
+
+    app.dependency_overrides[get_db] = _service_db
     async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
         yield client
 
@@ -1397,6 +1405,9 @@ async def test_review_lookup_is_scoped_to_requested_project(
     assert "pull_requests.pr_number =" in str(statement)
     assert PROJECT_ID in compiled.params.values()
     assert 42 in compiled.params.values()
+    if method == "get":
+        # The reader-privacy membership probe ran on the mocked session, not PostgreSQL.
+        mock_db.scalar.assert_awaited_once()
     _assert_no_review_effects(mock_db, review_effects)
 
 

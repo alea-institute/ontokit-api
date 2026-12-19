@@ -7,6 +7,7 @@ from typing import Annotated, Literal
 from pydantic import BaseModel, Field, StringConstraints
 
 from ontokit.core.limits import MAX_BULK_REQUEST_ITEMS, MAX_IRI_LENGTH
+from ontokit.schemas.llm import MAX_PROVIDER_API_KEY_LENGTH
 
 EmbeddingProvider = Literal["local", "openai", "voyage"]
 
@@ -24,11 +25,13 @@ class EmbeddingConfig(BaseModel):
 
 class EmbeddingConfigUpdate(BaseModel):
     provider: EmbeddingProvider | None = None
-    model_name: str | None = None
-    api_key: str | None = None  # write-only
+    # Matches the ``project_embedding_configs.model_name`` column.
+    model_name: str | None = Field(default=None, max_length=200)
+    api_key: str | None = Field(default=None, max_length=MAX_PROVIDER_API_KEY_LENGTH)  # write-only
     auto_embed_on_save: bool | None = None
-    monthly_budget_usd: float | None = None
-    daily_cap_usd: float | None = None
+    # Finite and non-negative: NaN would silently disable the cap.
+    monthly_budget_usd: float | None = Field(default=None, ge=0, allow_inf_nan=False)
+    daily_cap_usd: float | None = Field(default=None, ge=0, allow_inf_nan=False)
 
 
 class EmbeddingStatus(BaseModel):

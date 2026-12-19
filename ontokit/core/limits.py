@@ -18,6 +18,11 @@ MAX_DRAFT_REQUEST_BYTES = MAX_TURTLE_PAYLOAD_BYTES + 64 * 1024
 MAX_ANONYMOUS_SESSION_COMMITS = 100
 MAX_ANONYMOUS_SESSION_BYTES = 250 * 1024 * 1024
 
+# Free-text bodies (pull request descriptions, reviews, comments, suggestion
+# summaries and review notes). 65,536 characters is GitHub's limit for issue,
+# pull request, and comment bodies, so anything accepted here can also mirror.
+MAX_TEXT_BODY_LENGTH = 65_536
+
 # Request lists that fan out into per-item work (one query, one review, one git
 # write) are capped so a single request cannot run unbounded. 500 matches the
 # compare-review bulk decision route; IRIs match the String(2000) IRI columns.

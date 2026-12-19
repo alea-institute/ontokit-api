@@ -664,9 +664,7 @@ async def test_later_unsettled_failure_does_not_erase_an_earlier_repair() -> Non
     )
 
     class FailingSecondClient(_FakeClient):
-        async def get_pr_reviews(
-            self, owner: str, repo: str, number: int
-        ) -> list[PRPartyReview]:
+        async def get_pr_reviews(self, owner: str, repo: str, number: int) -> list[PRPartyReview]:
             if number == 43:
                 raise GitHubAPIError("boom", status_code=503)
             return await super().get_pr_reviews(owner, repo, number)
