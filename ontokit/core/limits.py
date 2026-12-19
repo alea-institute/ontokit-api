@@ -23,6 +23,14 @@ MAX_ANONYMOUS_SESSION_BYTES = 250 * 1024 * 1024
 # pull request, and comment bodies, so anything accepted here can also mirror.
 MAX_TEXT_BODY_LENGTH = 65_536
 
+# Semantic search embeds the raw query text, which costs tokens against the
+# caller's embedding budget. 500 matches the widest indexed entity label
+# (String(500) on entity embeddings) and leaves headroom over the 200-character
+# entity search box. Branch names use the 255-character bound shared by every
+# other branch field in the API.
+MAX_SEMANTIC_QUERY_LENGTH = 500
+MAX_BRANCH_NAME_LENGTH = 255
+
 # Request lists that fan out into per-item work (one query, one review, one git
 # write) are capped so a single request cannot run unbounded. 500 matches the
 # compare-review bulk decision route; IRIs match the String(2000) IRI columns.
