@@ -1,10 +1,19 @@
 """Lint run and lint issue schemas."""
 
 from datetime import datetime
-from typing import Any, Literal
+from typing import Annotated, Any, Literal
 from uuid import UUID
 
-from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    Field,
+    StringConstraints,
+    field_validator,
+    model_validator,
+)
+
+from ontokit.core.limits import MAX_LINT_ENABLED_RULES, MAX_LINT_RULE_ID_LENGTH
 
 # Type definitions
 LintIssueTypeValue = Literal["error", "warning", "info"]
@@ -170,7 +179,9 @@ class LintConfigUpdate(BaseModel):
     """
 
     lint_level: int | None = Field(default=None, ge=1, le=5)
-    enabled_rules: list[str] | None = None
+    enabled_rules: (
+        list[Annotated[str, StringConstraints(max_length=MAX_LINT_RULE_ID_LENGTH)]] | None
+    ) = Field(default=None, max_length=MAX_LINT_ENABLED_RULES)
 
     @field_validator("enabled_rules")
     @classmethod
@@ -184,7 +195,8 @@ class LintConfigUpdate(BaseModel):
         if invalid:
             msg = f"Unknown rule IDs: {', '.join(sorted(invalid))}"
             raise ValueError(msg)
-        return v
+        # Drop repeats so the comma-joined column value stays within String(2000).
+        return list(dict.fromkeys(v))
 
     @model_validator(mode="after")
     def enforce_xor(self) -> "LintConfigUpdate":
