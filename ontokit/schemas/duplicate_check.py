@@ -18,6 +18,8 @@ from uuid import UUID
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
+from ontokit.core.limits import MAX_ENTITY_TYPE_LENGTH, MAX_IRI_LENGTH, MAX_LABEL_LENGTH
+
 # Verdict thresholds (from PROJECT.md + D-13):
 #   block  > 0.95 — hard block, entity must not be created
 #   warn   > 0.80 — soft warning, user can override with acknowledgement
@@ -71,10 +73,10 @@ class DuplicateCheckRequest(BaseModel):
     candidate was found on is reported back on :class:`DuplicateCandidate.branch`.
     """
 
-    label: str
-    entity_type: str = "class"
-    parent_iri: str | None = None
-    proposed_iri: str | None = None
+    label: str = Field(max_length=MAX_LABEL_LENGTH)
+    entity_type: str = Field(default="class", max_length=MAX_ENTITY_TYPE_LENGTH)
+    parent_iri: str | None = Field(default=None, max_length=MAX_IRI_LENGTH)
+    proposed_iri: str | None = Field(default=None, max_length=MAX_IRI_LENGTH)
 
 
 class DistinctDecisionMarkRequest(BaseModel):

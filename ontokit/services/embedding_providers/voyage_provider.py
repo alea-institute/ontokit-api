@@ -59,12 +59,19 @@ class VoyageEmbeddingProvider(EmbeddingProvider):
                     ) from None
                 except httpx.HTTPError as exc:
                     raise ValueError(f"Voyage API request failed: {type(exc).__name__}") from None
-                data = resp.json()
-                items = data["data"]
+                try:
+                    items = resp.json()["data"]
+                    indexes = [item["index"] for item in items]
+                except (ValueError, KeyError, TypeError):
+                    raise ValueError("Voyage API returned a malformed response") from None
                 if len(items) != len(batch):
                     raise ValueError(
                         f"Voyage API returned {len(items)} embeddings for {len(batch)} inputs"
                     )
+                # Every input position must appear exactly once; otherwise a duplicate
+                # index would leave another input with an empty vector.
+                if sorted(indexes) != list(range(len(batch))):
+                    raise ValueError("Voyage API response indexes do not match the inputs")
                 # Use index field to preserve input ordering
                 batch_result: list[list[float]] = [[] for _ in batch]
                 for item in items:

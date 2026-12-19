@@ -30,3 +30,16 @@ MAX_TEXT_BODY_LENGTH = 65_536
 # other branch field in the API.
 MAX_SEMANTIC_QUERY_LENGTH = 500
 MAX_BRANCH_NAME_LENGTH = 255
+
+# Request lists that fan out into per-item work (one query, one review, one git
+# write) are capped so a single request cannot run unbounded. 500 matches the
+# compare-review bulk decision route; IRIs match the String(2000) IRI columns.
+MAX_BULK_REQUEST_ITEMS = 500
+MAX_VALIDATE_PARENT_IRIS = 100
+MAX_IRI_LENGTH = 2000
+
+# Entity labels match the suggestion and distinct-decision label contract, and
+# entity types match the distinct-decision column, so a duplicate check accepts
+# exactly what the follow-up "mark distinct" request can store.
+MAX_LABEL_LENGTH = 2000
+MAX_ENTITY_TYPE_LENGTH = 100
