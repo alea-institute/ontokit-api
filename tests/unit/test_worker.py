@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import uuid
+from collections.abc import Iterator
 from contextlib import asynccontextmanager
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock, Mock, patch
@@ -113,6 +114,19 @@ def mock_ctx(mock_db_session: AsyncMock, mock_redis: AsyncMock) -> dict[str, Any
 def project_id() -> str:
     """A stable project UUID string for tests."""
     return str(uuid.UUID("12345678-1234-5678-1234-567812345678"))
+
+
+@pytest.fixture
+def no_git_repository() -> Iterator[MagicMock]:
+    """Route the worker to its storage fallback without touching the real repo directory.
+
+    Unpatched, ``BareGitRepositoryService().repository_exists`` reads
+    ``GIT_REPOS_BASE_PATH`` on disk, so a leftover repository for ``project_id``
+    would silently switch these tests onto the git branch of the code.
+    """
+    with patch("ontokit.worker.BareGitRepositoryService") as git_cls:
+        git_cls.return_value.repository_exists.return_value = False
+        yield git_cls
 
 
 @pytest.mark.asyncio
@@ -410,6 +424,7 @@ class TestRunOntologyIndexTask:
 # ---------------------------------------------------------------------------
 
 
+@pytest.mark.usefixtures("no_git_repository")
 class TestRunLintTask:
     """Tests for the run_lint_task background function."""
 
@@ -1479,6 +1494,7 @@ class TestRunOntologyIndexTaskEdgeCases:
 # ---------------------------------------------------------------------------
 
 
+@pytest.mark.usefixtures("no_git_repository")
 class TestRunLintTaskFailure:
     """Tests for the run_lint_task failure/exception path."""
 
