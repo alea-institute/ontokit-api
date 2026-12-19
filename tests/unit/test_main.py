@@ -339,3 +339,55 @@ class TestLifespan:
         patched_lifespan["redis_pool"].close.assert_awaited_once()
         patched_lifespan["close_arq"].assert_awaited_once()
         patched_lifespan["engine"].dispose.assert_awaited_once()
+
+
+class TestRequestValidationHandler:
+    """Request-body validation errors stay 422 even when the input is non-finite."""
+
+    @pytest.mark.parametrize(
+        ("token", "echoed"),
+        [("NaN", "NaN"), ("Infinity", "Infinity"), ("-Infinity", "-Infinity")],
+    )
+    def test_non_finite_input_answers_422(
+        self, authed_client: tuple[TestClient, AsyncMock], token: str, echoed: str
+    ) -> None:
+        """A bare NaN/Infinity token in a body used to crash the default 422 into a 500."""
+        client, _ = authed_client
+        response = client.post(
+            "/api/v1/projects",
+            content=f'{{"name": {token}, "nested": [{token}]}}',
+            headers={"content-type": "application/json"},
+        )
+        assert response.status_code == 422
+        name_error = next(
+            error for error in response.json()["detail"] if error["loc"] == ["body", "name"]
+        )
+        assert name_error["type"] == "string_type"
+        assert name_error["input"] == echoed
+
+    def test_finite_input_keeps_default_shape(
+        self, authed_client: tuple[TestClient, AsyncMock]
+    ) -> None:
+        client, _ = authed_client
+        response = client.post("/api/v1/projects", json={"name": 5})
+        assert response.status_code == 422
+        assert response.json() == {
+            "detail": [
+                {
+                    "type": "string_type",
+                    "loc": ["body", "name"],
+                    "msg": "Input should be a valid string",
+                    "input": 5,
+                }
+            ]
+        }
+
+    def test_json_safe_walks_nested_containers(self) -> None:
+        from ontokit.main import _json_safe
+
+        value = {"a": [1.5, float("nan"), {"b": float("-inf")}], "c": "NaN", "d": None}
+        assert _json_safe(value) == {
+            "a": [1.5, "NaN", {"b": "-Infinity"}],
+            "c": "NaN",
+            "d": None,
+        }
