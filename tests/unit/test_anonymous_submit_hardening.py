@@ -10,6 +10,7 @@ from __future__ import annotations
 import pytest
 from pydantic import ValidationError
 
+from ontokit.core.limits import MAX_TEXT_BODY_LENGTH
 from ontokit.schemas.anonymous_suggestion import AnonymousSubmitRequest
 from ontokit.services.suggestion_service import (
     ANONYMOUS_SUMMARY_MAX_LENGTH,
@@ -83,3 +84,43 @@ def test_submitter_fields_are_capped_at_column_width(field: str) -> None:
     AnonymousSubmitRequest(**{field: "x" * 255})
     with pytest.raises(ValidationError):
         AnonymousSubmitRequest(**{field: "x" * 256})
+
+
+def _signed_in_description(*, summary: str | None, entities: list[str]) -> str:
+    return build_suggestion_pr_description(
+        summary=summary,
+        entities=entities,
+        changes_count=len(entities),
+        is_anonymous=False,
+        submitter_name=None,
+        user_label="Signed In User",
+    )
+
+
+def test_description_with_maximal_summary_fits_github_body_limit() -> None:
+    # The API accepts a summary of exactly MAX_TEXT_BODY_LENGTH characters; the
+    # rendered description adds entity lines and attribution on top of it.
+    summary = "s" * MAX_TEXT_BODY_LENGTH
+    body = _signed_in_description(summary=summary, entities=["http://example.org/ont#Foo"])
+    assert len(body) <= MAX_TEXT_BODY_LENGTH
+    assert body.splitlines()[0].endswith("…")
+    assert "- … and 1 more" in body
+    assert body.endswith("*Submitted by Signed In User*")
+
+
+def test_description_with_many_long_labels_keeps_summary_and_counts_dropped() -> None:
+    entities = [f"{i:04d}" + "L" * 1995 for i in range(100)]
+    body = _signed_in_description(summary="Short summary", entities=entities)
+    assert len(body) <= MAX_TEXT_BODY_LENGTH
+    assert body.splitlines()[0] == "Short summary"
+    kept = [line for line in body.splitlines() if line.startswith("- 0")]
+    assert kept and kept[0].startswith("- 0000")
+    assert f"- … and {len(entities) - len(kept)} more" in body
+    assert body.endswith("*Submitted by Signed In User*")
+
+
+def test_description_under_limit_is_unchanged() -> None:
+    body = _signed_in_description(summary="plain", entities=["A", "B"])
+    assert body == (
+        "plain\n\n**Entities modified** (2 changes):\n- A\n- B\n\n*Submitted by Signed In User*"
+    )
