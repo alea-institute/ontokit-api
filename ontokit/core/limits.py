@@ -22,3 +22,9 @@ MAX_ANONYMOUS_SESSION_BYTES = 250 * 1024 * 1024
 # summaries and review notes). 65,536 characters is GitHub's limit for issue,
 # pull request, and comment bodies, so anything accepted here can also mirror.
 MAX_TEXT_BODY_LENGTH = 65_536
+
+# Lint configuration lists rule IDs from a fixed registry (19 rules today, the
+# longest 30 characters). The caps leave room for registry growth and bound the
+# error message that echoes unknown IDs back to the caller.
+MAX_LINT_ENABLED_RULES = 100
+MAX_LINT_RULE_ID_LENGTH = 64
