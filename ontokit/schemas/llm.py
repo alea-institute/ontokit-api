@@ -4,8 +4,12 @@ from __future__ import annotations
 
 from datetime import datetime
 from enum import StrEnum
+from typing import Literal
 
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
+
+MAX_PROVIDER_API_KEY_LENGTH = 4096
+"""Upper bound on a write-only provider API key; real keys run well under 300 characters."""
 
 
 class LLMProviderType(StrEnum):
@@ -43,13 +47,17 @@ class LLMConfigUpdate(BaseModel):
     """Request body for updating a project's LLM configuration."""
 
     provider: LLMProviderType | None = None
-    model: str | None = None
-    model_tier: str | None = None  # "quality" | "cheap"
+    # Lengths match the ``project_llm_configs`` columns, so an oversized value
+    # answers 422 rather than a database truncation error.
+    model: str | None = Field(default=None, max_length=200)
+    model_tier: Literal["quality", "cheap"] | None = None
     # Write-only — if provided, will be encrypted and stored
-    api_key: str | None = None
-    base_url: str | None = None
-    monthly_budget_usd: float | None = None
-    daily_cap_usd: float | None = None
+    api_key: str | None = Field(default=None, max_length=MAX_PROVIDER_API_KEY_LENGTH)
+    base_url: str | None = Field(default=None, max_length=500)
+    # NaN would silently disable enforcement (spend >= NaN is never true), and a
+    # negative or infinite cap is never meaningful.
+    monthly_budget_usd: float | None = Field(default=None, ge=0, allow_inf_nan=False)
+    daily_cap_usd: float | None = Field(default=None, ge=0, allow_inf_nan=False)
 
 
 class LLMStatusResponse(BaseModel):
