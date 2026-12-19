@@ -4046,3 +4046,90 @@ async def test_first_submit_without_note_stores_none(
     await _first_submit_via_existing_pr(service, mock_db, session, summary)
 
     assert session.summary is None
+
+
+# ---------------------------------------------------------------------------
+# Commit subject from client-supplied entity labels
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("label", "expected"),
+    [
+        ("Person", "Person"),
+        ("  Legal   Person ", "Legal Person"),
+        (
+            "Person\n\nCo-authored-by: Someone <someone@example.test>",
+            ("Person Co-authored-by: Someone <someone@example.test>"),
+        ),
+        ("A\r\nB\tC\u2028D\u0085E", "A B C D E"),
+        ("Null\x00Bell\x07", "NullBell"),
+        ("Café \u200dzwj", "Café \u200dzwj"),
+        ("", ""),
+    ],
+    ids=[
+        "plain",
+        "spaces",
+        "trailer-injection",
+        "line-breaks",
+        "controls",
+        "format-chars",
+        "empty",
+    ],
+)
+def test_commit_subject_label_stays_on_one_line(label: str, expected: str) -> None:
+    from ontokit.services.suggestion_service import commit_subject_label
+
+    result = commit_subject_label(label)
+    assert result == expected
+    assert "\n" not in result and "\r" not in result
+
+
+@pytest.mark.parametrize("field", ["entity_iri", "entity_label"])
+def test_save_request_bounds_iri_and_label(field: str) -> None:
+    from pydantic import ValidationError
+
+    from ontokit.schemas.suggestion import SuggestionSaveRequest
+
+    base = {"content": "", "entity_iri": "http://example.org/A", "entity_label": "A"}
+    assert SuggestionSaveRequest.model_validate(base | {field: "x" * 2000})
+    with pytest.raises(ValidationError):
+        SuggestionSaveRequest.model_validate(base | {field: "x" * 2001})
+
+
+@pytest.mark.asyncio
+async def test_save_commit_message_cannot_carry_trailers(
+    service: SuggestionService,
+    mock_db: AsyncMock,
+    mock_git: MagicMock,
+) -> None:
+    """A newline in entity_label must not start a commit body or forge a trailer."""
+    session = _make_session(status=SuggestionSessionStatus.ACTIVE.value, changes_count=0)
+    project = _make_project()
+    mock_session_result = MagicMock()
+    mock_session_result.scalar_one_or_none.return_value = session
+    mock_project_result = MagicMock()
+    mock_project_result.scalar_one_or_none.return_value = project
+    mock_db.execute.side_effect = [
+        mock_session_result,
+        mock_project_result,
+        mock_project_result,
+        _no_commit_identity_row(),
+    ]
+    mock_git.commit_changes = MagicMock(return_value=MagicMock(hash="abc123"))
+
+    from ontokit.schemas.suggestion import SuggestionSaveRequest
+
+    data = SuggestionSaveRequest(
+        content="@prefix : <http://example.org/> .",
+        entity_iri="http://example.org/Person",
+        entity_label="Person\n\nCo-authored-by: Someone <someone@example.test>",
+    )
+    await service.save(PROJECT_ID, session.session_id, data, _make_user())
+
+    message = mock_git.commit_changes.call_args.kwargs["message"]
+    assert message == "Update Person Co-authored-by: Someone <someone@example.test>"
+    assert "\n" not in message
+    assert json.loads(session.entities_modified) == [
+        "Person Co-authored-by: Someone <someone@example.test>"
+    ]
