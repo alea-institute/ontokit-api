@@ -10,6 +10,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from ontokit.core.auth import CurrentUser, RequiredUser
 from ontokit.core.database import get_db
+from ontokit.core.limits import MAX_BRANCH_NAME_LENGTH, MAX_SEMANTIC_QUERY_LENGTH
 from ontokit.schemas.embeddings import (
     RankedCandidate,
     RankSuggestionRequest,
@@ -54,8 +55,10 @@ async def semantic_search(
     user: RequiredUser,
     db: Annotated[AsyncSession, Depends(get_db)],
     service: Annotated[EmbeddingService, Depends(get_embeddings)],
-    q: str = Query(..., min_length=1, description="Search query"),
-    branch: str | None = Query(default=None),
+    q: str = Query(
+        ..., min_length=1, max_length=MAX_SEMANTIC_QUERY_LENGTH, description="Search query"
+    ),
+    branch: str | None = Query(default=None, max_length=MAX_BRANCH_NAME_LENGTH),
     limit: int = Query(default=20, ge=1, le=100),
     threshold: float = Query(default=0.3, ge=0.0, le=1.0),
 ) -> SemanticSearchResponse:
@@ -94,7 +97,7 @@ async def find_similar_entities(
     user: RequiredUser,
     db: Annotated[AsyncSession, Depends(get_db)],
     service: Annotated[EmbeddingService, Depends(get_embeddings)],
-    branch: str | None = Query(default=None),
+    branch: str | None = Query(default=None, max_length=MAX_BRANCH_NAME_LENGTH),
     limit: int = Query(default=10, ge=1, le=50),
     threshold: float = Query(default=0.5, ge=0.0, le=1.0),
 ) -> list[SimilarEntity]:
