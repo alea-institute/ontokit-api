@@ -21,7 +21,12 @@ from uuid import uuid4
 
 from pydantic import BaseModel, Field, StringConstraints
 
-from ontokit.core.limits import MAX_BULK_REQUEST_ITEMS, MAX_IRI_LENGTH, MAX_VALIDATE_PARENT_IRIS
+from ontokit.core.limits import (
+    MAX_BULK_REQUEST_ITEMS,
+    MAX_IRI_LENGTH,
+    MAX_LABEL_LENGTH,
+    MAX_VALIDATE_PARENT_IRIS,
+)
 
 # ---------------------------------------------------------------------------
 # Type literals
@@ -229,7 +234,7 @@ class ValidateEntityRequest(BaseModel):
     entity_iri: str | None = Field(  # Optional — if not set, IRI will be minted
         default=None, max_length=MAX_IRI_LENGTH
     )
-    label: str
+    label: str = Field(max_length=MAX_LABEL_LENGTH)
     # VALID-03 runs one recursive ancestor query per parent.
     parent_iris: list[Annotated[str, StringConstraints(max_length=MAX_IRI_LENGTH)]] = Field(
         max_length=MAX_VALIDATE_PARENT_IRIS
@@ -237,7 +242,8 @@ class ValidateEntityRequest(BaseModel):
     labels: list[dict[str, str]] = Field(  # Each entry: {"lang": "en", "value": "..."}
         max_length=MAX_BULK_REQUEST_ITEMS
     )
-    namespace: str | None = None  # Override project namespace for IRI minting
+    # Override project namespace for IRI minting; a minted IRI starts with it.
+    namespace: str | None = Field(default=None, max_length=MAX_IRI_LENGTH)
 
 
 class ValidateEntityResponse(BaseModel):
