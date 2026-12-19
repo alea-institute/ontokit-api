@@ -1429,9 +1429,7 @@ class TestSweepWorkerRegistration:
         from ontokit.core.config import settings
 
         monkeypatch.setattr(settings, "auth_mode", "required", raising=False)
-        monkeypatch.setattr(
-            settings, "pr_party_reviewers", "zit-damien:damienriehl", raising=False
-        )
+        monkeypatch.setattr(settings, "pr_party_reviewers", "zit-damien:damienriehl", raising=False)
         try:
             reloaded = importlib.reload(worker_module)
             jobs = [
@@ -1446,18 +1444,14 @@ class TestSweepWorkerRegistration:
             monkeypatch.undo()
             importlib.reload(worker_module)
 
-    def test_disabled_auth_omits_the_sweep_cron(
-        self, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
+    def test_disabled_auth_omits_the_sweep_cron(self, monkeypatch: pytest.MonkeyPatch) -> None:
         import importlib
 
         import ontokit.worker as worker_module
         from ontokit.core.config import settings
 
         monkeypatch.setattr(settings, "auth_mode", "disabled", raising=False)
-        monkeypatch.setattr(
-            settings, "pr_party_reviewers", "zit-damien:damienriehl", raising=False
-        )
+        monkeypatch.setattr(settings, "pr_party_reviewers", "zit-damien:damienriehl", raising=False)
         try:
             reloaded = importlib.reload(worker_module)
             jobs = [
@@ -1480,9 +1474,7 @@ async def test_disabled_pr_party_tasks_refuse_stale_queue_jobs(
     from ontokit.worker import generate_pr_brief, sweep_pr_party_prs
 
     monkeypatch.setattr(settings, "auth_mode", "disabled", raising=False)
-    monkeypatch.setattr(
-        settings, "pr_party_reviewers", "zit-damien:damienriehl", raising=False
-    )
+    monkeypatch.setattr(settings, "pr_party_reviewers", "zit-damien:damienriehl", raising=False)
 
     assert await sweep_pr_party_prs({}) == {
         "status": "disabled",

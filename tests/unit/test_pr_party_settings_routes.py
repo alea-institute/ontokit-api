@@ -434,9 +434,7 @@ class TestRouterGating:
     @staticmethod
     def _probe(auth_mode: str) -> tuple[bool, int]:
         target = APIRouter()
-        mounted = include_pr_party_routes(
-            target, auth_mode=auth_mode, reviewers="zit-1:octocat"
-        )
+        mounted = include_pr_party_routes(target, auth_mode=auth_mode, reviewers="zit-1:octocat")
         probe_app = FastAPI()
         probe_app.include_router(target, prefix="/api/v1")
         app.dependency_overrides.clear()
@@ -461,9 +459,7 @@ class TestRouterGating:
         target = APIRouter()
 
         assert (
-            include_pr_party_routes(
-                target, auth_mode="required", reviewers="malformed-entry"
-            )
+            include_pr_party_routes(target, auth_mode="required", reviewers="malformed-entry")
             is False
         )
 

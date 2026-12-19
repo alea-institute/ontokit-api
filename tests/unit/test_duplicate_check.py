@@ -201,9 +201,7 @@ async def test_all_branch_scope():
         _make_sem_result(
             iri="http://ex.org/B", label="Concept B", score=0.85, branch="suggest-123"
         ),
-        _make_sem_result(
-            iri="http://ex.org/C", label="Concept C", score=0.8, branch="suggest-456"
-        ),
+        _make_sem_result(iri="http://ex.org/C", label="Concept C", score=0.8, branch="suggest-456"),
     ]
 
     with (

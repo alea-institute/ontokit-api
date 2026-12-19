@@ -99,8 +99,7 @@ def test_dev_publication_is_push_only_and_preserves_tag_releases() -> None:
     )
     for publisher in ("publish_pypi", "publish_github"):
         assert jobs[publisher]["if"] == (
-            "github.event_name == 'push' && "
-            "startsWith(github.event.ref, 'refs/tags/ontokit-')"
+            "github.event_name == 'push' && startsWith(github.event.ref, 'refs/tags/ontokit-')"
         )
     assert set(jobs["publish_docker"]["needs"]) == {
         "lint",
@@ -209,7 +208,9 @@ def test_prod_promotion_accepts_only_source_manifests() -> None:
     # Validation must accept schema 2, or DEV smoke tests stop running for image deploys.
     assert "--require-schema" not in validation["run"]
     promote = yaml.safe_load(workflow_path.read_text())["jobs"]["promote"]
-    assert promote["env"]["SCHEMA_VERSION"] == "${{ needs.validate-release.outputs.schema_version }}"
+    assert (
+        promote["env"]["SCHEMA_VERSION"] == "${{ needs.validate-release.outputs.schema_version }}"
+    )
     guard = promote["steps"][0]
     assert guard["name"] == "Require a source-build release"
     for schema, expected in (("1", 0), ("2", 1)):

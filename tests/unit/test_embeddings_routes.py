@@ -32,9 +32,7 @@ def test_find_similar_rejects_anonymous_at_route(client: TestClient) -> None:
         patch("ontokit.api.routes.semantic_search.EmbeddingService") as service,
         patch("ontokit.api.routes.semantic_search.get_project_service") as project_service,
     ):
-        response = client.get(
-            f"/api/v1/projects/{PROJECT_ID}/entities/example%3AThing/similar"
-        )
+        response = client.get(f"/api/v1/projects/{PROJECT_ID}/entities/example%3AThing/similar")
     assert response.status_code == 401
     service.assert_not_called()
     project_service.assert_not_called()
