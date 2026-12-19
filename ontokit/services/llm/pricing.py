@@ -10,6 +10,7 @@ and falls back to stale cache if the fetch fails.
 from __future__ import annotations
 
 import logging
+import math
 import time
 from datetime import UTC, datetime
 from typing import Any
@@ -39,6 +40,26 @@ def _is_cache_valid() -> bool:
     return _pricing_cache is not None and (time.time() - _pricing_fetched_at) < CACHE_TTL_SECONDS
 
 
+def _parse_price_pair(input_cost: Any, output_cost: Any) -> tuple[float, float] | None:
+    """Return a (input, output) price pair, or None when either value is unusable.
+
+    Rejects booleans, non-numeric strings, negatives, NaN, and infinities: any of
+    those would let a paid call slip past a dollar cap or poison the cost total.
+    """
+    pair: list[float] = []
+    for value in (input_cost, output_cost):
+        if isinstance(value, bool):
+            return None
+        try:
+            number = float(value)
+        except (ValueError, TypeError):
+            return None
+        if not math.isfinite(number) or number < 0:
+            return None
+        pair.append(number)
+    return pair[0], pair[1]
+
+
 async def _fetch_and_cache() -> None:
     """Fetch the LiteLLM pricing JSON and populate the module-level cache."""
     global _pricing_cache, _pricing_fetch_failed_at, _pricing_fetched_at
@@ -47,7 +68,9 @@ async def _fetch_and_cache() -> None:
         async with httpx.AsyncClient(timeout=15.0) as client:
             resp = await client.get(LITELLM_PRICING_URL)
             resp.raise_for_status()
-            raw: dict[str, Any] = resp.json()
+            raw: Any = resp.json()
+        if not isinstance(raw, dict):
+            raise ValueError(f"expected a JSON object, got {type(raw).__name__}")
     except Exception:
         logger.warning("Failed to fetch LiteLLM pricing data; using stale cache", exc_info=True)
         _pricing_fetch_failed_at = time.time()
@@ -61,9 +84,8 @@ async def _fetch_and_cache() -> None:
         output_cost = info.get("output_cost_per_token")
         if input_cost is None or output_cost is None:
             continue
-        try:
-            entry = (float(input_cost), float(output_cost))
-        except (ValueError, TypeError):
+        entry = _parse_price_pair(input_cost, output_cost)
+        if entry is None:
             continue
         prices[model_id] = entry
         # Also store without provider prefix (e.g. "openai/gpt-4o" → "gpt-4o")
