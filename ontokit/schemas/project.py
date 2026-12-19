@@ -194,7 +194,8 @@ class MemberUpdate(BaseModel):
 class TransferOwnership(BaseModel):
     """Schema for transferring project ownership to another member."""
 
-    new_owner_id: str
+    # The new owner must already be a member, so the ID has the member column's bounds.
+    new_owner_id: str = Field(min_length=1, max_length=MAX_MEMBER_USER_ID_LENGTH)
 
 
 class MemberUser(BaseModel):

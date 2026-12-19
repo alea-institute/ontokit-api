@@ -331,10 +331,16 @@ async def launch_translation_backfill(
         )
         if queued is None:
             raise RuntimeError("translation queue refused the job")
-    except Exception:
+    except Exception as exc:
         await db.execute(delete(TranslationJob).where(TranslationJob.id == job.id))
         await db.commit()
-        raise
+        logger.warning(
+            "Translation backfill enqueue failed for project %s", project_id, exc_info=True
+        )
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Background job queue unavailable",
+        ) from exc
     return TranslationJobAccepted(job_id=str(job.id))
 
 
