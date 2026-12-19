@@ -5,7 +5,7 @@ from enum import StrEnum
 
 from pydantic import BaseModel, ConfigDict, Field
 
-from ontokit.core.limits import MAX_TURTLE_PAYLOAD_BYTES
+from ontokit.core.limits import MAX_TEXT_BODY_LENGTH, MAX_TURTLE_PAYLOAD_BYTES
 from ontokit.schemas.trust import TrustTier
 
 
@@ -50,7 +50,11 @@ class SuggestionSaveResponse(BaseModel):
 class SuggestionSubmitRequest(BaseModel):
     """Request body for submitting a suggestion session as a PR."""
 
-    summary: str | None = Field(default=None, description="Optional summary describing the changes")
+    summary: str | None = Field(
+        default=None,
+        max_length=MAX_TEXT_BODY_LENGTH,
+        description="Optional summary describing the changes",
+    )
 
 
 class SuggestionSubmitResponse(BaseModel):
@@ -116,19 +120,25 @@ class SuggestionBeaconRequest(BaseModel):
 class SuggestionRejectRequest(BaseModel):
     """Request body for rejecting a suggestion session."""
 
-    reason: str = Field(..., min_length=1, description="Reason for rejection")
+    reason: str = Field(
+        ..., min_length=1, max_length=MAX_TEXT_BODY_LENGTH, description="Reason for rejection"
+    )
 
 
 class SuggestionRequestChangesRequest(BaseModel):
     """Request body for requesting changes on a suggestion session."""
 
-    feedback: str = Field(..., min_length=1, description="Feedback for the suggester")
+    feedback: str = Field(
+        ..., min_length=1, max_length=MAX_TEXT_BODY_LENGTH, description="Feedback for the suggester"
+    )
 
 
 class SuggestionResubmitRequest(BaseModel):
     """Request body for resubmitting a suggestion session."""
 
-    summary: str | None = Field(default=None, description="Updated summary")
+    summary: str | None = Field(
+        default=None, max_length=MAX_TEXT_BODY_LENGTH, description="Updated summary"
+    )
 
 
 # --- Triage queue schemas (R9) ---
