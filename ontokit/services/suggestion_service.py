@@ -5,7 +5,7 @@ import logging
 import os
 import secrets
 import unicodedata
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from uuid import UUID
@@ -27,6 +27,7 @@ from ontokit.core.exceptions import GuidedHTTPException
 from ontokit.core.limits import (
     MAX_ANONYMOUS_SESSION_BYTES,
     MAX_ANONYMOUS_SESSION_COMMITS,
+    MAX_TEXT_BODY_LENGTH,
 )
 from ontokit.git import GitRepositoryService, get_git_service
 from ontokit.models.embedding import EmbeddingJob
@@ -218,21 +219,68 @@ def build_suggestion_pr_description(
     submitter_name: str | None,
     user_label: str,
 ) -> str:
-    """Render a suggestion PR description; anonymous free text is mention-safe."""
-    body_parts: list[str] = []
+    """Render a suggestion PR description; anonymous free text is mention-safe.
+
+    The summary alone may reach ``MAX_TEXT_BODY_LENGTH``, GitHub's body limit,
+    so the rendered description is fitted to that limit: trailing entity lines
+    give way to a count first, then the summary is cut. Otherwise the GitHub
+    mirror would reject the pull request on every sync attempt.
+    """
+    summary_text = None
     if summary:
-        body_parts.append(neutralize_mentions(summary) if is_anonymous else summary)
-    body_parts.append(f"\n**Entities modified** ({changes_count} changes):")
-    for entity in entities:
-        body_parts.append(f"- {entity}")
+        summary_text = neutralize_mentions(summary) if is_anonymous else summary
+    header = f"\n**Entities modified** ({changes_count} changes):"
     if is_anonymous:
         if submitter_name:
-            body_parts.append(f"\n*Submitted by {neutralize_mentions(submitter_name)}*")
+            footer = f"\n*Submitted by {neutralize_mentions(submitter_name)}*"
         else:
-            body_parts.append("\n*Submitted anonymously*")
+            footer = "\n*Submitted anonymously*"
     else:
-        body_parts.append(f"\n*Submitted by {user_label}*")
-    return "\n".join(body_parts)
+        footer = f"\n*Submitted by {user_label}*"
+    entity_lines = [f"- {entity}" for entity in entities]
+
+    def render(summary_part: str | None, lines: list[str]) -> str:
+        lead = [summary_part] if summary_part else []
+        return "\n".join([*lead, header, *lines, footer])
+
+    body = render(summary_text, entity_lines)
+    if len(body) <= MAX_TEXT_BODY_LENGTH:
+        return body
+    return _fit_suggestion_pr_description(summary_text, entity_lines, render)
+
+
+def _fit_suggestion_pr_description(
+    summary_text: str | None,
+    entity_lines: list[str],
+    render: Callable[[str | None, list[str]], str],
+) -> str:
+    """Trim an over-long suggestion description to ``MAX_TEXT_BODY_LENGTH``."""
+
+    def omitted(count: int) -> str:
+        return f"- … and {count} more"
+
+    # Reserve room for the widest possible omission note, then keep entity
+    # lines in order while they fit beside the untouched summary.
+    reserve = 1 + len(omitted(len(entity_lines)))
+    used = len(render(summary_text, []))
+    kept: list[str] = []
+    if used + reserve <= MAX_TEXT_BODY_LENGTH:
+        for line in entity_lines:
+            if used + 1 + len(line) + reserve > MAX_TEXT_BODY_LENGTH:
+                break
+            kept.append(line)
+            used += 1 + len(line)
+    lines = kept
+    if len(kept) < len(entity_lines):
+        lines = [*kept, omitted(len(entity_lines) - len(kept))]
+    body = render(summary_text, lines)
+    if len(body) <= MAX_TEXT_BODY_LENGTH or not summary_text:
+        return body[:MAX_TEXT_BODY_LENGTH]
+
+    # The summary itself is too long: cut it, marking the cut.
+    overflow = len(body) - MAX_TEXT_BODY_LENGTH
+    keep = max(len(summary_text) - overflow - 1, 0)
+    return render(summary_text[:keep] + "…", lines)[:MAX_TEXT_BODY_LENGTH]
 
 
 class SuggestionService:
