@@ -2831,7 +2831,10 @@ class SuggestionService:
                 )
             )
             if claim_result.rowcount != 1:  # type: ignore[attr-defined]
-                continue  # Another worker already claimed this session
+                # Another worker already claimed this session. Release the row, which a lost
+                # claim still locks, so that worker can finish.
+                await self.db.commit()
+                continue
             await self.db.commit()
             # Refresh so the in-memory object reflects the new status
             await self.db.refresh(session)
@@ -2934,7 +2937,10 @@ class SuggestionService:
                 .values(auto_accept_claimed_until=lease_until)
             )
             if claim_result.rowcount != 1:  # type: ignore[attr-defined]
-                continue  # Another worker claimed it first
+                # Another worker claimed it first. Release the row, which a lost
+                # claim still locks, so that worker can finish.
+                await self.db.commit()
+                continue
             await self.db.commit()
 
             project = await self._get_project(session.project_id)

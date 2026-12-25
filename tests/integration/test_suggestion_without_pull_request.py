@@ -12,7 +12,7 @@ from uuid import UUID, uuid4
 import pytest
 import pytest_asyncio
 from fastapi import HTTPException
-from sqlalchemy import delete, func, select
+from sqlalchemy import delete, func, select, update
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from ontokit.core.auth import CurrentUser
@@ -147,9 +147,12 @@ async def test_two_workers_finish_a_stranded_submission_once(case: Case) -> None
     await case.add("auto-submitted")
     sessions = async_sessionmaker(case.db.bind, expire_on_commit=False)
     async with sessions() as first, sessions() as second:
-        counts = await asyncio.gather(
-            SuggestionService(first, case.git).auto_submit_stale_sessions(),
-            SuggestionService(second, case.git).auto_submit_stale_sessions(),
+        counts = await asyncio.wait_for(
+            asyncio.gather(
+                SuggestionService(first, case.git).auto_submit_stale_sessions(),
+                SuggestionService(second, case.git).auto_submit_stale_sessions(),
+            ),
+            timeout=20,
         )
 
     assert sorted(counts) == [0, 1]
@@ -167,3 +170,34 @@ async def test_failed_submission_is_retried_by_the_next_sweep(case: Case) -> Non
 
     service._create_pr_for_session = create  # type: ignore[method-assign]
     assert await service.auto_submit_stale_sessions() == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("sweep", ["auto_submit_stale_sessions", "auto_accept_ripe_sessions"])
+async def test_lost_claim_does_not_keep_the_row_locked(case: Case, sweep: str) -> None:
+    """The losing worker goes on to other suggestions; the winner must not wait for them."""
+    await case.add("active" if sweep == "auto_submit_stale_sessions" else "submitted")
+    await case.db.execute(
+        update(SuggestionSession)
+        .where(SuggestionSession.project_id == case.project_id)
+        .values(auto_accept_after=datetime.now(UTC) - timedelta(minutes=1))
+    )
+    await case.db.commit()
+    sessions = async_sessionmaker(case.db.bind, expire_on_commit=False)
+    row = select(SuggestionSession.id).where(SuggestionSession.project_id == case.project_id)
+    async with sessions() as winner, sessions() as loser:
+        await winner.execute(
+            update(SuggestionSession)
+            .where(SuggestionSession.project_id == case.project_id)
+            .values(
+                status="auto-submitted",
+                last_activity=datetime.now(UTC),
+                auto_accept_claimed_until=datetime.now(UTC) + timedelta(minutes=5),
+            )
+        )
+        losing = asyncio.create_task(getattr(SuggestionService(loser, case.git), sweep)())
+        await asyncio.sleep(0.5)
+        await winner.commit()
+
+        assert await asyncio.wait_for(losing, timeout=10) == 0
+        await winner.execute(row.with_for_update(nowait=True))
