@@ -1812,6 +1812,8 @@ async def startup(ctx: dict[str, Any]) -> None:
     ctx["engine"] = engine
     ctx["session_factory"] = session_factory
 
+    get_ontology_service().keeps_graphs = False
+
     # PR Party ready notifications (U9, R22). The sweep's brewing timeout and the
     # brief worker both fire the intake hook seam from *this* process, so the
     # notifier has to be attached here as well as in the API lifespan — the two

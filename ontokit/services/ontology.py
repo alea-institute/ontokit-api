@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import time
 from collections import deque
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, cast
@@ -30,6 +31,9 @@ if TYPE_CHECKING:
     from ontokit.schemas.graph import EntityGraphResponse, GraphEdgeType, GraphNodeType
 
 # Map file extensions to RDF formats
+# A large ontology's graph holds tens of megabytes, and every branch has its own.
+GRAPH_IDLE_SECONDS = 30 * 60
+
 FORMAT_MAP = {
     ".owl": "xml",
     ".owx": "xml",
@@ -278,6 +282,11 @@ class OntologyService:
     def __init__(self, storage: StorageService | None = None) -> None:
         self._storage = storage
         self._graphs: dict[tuple[UUID, str], Graph] = {}
+        # When each cached graph was last used, by the monotonic clock.
+        self._used: dict[tuple[UUID, str], float] = {}
+        # The worker turns this off: its jobs read the graph a load returns, and never
+        # the cache, so every branch they touched would stay in memory for good.
+        self.keeps_graphs = True
         # Branch head each cached graph was read at, so readers can spot a newer commit.
         self._revisions: dict[tuple[UUID, str], str] = {}
 
@@ -1025,12 +1034,26 @@ class OntologyService:
         self._cache(project_id, branch, graph, revision)
 
     def _cache(self, project_id: UUID, branch: str, graph: Graph, revision: str | None) -> None:
+        if not self.keeps_graphs:
+            return
         key = (project_id, branch)
+        self._release_idle_graphs()
         self._graphs[key] = graph
+        self._used[key] = time.monotonic()
         if revision is None:
             self._revisions.pop(key, None)
         else:
             self._revisions[key] = revision
+
+    def _release_idle_graphs(self) -> None:
+        """Drop graphs nobody has used for a while; a later reader loads them again.
+
+        Idle time, rather than a maximum count, decides: a request checks for its graph
+        and then reads it, and must not lose it to another load in between.
+        """
+        oldest = time.monotonic() - GRAPH_IDLE_SECONDS
+        for key in [key for key, used in self._used.items() if used < oldest]:
+            self.unload(*key)
 
     async def _get_graph(self, ontology_id: UUID, branch: str = "main") -> Graph:
         """Get the cached RDF graph for a project and branch."""
@@ -1040,6 +1063,7 @@ class OntologyService:
                 f"Graph for project {ontology_id} branch {branch} not loaded. "
                 "Call load_from_storage or load_from_git first."
             )
+        self._used[key] = time.monotonic()
         return self._graphs[key]
 
     def set_graph(self, project_id: UUID, branch: str, graph: Graph) -> None:
@@ -1065,6 +1089,7 @@ class OntologyService:
         key = (project_id, branch)
         if key not in self._graphs:
             return False
+        self._used[key] = time.monotonic()
         return revision is None or self._revisions.get(key) in (revision, _PINNED)
 
     def unload(self, project_id: UUID, branch: str | None = None) -> None:
@@ -1078,9 +1103,11 @@ class OntologyService:
             for k in keys_to_remove:
                 del self._graphs[k]
                 self._revisions.pop(k, None)
+                self._used.pop(k, None)
         else:
             self._graphs.pop((project_id, branch), None)
             self._revisions.pop((project_id, branch), None)
+            self._used.pop((project_id, branch), None)
 
     async def _class_to_response(
         self,
