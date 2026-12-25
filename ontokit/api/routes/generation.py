@@ -30,6 +30,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from ontokit.api.routes.llm import _LOCAL_PROVIDERS
 from ontokit.core.auth import RequiredUser
 from ontokit.core.database import async_session_maker, engine, get_db
+from ontokit.git.bare_repository import get_bare_git_service
 from ontokit.models.llm_config import ProjectLLMConfig
 from ontokit.models.llm_generated_entity import LLMGeneratedEntity
 from ontokit.models.project import Project, ProjectMember
@@ -41,6 +42,7 @@ from ontokit.schemas.generation import (
     ValidateEntityRequest,
     ValidateEntityResponse,
 )
+from ontokit.services.class_reader import current_class_reader
 from ontokit.services.context_assembler import OntologyContextAssembler
 from ontokit.services.duplicate_check_service import DuplicateCheckService
 from ontokit.services.llm import (
@@ -361,13 +363,14 @@ async def generate_suggestions(
     )
 
     # 8. Detect project namespace for IRI minting (VALID-06 / D-12)
+    reader = await current_class_reader(db, get_bare_git_service(), project_id, request.branch)
     project_namespace = await detect_project_namespace(
-        project.ontology_iri, db, project_id, request.branch
+        project.ontology_iri, db, project_id, request.branch, reader
     )
 
     # 9. Construct services
-    assembler = OntologyContextAssembler(db)
-    validator = ValidationService(db)
+    assembler = OntologyContextAssembler(db, reader)
+    validator = ValidationService(db, reader)
     dedup = DuplicateCheckService(db)
     svc = SuggestionGenerationService(
         db=db,
@@ -492,8 +495,9 @@ async def validate_entity(
 
     # Detect or derive project namespace
     branch = "main"  # validate-entity doesn't require a branch param; default to main
+    reader = await current_class_reader(db, get_bare_git_service(), project_id, branch)
     project_namespace = request.namespace or await detect_project_namespace(
-        project.ontology_iri, db, project_id, branch
+        project.ontology_iri, db, project_id, branch, reader
     )
 
     # Build entity dict matching ValidationService.validate_entity() expectations
@@ -505,7 +509,7 @@ async def validate_entity(
     }
 
     # Run all VALID-* rules
-    validator = ValidationService(db)
+    validator = ValidationService(db, reader)
     errors = await validator.validate_entity(
         project_id=project_id,
         branch=branch,

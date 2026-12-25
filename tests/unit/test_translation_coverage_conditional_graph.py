@@ -27,6 +27,16 @@ LABELS = [
 ]
 
 
+@pytest.fixture(autouse=True)
+def current_index(monkeypatch: pytest.MonkeyPatch) -> None:
+    """These tests script the statements that follow once the index shows the branch head."""
+    monkeypatch.setattr(
+        translation_coverage.IndexedOntologyService,
+        "index_shows_head",
+        AsyncMock(return_value=True),
+    )
+
+
 @pytest.fixture
 def thread_call(monkeypatch: pytest.MonkeyPatch) -> AsyncMock:
     call = AsyncMock(side_effect=lambda operation: operation())

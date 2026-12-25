@@ -31,6 +31,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from ontokit.models.ontology_index import IndexedEntity
 from ontokit.schemas.generation import ValidationError
+from ontokit.services.class_reader import ClassReader, GraphClassReader
 from ontokit.services.ontology_index import OntologyIndexService
 
 logger = logging.getLogger(__name__)
@@ -69,12 +70,14 @@ async def detect_project_namespace(
     db: AsyncSession,
     project_id: UUID,
     branch: str,
+    reader: ClassReader | None = None,
 ) -> str:
     """Detect or derive the canonical namespace for a project's ontology.
 
     Resolution order (D-12):
     1. Use provided ontology_iri (e.g., from owl:Ontology declaration)
-    2. Query IndexedEntity for most common namespace prefix in the DB
+    2. Query IndexedEntity for most common namespace prefix in the DB, or the
+       branch's own classes when ``reader`` reads the graph
     3. Fallback: "http://example.org/ontology/{project_id}#"
 
     The result always ends with '#' or '/'.
@@ -88,15 +91,18 @@ async def detect_project_namespace(
 
     # 2. Query DB for most common namespace prefix
     try:
-        result = await db.execute(
-            select(IndexedEntity.iri)
-            .where(
-                IndexedEntity.project_id == project_id,
-                IndexedEntity.branch == branch,
+        if isinstance(reader, GraphClassReader):
+            iris = await reader.class_iris(project_id, branch)
+        else:
+            result = await db.execute(
+                select(IndexedEntity.iri)
+                .where(
+                    IndexedEntity.project_id == project_id,
+                    IndexedEntity.branch == branch,
+                )
+                .limit(500)
             )
-            .limit(500)
-        )
-        iris = [row[0] for row in result.all()]
+            iris = [row[0] for row in result.all()]
         if iris:
             ns_counts: dict[str, int] = {}
             for iri in iris:
@@ -125,9 +131,9 @@ class ValidationService:
     endpoint.
     """
 
-    def __init__(self, db: AsyncSession) -> None:
+    def __init__(self, db: AsyncSession, reader: ClassReader | None = None) -> None:
         self._db = db
-        self._index = OntologyIndexService(db)
+        self._index = reader or OntologyIndexService(db)
 
     # ──────────────────────────────────────────────────────────────────────
     # Public API

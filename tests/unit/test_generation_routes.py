@@ -30,6 +30,7 @@ from ontokit.schemas.generation import (
     ValidationError,
 )
 from ontokit.services.llm.metering import LLMBudgetExceeded, MeteredLLMProvider
+from ontokit.services.ontology_index import OntologyIndexService
 
 PROJECT_ID = "11111111-1111-1111-1111-111111111111"
 GENERATE_URL = f"/api/v1/projects/{PROJECT_ID}/llm/generate-suggestions"
@@ -49,6 +50,16 @@ def mock_model_pricing(monkeypatch: pytest.MonkeyPatch) -> None:
         "ontokit.api.routes.generation.get_model_pricing",
         AsyncMock(return_value=(0.000001, 0.000002)),
     )
+
+
+@pytest.fixture(autouse=True)
+def current_index(monkeypatch: pytest.MonkeyPatch) -> None:
+    """These tests script the route's own statements; the index shows the branch head."""
+
+    async def read_index(db: AsyncMock, *_: object) -> OntologyIndexService:
+        return OntologyIndexService(db)
+
+    monkeypatch.setattr("ontokit.api.routes.generation.current_class_reader", read_index)
 
 
 @pytest.fixture(autouse=True)
