@@ -123,6 +123,9 @@ class _PendingSuggestionPullRequest:
 
 SUGGESTION_BRANCH_PREFIX = "suggest/"
 PULL_REQUEST_ALREADY_MERGED = "Pull request is already merged"
+SUGGESTION_HAS_NO_PULL_REQUEST = (
+    "This suggestion has no pull request yet. Try again after it finishes submitting."
+)
 _MEMBER_SEGMENT = "member"
 
 
@@ -1922,6 +1925,14 @@ class SuggestionService:
         if session.user_id == user.id and user.id != SYSTEM_AUTO_ACCEPT_ACTOR:
             raise HTTPException(status_code=403, detail="You cannot approve your own suggestion")
 
+        # The auto-submit sweep marks a session before its pull request exists. Without
+        # one there is nothing to merge, so approving would lose the edit and call it accepted.
+        if session.pr_number is None:
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail=SUGGESTION_HAS_NO_PULL_REQUEST,
+            )
+
         # The PR service commits its merge before returning. If a later session
         # finalization failed, a retry sees the already-merged PR and resumes
         # here without attempting a second external/local merge.
@@ -1944,8 +1955,8 @@ class SuggestionService:
                 if await self._reopen_unlanded_merge(project_id, linked_pr):
                     pr_already_merged = False
 
-        # Merge the PR if it exists and has not already crossed that boundary.
-        if session.pr_number and not pr_already_merged:
+        # Merge the PR unless it has already crossed that boundary.
+        if not pr_already_merged:
             from ontokit.schemas.pull_request import PRMergeRequest
 
             async def still_awaiting_decision() -> None:
@@ -2883,13 +2894,24 @@ class SuggestionService:
     async def auto_submit_stale_sessions(self) -> int:
         """Auto-create PRs for stale suggestion sessions.
 
+        Claiming a session marks it auto-submitted before its pull request exists.
+        If the worker stops in between, the claim lapses with the same cutoff and a
+        later sweep finishes the submission.
+
         Returns the number of sessions auto-submitted.
         """
         cutoff = datetime.now(UTC) - timedelta(minutes=30)
+        unsubmitted = or_(
+            SuggestionSession.status == SuggestionSessionStatus.ACTIVE.value,
+            and_(
+                SuggestionSession.status == SuggestionSessionStatus.AUTO_SUBMITTED.value,
+                SuggestionSession.pr_number.is_(None),
+            ),
+        )
 
         result = await self.db.execute(
             select(SuggestionSession).where(
-                SuggestionSession.status == SuggestionSessionStatus.ACTIVE.value,
+                unsubmitted,
                 SuggestionSession.changes_count > 0,
                 SuggestionSession.last_activity < cutoff,
                 # Anonymous sessions are handled by reap_stale_anonymous_sessions:
@@ -2971,19 +2993,26 @@ class SuggestionService:
             # Atomically claim the session to prevent concurrent workers from
             # processing the same session.  Only proceed if this UPDATE affects
             # exactly one row (i.e. no other worker claimed it first).
+            stale_since = session.last_activity
             claim_result = await self.db.execute(
                 update(SuggestionSession)
                 .where(
                     SuggestionSession.id == session.id,
-                    SuggestionSession.status == SuggestionSessionStatus.ACTIVE.value,
+                    unsubmitted,
                     SuggestionSession.changes_count > 0,
                     SuggestionSession.last_activity < cutoff,
                     SuggestionSession.is_anonymous.is_(False),
                 )
-                .values(status=SuggestionSessionStatus.AUTO_SUBMITTED.value)
+                .values(
+                    status=SuggestionSessionStatus.AUTO_SUBMITTED.value,
+                    last_activity=datetime.now(UTC),
+                )
             )
             if claim_result.rowcount != 1:  # type: ignore[attr-defined]
-                continue  # Another worker already claimed this session
+                # Another worker already claimed this session. Release the row, which a lost
+                # claim still locks, so that worker can finish.
+                await self.db.commit()
+                continue
             await self.db.commit()
             # Refresh so the in-memory object reflects the new status
             await self.db.refresh(session)
@@ -3007,6 +3036,7 @@ class SuggestionService:
                 await self.db.rollback()
                 try:
                     session.status = SuggestionSessionStatus.ACTIVE.value
+                    session.last_activity = stale_since
                     await self.db.commit()
                 except Exception as revert_err:
                     logger.error(f"Failed to revert session {session_id} to ACTIVE: {revert_err}")
@@ -3085,7 +3115,10 @@ class SuggestionService:
                 .values(auto_accept_claimed_until=lease_until)
             )
             if claim_result.rowcount != 1:  # type: ignore[attr-defined]
-                continue  # Another worker claimed it first
+                # Another worker claimed it first. Release the row, which a lost
+                # claim still locks, so that worker can finish.
+                await self.db.commit()
+                continue
             await self.db.commit()
 
             project = await self._get_project(session.project_id)
