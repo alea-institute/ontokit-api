@@ -2436,6 +2436,7 @@ async def test_suggestion_close_seam(
     pr_status: str,
 ) -> None:
     """Reviewer policy authorizes the internal close; local success survives mirror failure."""
+    from ontokit.schemas.suggestion import SuggestionRejectRequest
     from ontokit.services.suggestion_service import SuggestionService
 
     db = AsyncMock()
@@ -2456,6 +2457,18 @@ async def test_suggestion_close_seam(
         yield
 
     monkeypatch.setattr("ontokit.services.pull_request_service.branch_write_lock", unlocked)
+    monkeypatch.setattr("ontokit.services.suggestion_service.branch_write_lock", unlocked)
+    session = MagicMock(
+        project_id=PROJECT_ID, branch=pr.source_branch, status="submitted", pr_number=1
+    )
+    suggestions = SuggestionService(db, git)
+    monkeypatch.setattr(suggestions, "_get_session", AsyncMock(return_value=session))
+    monkeypatch.setattr(suggestions, "_record_terminal_outcome", AsyncMock())
+    monkeypatch.setattr(suggestions, "_notify_decision", AsyncMock())
+    monkeypatch.setattr(
+        "ontokit.services.suggestion_service.get_pull_request_service", lambda _: service
+    )
+    reason = SuggestionRejectRequest(reason="No")
     if role in ("editor", "suggester"):
         with pytest.raises(HTTPException) as direct:
             await service.close_pull_request(PROJECT_ID, 1, user)
@@ -2463,12 +2476,12 @@ async def test_suggestion_close_seam(
         assert pr.status == pr_status
     if role == "suggester":
         with pytest.raises(HTTPException) as internal:
-            await service._close_pull_request_for_suggestion(PROJECT_ID, 1, user)
+            await suggestions.reject(PROJECT_ID, "s_1", reason, user)
         assert internal.value.status_code == 403
         db.commit.assert_not_awaited()
     elif pr_status == "merged":
         with pytest.raises(HTTPException) as merged:
-            await service._close_pull_request_for_suggestion(PROJECT_ID, 1, user)
+            await suggestions.reject(PROJECT_ID, "s_1", reason, user)
         assert merged.value.status_code == 400
         assert merged.value.detail == "Pull request is already merged"
         assert pr.status == "merged"
@@ -2483,7 +2496,7 @@ async def test_suggestion_close_seam(
                 raise RuntimeError("GitHub unavailable")
 
         sync.side_effect = check_committed
-        await service._close_pull_request_for_suggestion(PROJECT_ID, 1, user)
+        await suggestions.reject(PROJECT_ID, "s_1", reason, user)
         assert pr.status == "closed"
         sync.assert_awaited_once()
         assert db.rollback.await_count == int(sync_fails)

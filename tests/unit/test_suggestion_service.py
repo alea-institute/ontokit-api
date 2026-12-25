@@ -3152,8 +3152,8 @@ async def test_lifecycle_reject_closes_pr(service: SuggestionService, lifecycle:
         SuggestionRejectRequest(reason="No"),
         lifecycle.reviewer,
     )
-    lifecycle.pr_service._close_pull_request_for_suggestion.assert_awaited_once_with(
-        PROJECT_ID, 12, lifecycle.reviewer
+    lifecycle.pr_service._close_pull_request_for_discard_already_locked.assert_awaited_once_with(
+        PROJECT_ID, 12, lifecycle.session.branch
     )
     assert lifecycle.session.status == "rejected"
 
@@ -3474,9 +3474,8 @@ async def test_lifecycle_reject_refused_close(
     from ontokit.schemas.suggestion import SuggestionRejectRequest
 
     lifecycle.project.members[-1].role = role
-    lifecycle.pr_service._close_pull_request_for_suggestion.side_effect = HTTPException(
-        400, "Merged"
-    )
+    closed = lifecycle.pr_service._close_pull_request_for_discard_already_locked
+    closed.return_value.status = "merged"
     with pytest.raises(HTTPException) as exc:
         await service.reject(
             PROJECT_ID,
