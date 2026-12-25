@@ -664,6 +664,8 @@ class ProjectService:
             and project_update.description != project.description
         )
 
+        previous_name, previous_description = project.name, project.description
+
         # Apply updates
         if project_update.name is not None:
             project.name = project_update.name
@@ -686,6 +688,8 @@ class ProjectService:
                 new_description=project_update.description if description_changed else None,
                 user=user,
                 storage=storage,
+                previous_name=previous_name,
+                previous_description=previous_description,
             )
 
         return self._to_response(project, user)
@@ -697,6 +701,9 @@ class ProjectService:
         new_description: str | None,
         user: CurrentUser,
         storage: StorageService,
+        *,
+        previous_name: str | None = None,
+        previous_description: str | None = None,
     ) -> str | None:
         """
         Sync project metadata changes to the ontology RDF source.
@@ -713,6 +720,8 @@ class ProjectService:
             new_description: New project description (None to skip)
             user: The current user (for git commit author)
             storage: Storage service for file operations
+            previous_name: Name before this update; finds the title to replace
+            previous_description: Description before this update, likewise
 
         Returns:
             Commit hash if changes were committed, None otherwise
@@ -737,6 +746,8 @@ class ProjectService:
                         storage,
                         branch=branch,
                         expected_head=expected_head,
+                        previous_name=previous_name,
+                        previous_description=previous_description,
                     )
                 finally:
                     # End the transaction-scoped advisory lock before the
@@ -754,6 +765,8 @@ class ProjectService:
             storage,
             branch=None,
             expected_head=None,
+            previous_name=previous_name,
+            previous_description=previous_description,
         )
 
     async def _sync_metadata_to_rdf_locked(
@@ -766,6 +779,8 @@ class ProjectService:
         *,
         branch: str | None,
         expected_head: str | None,
+        previous_name: str | None = None,
+        previous_description: str | None = None,
     ) -> str | None:
         """Apply the metadata update after any branch writer lock is held."""
         source_file_path = project.source_file_path
@@ -809,6 +824,8 @@ class ProjectService:
                 filename=git_filename,
                 new_title=new_name,
                 new_description=new_description,
+                current_title=previous_name,
+                current_description=previous_description,
             )
 
             if not changes:
