@@ -823,7 +823,9 @@ async def run_consistency_check_task(
             content_str = content_bytes.decode("utf-8")
         elif project.source_file_path:
             storage = get_storage_service()
-            content_bytes = await storage.download_file(project.source_file_path)
+            # The stored path names the bucket too; download_file adds its own.
+            object_name = project.source_file_path.removeprefix(f"{storage.bucket}/")
+            content_bytes = await storage.download_file(object_name)
             content_str = content_bytes.decode("utf-8")
         else:
             raise ValueError(f"Project {project_id} has no git repository and no storage file")
