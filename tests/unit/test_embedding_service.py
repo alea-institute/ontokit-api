@@ -240,7 +240,7 @@ class TestClearEmbeddings:
         cfg = _make_config_row(last_full_embed_at=datetime.now(UTC))
         result = MagicMock()
         result.scalar_one_or_none.return_value = cfg
-        # Fail active jobs, select config, delete embeddings, delete finished jobs
+        # Fail active jobs, select config, delete embeddings, delete completed jobs
         mock_db.execute.side_effect = [MagicMock(), result, MagicMock(), MagicMock()]
 
         await service.clear_embeddings(PROJECT_ID)

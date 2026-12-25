@@ -78,11 +78,13 @@ async def _vectors(db: AsyncSession, project_id: UUID) -> int:
     return (await db.scalar(query)) or 0
 
 
+@pytest.mark.parametrize("clears", [1, 2])
 async def test_clearing_cancels_a_queued_job(
-    real_db_session: AsyncSession, project_id: UUID
+    real_db_session: AsyncSession, project_id: UUID, clears: int
 ) -> None:
     job_id = await _queue_job(real_db_session, project_id)
-    await _clear(real_db_session, project_id)
+    for _ in range(clears):
+        await _clear(real_db_session, project_id)
 
     async with AsyncSession(real_db_session.bind, expire_on_commit=False) as worker:
         assert not await EmbeddingService(worker).embed_project(project_id, "main", job_id)

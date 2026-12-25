@@ -519,9 +519,8 @@ class EmbeddingService:
     async def clear_embeddings(self, project_id: UUID) -> None:
         """Delete a project's embeddings and stop the job that would write new ones."""
         # Jobs first: a job publishing its vectors holds its row, so this waits for it
-        # and the delete below then sees them. The row of an unfinished job stays, as
-        # failed, because a queued job whose row is missing would create it and run.
-        cleared_at = datetime.now(UTC)
+        # and the delete below then sees them. Failed rows stay, also at the next clear,
+        # because a queued job whose row is missing would create it and run.
         await self._db.execute(
             update(EmbeddingJob)
             .where(
@@ -531,7 +530,7 @@ class EmbeddingService:
             .values(
                 status="failed",
                 error_message="The project's embeddings were cleared",
-                completed_at=cleared_at,
+                completed_at=datetime.now(UTC),
             )
         )
         # Reset last_full_embed_at. The settings come before the vectors, in the order
@@ -550,8 +549,7 @@ class EmbeddingService:
         await self._db.execute(
             delete(EmbeddingJob).where(
                 EmbeddingJob.project_id == project_id,
-                EmbeddingJob.status.not_in(ACTIVE_EMBEDDING_JOB_STATUSES),
-                EmbeddingJob.completed_at.is_distinct_from(cleared_at),
+                EmbeddingJob.status == "completed",
             )
         )
         await self._db.commit()
