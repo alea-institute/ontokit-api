@@ -6,10 +6,13 @@ stale, it falls back to the RDFLib graph path and enqueues a re-index.
 """
 
 import logging
+from datetime import UTC, datetime
+from typing import Any
 from uuid import UUID
 
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from ontokit.models.ontology_index import IndexingStatus, OntologyIndexStatus
 from ontokit.schemas.ontology import LocalizedString
 from ontokit.schemas.owl_class import (
     AnnotationProperty,
@@ -19,9 +22,17 @@ from ontokit.schemas.owl_class import (
     OWLClassTreeNode,
 )
 from ontokit.services.ontology import OntologyService
-from ontokit.services.ontology_index import OntologyIndexService
+from ontokit.services.ontology_index import INDEXING_TAKEOVER_AGE, OntologyIndexService
 
 logger = logging.getLogger(__name__)
+
+
+def _never_finished(status: OntologyIndexStatus) -> bool:
+    """Tell whether the last index build failed, or was cut off before it could say so."""
+    if status.status == IndexingStatus.INDEXING.value:
+        started_at = status.updated_at
+        return started_at is None or started_at < datetime.now(UTC) - INDEXING_TAKEOVER_AGE
+    return status.status == IndexingStatus.FAILED.value
 
 
 class IndexedOntologyService:
@@ -62,6 +73,7 @@ class IndexedOntologyService:
                 return
 
             status = await self.index.get_index_status(project_id, branch)
+            job_options: dict[str, Any] = {}
             if commit_hash:
                 # Have a commit hash — only enqueue if index exists and is stale
                 if status is None or not await self.index.is_index_stale(
@@ -69,17 +81,24 @@ class IndexedOntologyService:
                 ):
                     return
             else:
-                # No commit hash — only enqueue if no index exists at all
+                # No commit hash — only enqueue if no index exists or its last build ended
+                # without one. Every read passes here, and a build that fails for a lasting
+                # reason would run again for each. ARQ refuses a job ID until the last job's
+                # result expires, so a fixed ID limits retries to one per hour and branch.
                 if status is not None:
-                    return
+                    if not _never_finished(status):
+                        return
+                    job_options["_job_id"] = f"ontology-index-retry:{project_id}:{branch}"
 
-            await pool.enqueue_job(
+            job = await pool.enqueue_job(
                 "run_ontology_index_task",
                 str(project_id),
                 branch,
                 commit_hash,
+                **job_options,
             )
-            logger.info("Enqueued re-index for project %s branch %s", project_id, branch)
+            if job is not None:
+                logger.info("Enqueued re-index for project %s branch %s", project_id, branch)
         except Exception:
             logger.debug("Failed to enqueue re-index", exc_info=True)
 

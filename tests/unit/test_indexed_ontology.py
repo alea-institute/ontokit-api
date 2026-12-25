@@ -7,6 +7,7 @@ from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 
+from ontokit.models.ontology_index import OntologyIndexStatus
 from ontokit.services.indexed_ontology import IndexedOntologyService
 
 PROJECT_ID = uuid.UUID("12345678-1234-5678-1234-567812345678")
@@ -263,14 +264,16 @@ class TestEnqueueReindexIfStale:
     async def test_skips_when_no_commit_hash_and_status_exists(
         self, service: IndexedOntologyService
     ) -> None:
-        """Does not enqueue when no commit hash and status already exists."""
+        """Does not enqueue when no commit hash and a ready index already exists."""
         mock_pool = AsyncMock()
         mock_pool.enqueue_job = AsyncMock()
 
         async def _fake_get_arq_pool() -> AsyncMock:
             return mock_pool
 
-        service.index.get_index_status = AsyncMock(return_value="some_status")  # type: ignore[method-assign]
+        service.index.get_index_status = AsyncMock(  # type: ignore[method-assign]
+            return_value=OntologyIndexStatus(status="ready")
+        )
 
         with pytest.MonkeyPatch.context() as mp:
             mp.setattr("ontokit.api.utils.redis.get_arq_pool", _fake_get_arq_pool)

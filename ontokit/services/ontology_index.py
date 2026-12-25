@@ -82,6 +82,10 @@ def _extract_local_name(iri: str) -> str:
     return iri.rsplit("/", 1)[-1]
 
 
+# A build still marked "indexing" after this long is dead, and a new one may take over.
+INDEXING_TAKEOVER_AGE = timedelta(minutes=10)
+
+
 class IndexingInProgressError(RuntimeError):
     """Another run holds this branch's index, so the requested reindex did not happen."""
 
@@ -207,8 +211,8 @@ class OntologyIndexService:
         Upsert the index status row. Returns None if already indexing
         (to prevent concurrent indexing).
         """
-        # Allow reclaiming stale INDEXING locks older than 10 minutes
-        stale_threshold = datetime.now(UTC) - timedelta(minutes=10)
+        # Allow reclaiming stale INDEXING locks
+        stale_threshold = datetime.now(UTC) - INDEXING_TAKEOVER_AGE
 
         insert_stmt = pg_insert(OntologyIndexStatus).values(
             id=uuid.uuid4(),
