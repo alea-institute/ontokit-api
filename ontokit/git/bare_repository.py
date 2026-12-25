@@ -156,7 +156,7 @@ class BareOntologyRepository:
         if ref == "HEAD":
             try:
                 return self.repo.head.peel(pygit2.Commit)
-            except (KeyError, ValueError):
+            except (KeyError, ValueError, pygit2.GitError):
                 # HEAD points to a non-existent branch; reset to default
                 default = self.get_default_branch()
                 branch_ref = f"refs/heads/{default}"
