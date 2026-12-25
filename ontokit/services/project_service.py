@@ -558,7 +558,7 @@ class ProjectService:
         total = await self.db.scalar(count_query) or 0
 
         # Apply pagination and ordering
-        query = query.order_by(Project.created_at.desc()).offset(skip).limit(limit)
+        query = query.order_by(Project.created_at.desc(), Project.id).offset(skip).limit(limit)
 
         result = await self.db.execute(query)
         projects = result.scalars().all()
