@@ -28,6 +28,7 @@ PULL_REQUESTS = "/projects/{id}/pull-requests"
         ("/projects?skip={n}", 2**63 - 1),
         (f"{PULL_REQUESTS}?skip={{n}}", 2**63 - 1),
         ("/search?q=a&offset={n}", 2**63 - 1),
+        ("/notifications?skip={n}", 2**63 - 1),
         ("/projects/{id}/lint/runs?skip={n}", 2**63 - 1),
         ("/projects/{id}/lint/issues?skip={n}", 2**63 - 1),
         ("/projects/{id}/duplicate-check/distinct-decisions?skip={n}", 2**63 - 1),

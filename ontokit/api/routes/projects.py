@@ -898,7 +898,9 @@ async def get_revision_history(
     git: Annotated[GitRepositoryService, Depends(get_git)],
     user: OptionalUser,
     limit: int = Query(default=50, ge=1, le=200),
-    skip: int = Query(default=0, ge=0, description="Number of newer commits to pass over"),
+    skip: int = Query(
+        default=0, ge=0, le=MAX_INT64, description="Number of newer commits to pass over"
+    ),
 ) -> RevisionHistoryResponse:
     """
     Get the revision history for a project.
