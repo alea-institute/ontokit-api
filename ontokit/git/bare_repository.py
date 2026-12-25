@@ -512,8 +512,9 @@ class BareOntologyRepository:
             all_branches: If True, include commits from all branches
             skip: Number of newer commits to pass over
         """
-        page = islice(self._walk_history(branch, all_branches), skip, skip + limit)
-        return [self._commit_to_info(commit) for commit in page]
+        # Two steps, because skip + limit can pass the largest number islice takes.
+        older = islice(self._walk_history(branch, all_branches), skip, None)
+        return [self._commit_to_info(commit) for commit in islice(older, limit)]
 
     def count_history(self, branch: str | None = None, all_branches: bool = True) -> int:
         """Count the commits that ``get_history`` pages through."""

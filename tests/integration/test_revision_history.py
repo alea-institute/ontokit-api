@@ -140,3 +140,14 @@ async def test_many_branches_share_one_walk(api: Api) -> None:
     # One walk for each branch took over two seconds here; one shared walk takes milliseconds.
     assert time.perf_counter() - started < 1.0
     assert page["total"] == 2001
+
+
+@pytest.mark.asyncio
+async def test_oversized_skip_is_an_empty_page_or_the_callers_error(api: Api) -> None:
+    url = f"/projects/{api.project_id}/revisions"
+
+    largest = await api.client.get(url, params={"skip": 2**63 - 1})
+    beyond = await api.client.get(url, params={"skip": 2**63})
+
+    assert (largest.status_code, largest.json()["commits"]) == (200, [])
+    assert beyond.status_code == 422
