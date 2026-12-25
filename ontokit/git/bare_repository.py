@@ -35,9 +35,12 @@ logger = logging.getLogger(__name__)
 def git_author_name(name: str) -> str:
     """Drop what git refuses in a name: angle brackets, controls, and blank names.
 
-    Each becomes a space, so the name still yields the same no-reply address.
+    Each becomes a space, so the name still yields the same no-reply address. Other
+    separators stay, because a space in their place would change that address. Git
+    trims quotes and some punctuation, so a name of nothing else counts as blank.
     """
-    return " ".join(re.sub(r"[<>\x00-\x1f\x7f]", " ", name).split()) or "Contributor"
+    cleaned = re.sub(r"[<>\x00-\x20\x7f]+", " ", name).strip()
+    return cleaned if cleaned.strip(" \"',:;\\") else "Contributor"
 
 
 @dataclass

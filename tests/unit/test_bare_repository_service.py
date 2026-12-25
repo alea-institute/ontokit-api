@@ -1154,6 +1154,10 @@ def _restriction_ontology(classes: int) -> str:
         ("Ann<Annie>", "Ann Annie"),
         ("Ann\nLee", "Ann Lee"),
         ("   ", "Contributor"),
+        ("'", "Contributor"),
+        ('"" <,:;\\>', "Contributor"),
+        ('"Ann"', "Ann"),
+        ("Ann\u2028Lee", "Ann\u2028Lee"),
         ("Zoë O'Hara-李雷", "Zoë O'Hara-李雷"),
     ],
 )
