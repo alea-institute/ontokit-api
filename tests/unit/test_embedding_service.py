@@ -470,10 +470,10 @@ class TestEmbedProject:
             cfg_result,  # _get_provider -> select config
             MagicMock(),  # clear retry-left staging rows
             MagicMock(),  # stage batch
+            cfg_result,  # lock config, compare model, set last_full_embed_at
             MagicMock(),  # delete prior live snapshot
             MagicMock(),  # activate staged snapshot
             MagicMock(),  # clear activated staging rows
-            cfg_result,  # select config for last_full_embed_at
         ]
 
         with (
@@ -550,10 +550,10 @@ class TestEmbedProject:
             proj_result,  # select Project
             cfg_result,  # _get_provider
             MagicMock(),  # clear retry-left staging rows
+            cfg_result,  # lock config, compare model, set last_full_embed_at
             MagicMock(),  # delete prior live snapshot
             MagicMock(),  # activate empty staged snapshot
             MagicMock(),  # clear activated staging rows
-            cfg_result,  # config for last_full_embed_at
         ]
 
         mock_provider = AsyncMock()
@@ -728,10 +728,10 @@ class TestEmbedProject:
             cfg_result,  # _get_provider
             MagicMock(),  # clear retry-left staging rows
             MagicMock(),  # stage batch
+            cfg_result,  # lock config, compare model, set last_full_embed_at
             MagicMock(),  # delete prior live snapshot
             MagicMock(),  # activate staged snapshot
             MagicMock(),  # clear activated staging rows
-            cfg_result,  # config for last_full_embed_at
         ]
 
         with (
@@ -813,10 +813,10 @@ class TestEmbedProject:
             proj_result,  # select Project
             cfg_result,  # _get_provider
             MagicMock(),  # clear retry-left staging rows
+            cfg_result,  # lock config, compare model, set last_full_embed_at
             MagicMock(),  # delete prior live snapshot
             MagicMock(),  # activate empty staged snapshot
             MagicMock(),  # clear activated staging rows
-            cfg_result,  # config for last_full_embed_at
         ]
 
         with (
@@ -1017,16 +1017,16 @@ class TestEmbedProject:
             proj_result,  # select Project
             cfg_result,  # _get_provider
             MagicMock(),  # clear retry-left staging rows
+            cfg_result,  # lock config, compare model, set last_full_embed_at
             MagicMock(),  # delete prior live snapshot
             MagicMock(),  # activate empty staged snapshot
             MagicMock(),  # clear activated staging rows
-            cfg_result,  # config for last_full_embed_at
         ]
 
         with (
             patch(
                 "ontokit.services.embedding_service.get_embedding_provider",
-                return_value=AsyncMock(provider_name="local", model_id="m"),
+                return_value=AsyncMock(provider_name="local", model_id="all-MiniLM-L6-v2"),
             ),
             patch(
                 "ontokit.services.ontology.get_ontology_service",
