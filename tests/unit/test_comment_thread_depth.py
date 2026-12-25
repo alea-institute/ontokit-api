@@ -77,6 +77,7 @@ async def test_create_reply_checks_its_absolute_depth(
         project,
         pr,
         *(scalar_result(comment) for comment in reversed(chain)),
+        Mock(),
     ]
     halt = AsyncMock()
     monkeypatch.setattr(service, "_halt_linked_suggestion_auto_accept", halt)
@@ -107,6 +108,9 @@ async def test_create_reply_checks_its_absolute_depth(
     # The two initial lookups are for the project and PR. Ancestry reads
     # stay scoped to this PR and stop once the limit has been established.
     ancestor_queries = db.execute.await_args_list[2:]
+    if parent_depth < REPLY_LIMIT:
+        # A saved objection takes the branch lock last.
+        assert "pg_advisory_xact_lock" in str(ancestor_queries.pop().args[0])
     assert 1 <= len(ancestor_queries) <= REPLY_LIMIT
     for lookup, ancestor in zip(ancestor_queries, reversed(chain), strict=False):
         assert set(lookup.args[0].compile().params.values()) == {ancestor.id, PR_ID}

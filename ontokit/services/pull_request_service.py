@@ -134,7 +134,11 @@ class PullRequestService:
         self.user_service = user_service or get_user_service()
 
     async def _halt_linked_suggestion_auto_accept(self, pr_id: UUID) -> None:
-        """Stop auto-accept when a reviewer objects to a linked suggestion PR."""
+        """Stop auto-accept when a reviewer objects to a linked suggestion PR.
+
+        Locks the session's row until commit, so call it last, under the branch
+        lock, and never before a network call.
+        """
         await self.db.execute(
             update(SuggestionSession)
             .where(SuggestionSession.pr_id == pr_id)
@@ -1369,10 +1373,9 @@ class PullRequestService:
             and is_reviewer
             and user.id != pr.author_id
         )
-        if is_objection:
-            await self._halt_linked_suggestion_auto_accept(pr.id)
 
-        # Sync with GitHub if integration exists
+        # Sync with GitHub if integration exists. Nothing is written before this
+        # call, so no row lock is held while GitHub answers.
         mirrored = False
         if pr.github_pr_number:
             gh_result = await self._get_github_token(project_id)
@@ -1402,14 +1405,17 @@ class PullRequestService:
                 except Exception as e:
                     logger.warning(f"Failed to create GitHub review: {e}")
 
-        if mirrored:
-            # The webhook echo takes this lock too. If it landed first, this
-            # review replaces the placeholder it recorded.
-            async with branch_write_lock(self.db, project_id, pr.source_branch):
+        # The webhook takes the branch lock, then the session's row. Taking them in
+        # another order here would deadlock with it.
+        async with branch_write_lock(self.db, project_id, pr.source_branch):
+            if mirrored:
+                # If the webhook echo landed first, this review replaces the
+                # placeholder it recorded.
                 db_review = await self.db.merge(db_review)
-                await self.db.commit()
-        else:
-            self.db.add(db_review)
+            else:
+                self.db.add(db_review)
+            if is_objection:
+                await self._halt_linked_suggestion_auto_accept(pr.id)
             await self.db.commit()
         await self.db.refresh(db_review)
 
@@ -1502,14 +1508,12 @@ class PullRequestService:
             body=comment_create.body,
             parent_id=comment_create.parent_id,
         )
-        self.db.add(db_comment)
-
-        if user.id != pr.author_id and (
+        is_objection = user.id != pr.author_id and (
             user.is_superadmin or self._get_user_role(project, user) in ("owner", "admin", "editor")
-        ):
-            await self._halt_linked_suggestion_auto_accept(pr.id)
+        )
 
-        # Sync with GitHub if integration exists (only for top-level comments)
+        # Sync with GitHub if integration exists (only for top-level comments).
+        # As in create_review, nothing is written before this call.
         if not comment_create.parent_id and pr.github_pr_number:
             gh_result = await self._get_github_token(project_id)
             if gh_result:
@@ -1529,7 +1533,14 @@ class PullRequestService:
                 except Exception as e:
                     logger.warning(f"Failed to create GitHub comment: {e}")
 
-        await self.db.commit()
+        if is_objection:
+            async with branch_write_lock(self.db, project_id, pr.source_branch):
+                self.db.add(db_comment)
+                await self._halt_linked_suggestion_auto_accept(pr.id)
+                await self.db.commit()
+        else:
+            self.db.add(db_comment)
+            await self.db.commit()
         await self.db.refresh(db_comment)
 
         return self._to_comment_response(db_comment)
