@@ -7,7 +7,7 @@ from dataclasses import dataclass, field
 from typing import Any, NamedTuple
 from uuid import UUID
 
-from rdflib import Graph, Namespace, URIRef
+from rdflib import BNode, Graph, Namespace, URIRef
 from rdflib import Literal as RDFLiteral
 from rdflib.namespace import OWL, RDF, RDFS, SKOS, XSD
 
@@ -855,6 +855,12 @@ class OntologyLinter:
                 with contextlib.suppress(ValueError, TypeError):
                     exact_cardinality = int(str(val))
 
+            # A restriction on [owl:inverseOf p] counts who points at the instance with p.
+            inverse_of = None
+            if isinstance(on_property, BNode):
+                inverse_of = graph.value(on_property, OWL.inverseOf)
+                on_property = inverse_of
+
             if on_property is None:
                 continue
 
@@ -869,7 +875,12 @@ class OntologyLinter:
                         continue
 
                     # Count property values
-                    value_count = sum(1 for _ in graph.objects(instance, on_property))
+                    values = (
+                        graph.objects(instance, on_property)
+                        if inverse_of is None
+                        else graph.subjects(inverse_of, instance)
+                    )
+                    value_count = sum(1 for _ in values)
 
                     # Check constraints
                     if exact_cardinality is not None and value_count != exact_cardinality:
