@@ -55,11 +55,14 @@ def test_missing_api_key_is_rejected(key: str | None) -> None:
         VoyageEmbeddingProvider("voyage-3", key)
 
 
-@pytest.mark.parametrize("model", ["voyage-3-lite", "voyage-3", "voyage-code-3"])
-def test_known_models_report_dimensions_and_identity(model: str) -> None:
+# From https://docs.voyageai.com/docs/embeddings: voyage-3-lite has 512 and no other size.
+@pytest.mark.parametrize(
+    ("model", "dimensions"), [("voyage-3-lite", 512), ("voyage-3", 1024), ("voyage-code-3", 1024)]
+)
+def test_known_models_report_dimensions_and_identity(model: str, dimensions: int) -> None:
     provider = VoyageEmbeddingProvider(model, "k")
 
-    assert provider.dimensions == 1024
+    assert provider.dimensions == dimensions
     assert provider.provider_name == "voyage"
     assert provider.model_id == model
 
