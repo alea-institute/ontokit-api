@@ -43,6 +43,9 @@ class LintRuleInfo:
 # Scope constants for rule applicability
 _ALL = ["class", "property", "individual"]
 
+# Every resource belongs to these, whether or not the ontology says so.
+_UNIVERSAL_CLASSES = frozenset({str(OWL.Thing), str(RDFS.Resource)})
+
 # Available lint rules with their metadata
 LINT_RULES: list[LintRuleInfo] = [
     LintRuleInfo(
@@ -398,10 +401,12 @@ class OntologyLinter:
 
         # Build set of all defined classes
         defined_classes = {
-            str(c) for c in graph.subjects(RDF.type, OWL.Class) if isinstance(c, URIRef)
+            str(c)
+            for class_type in (OWL.Class, RDFS.Class)
+            for c in graph.subjects(RDF.type, class_type)
+            if isinstance(c, URIRef)
         }
-        # Add owl:Thing as it's always implicitly defined
-        defined_classes.add(str(OWL.Thing))
+        defined_classes |= _UNIVERSAL_CLASSES
 
         for class_uri in graph.subjects(RDF.type, OWL.Class):
             if not isinstance(class_uri, URIRef):
@@ -739,7 +744,7 @@ class OntologyLinter:
                 }
 
                 # Check if any subject type is in domain (or subclass of domain)
-                valid_domain = False
+                valid_domain = not domains.isdisjoint(_UNIVERSAL_CLASSES)
                 for subject_type in subject_types:
                     if subject_type in domains:
                         valid_domain = True
@@ -794,7 +799,7 @@ class OntologyLinter:
                 object_types = {str(t) for t in graph.objects(o, RDF.type) if isinstance(t, URIRef)}
 
                 # Check if any object type is in range (or subclass of range)
-                valid_range = False
+                valid_range = not ranges.isdisjoint(_UNIVERSAL_CLASSES)
                 for object_type in object_types:
                     if object_type in ranges:
                         valid_range = True
