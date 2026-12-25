@@ -16,7 +16,7 @@ from typing import Any
 
 import httpx
 
-from ontokit.services.llm.base import LLMProvider
+from ontokit.services.llm.base import LLMProvider, estimate_message_tokens, estimate_tokens
 from ontokit.services.llm.ssrf import secure_async_client
 
 logger = logging.getLogger(__name__)
@@ -93,17 +93,16 @@ class GoogleProvider(LLMProvider):
         response_text = ""
         if candidates:
             parts = candidates[0].get("content", {}).get("parts", [])
-            response_text = parts[0].get("text", "") if parts else ""
+            response_text = "".join(
+                part.get("text", "") for part in parts if not part.get("thought")
+            )
 
-        # Extract token counts from usageMetadata
+        # Thinking tokens are billed as output but counted apart from the candidates.
         usage = data.get("usageMetadata", {})
-        input_tokens = usage.get("promptTokenCount", 0)
-        output_tokens = usage.get("candidatesTokenCount", 0)
-        # Fallback estimation if API doesn't return counts
-        if input_tokens == 0:
-            input_tokens = int(sum(len(m.get("content", "").split()) for m in messages) * 1.3)
-        if output_tokens == 0:
-            output_tokens = int(len(response_text.split()) * 1.3)
+        input_tokens = usage.get("promptTokenCount") or estimate_message_tokens(messages)
+        output_tokens = (
+            usage.get("candidatesTokenCount", 0) + usage.get("thoughtsTokenCount", 0)
+        ) or estimate_tokens(response_text)
 
         return response_text, input_tokens, output_tokens
 

@@ -4,7 +4,7 @@ Ported from folio-enrich/backend/app/services/llm/cohere_provider.py with
 token-count return values added for audit logging.
 
 Uses httpx for REST calls to the Cohere v2 API. Token counts are extracted from
-the response meta field when available, with word-count estimation as fallback.
+the response usage field when available, with a length estimate as fallback.
 """
 
 from __future__ import annotations
@@ -12,7 +12,7 @@ from __future__ import annotations
 import logging
 from typing import Any
 
-from ontokit.services.llm.base import LLMProvider
+from ontokit.services.llm.base import LLMProvider, estimate_message_tokens, estimate_tokens
 from ontokit.services.llm.ssrf import secure_async_client
 
 logger = logging.getLogger(__name__)
@@ -56,17 +56,15 @@ class CohereProvider(LLMProvider):
         # Cohere v2 chat response structure
         message = data.get("message", {})
         content = message.get("content", [])
-        text = content[0].get("text", "") if content else ""
+        # Reasoning models put a "thinking" block first.
+        text = "".join(part.get("text", "") for part in content if part.get("type") == "text")
 
-        # Extract token counts from usage meta
-        usage = data.get("meta", {}).get("tokens", {})
-        input_tokens = usage.get("input_tokens", 0)
-        output_tokens = usage.get("output_tokens", 0)
-        # Fallback estimation
-        if input_tokens == 0:
-            input_tokens = int(sum(len(m.get("content", "").split()) for m in messages) * 1.3)
-        if output_tokens == 0:
-            output_tokens = int(len(text.split()) * 1.3)
+        # The v2 reference reports "usage"; some v2 examples still show the v1 "meta".
+        # Billed units leave out the tokens Cohere adds itself and does not charge for.
+        usage = data.get("usage") or data.get("meta") or {}
+        counts = usage.get("billed_units") or usage.get("tokens") or {}
+        input_tokens = int(counts.get("input_tokens") or estimate_message_tokens(messages))
+        output_tokens = int(counts.get("output_tokens") or estimate_tokens(text))
 
         return text, input_tokens, output_tokens
 
