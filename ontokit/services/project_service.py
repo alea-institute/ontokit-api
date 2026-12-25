@@ -1373,7 +1373,7 @@ class ProjectService:
             try:
                 report_data = json.loads(project.normalization_report)
                 norm_report = NormalizationReportResponse(**report_data)
-            except (json.JSONDecodeError, TypeError):
+            except (ValueError, TypeError):  # bad JSON, or a report that lacks a field
                 norm_report = None
 
         # Compute git_ontology_path: the actual file path within the git repo
