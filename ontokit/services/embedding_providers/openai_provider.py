@@ -4,7 +4,7 @@ import logging
 
 import httpx
 
-from ontokit.services.embedding_providers.base import EmbeddingProvider
+from ontokit.services.embedding_providers.base import EmbeddingProvider, add_billed_tokens
 
 logger = logging.getLogger(__name__)
 
@@ -39,6 +39,8 @@ class OpenAIEmbeddingProvider(EmbeddingProvider):
         return results[0]
 
     async def embed_batch(self, texts: list[str]) -> list[list[float]]:
+        self.billed_tokens = None
+        billed: int | None = 0
         async with httpx.AsyncClient(timeout=60.0) as client:
             all_embeddings: list[list[float]] = []
             # Batch size 2048 per OpenAI API limits
@@ -58,6 +60,7 @@ class OpenAIEmbeddingProvider(EmbeddingProvider):
                 except httpx.HTTPError as exc:
                     raise ValueError(f"OpenAI API request failed: {type(exc).__name__}") from None
                 data = resp.json()
+                billed = add_billed_tokens(billed, data)
                 items = data["data"]
                 if len(items) != len(batch):
                     raise ValueError(
@@ -70,4 +73,5 @@ class OpenAIEmbeddingProvider(EmbeddingProvider):
                     raise ValueError("OpenAI response indexes are not contiguous from 0")
                 sorted_data = sorted(items, key=lambda x: x["index"])
                 all_embeddings.extend([item["embedding"] for item in sorted_data])
+            self.billed_tokens = billed or None
             return all_embeddings

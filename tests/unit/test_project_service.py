@@ -55,6 +55,7 @@ def _make_project(
     project.is_public = is_public
     project.owner_id = owner_id
     project.source_file_path = f"projects/{project_id}/ontology.ttl"
+    project.git_file_path = None
     project.ontology_iri = "http://example.org/ontology"
     project.label_preferences = None
     project.normalization_report = None
@@ -1598,10 +1599,10 @@ class TestSyncMetadataToRdf:
         assert result is None
 
     @pytest.mark.asyncio
-    async def test_sync_falls_back_to_minio_when_git_fails(
+    async def test_sync_never_commits_the_import_copy_when_git_fails(
         self, service: ProjectService, mock_git_service: MagicMock
     ) -> None:
-        """Falls back to MinIO download when git read fails."""
+        """The storage copy predates every edit, so a failed git read must commit nothing."""
         project = _make_project()
         project.source_file_path = "ontologies/projects/abc/ontology.ttl"
         project.github_integration = None
@@ -1623,8 +1624,9 @@ class TestSyncMetadataToRdf:
             project=project, new_name="Updated", new_description=None, user=user, storage=storage
         )
 
-        storage.download_file.assert_awaited_once()
-        assert result == "def456"
+        assert result is None
+        mock_git_service.commit_changes.assert_not_called()
+        storage.upload_file.assert_not_awaited()
 
 
 # ---------------------------------------------------------------------------
@@ -2201,7 +2203,7 @@ class TestToResponseEdgeCases:
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("operation", ["upload", "github", "github-fallback", "git-failed"])
+@pytest.mark.parametrize("operation", ["upload", "github", "github-fallback"])
 async def test_import_enqueues_one_job_when_git_has_history(
     service: ProjectService,
     mock_db: AsyncMock,
@@ -2217,8 +2219,6 @@ async def test_import_enqueues_one_job_when_git_has_history(
     pool = MagicMock(enqueue_job=AsyncMock())
     if operation == "github-fallback":
         mock_git_service.clone_from_github.side_effect = RuntimeError("Clone failed")
-    if operation == "git-failed":
-        mock_git_service.initialize_repository.side_effect = RuntimeError("Git init failed")
 
     kwargs = {
         "file_content": (
@@ -2241,16 +2241,13 @@ async def test_import_enqueues_one_job_when_git_has_history(
             )
         else:
             result = await service.create_from_import(**kwargs)
-    if operation == "git-failed":
-        pool.enqueue_job.assert_not_awaited()
-    else:
-        branch = "trunk" if operation == "github" else "main"
-        pool.enqueue_job.assert_awaited_once_with(
-            "reconcile_change_history_task",
-            str(result.id),
-            branch,
-            _job_id=f"change-history:{result.id}:{branch}",
-        )
+    branch = "trunk" if operation == "github" else "main"
+    pool.enqueue_job.assert_awaited_once_with(
+        "reconcile_change_history_task",
+        str(result.id),
+        branch,
+        _job_id=f"change-history:{result.id}:{branch}",
+    )
 
 
 @pytest.mark.asyncio
@@ -2317,6 +2314,7 @@ async def test_repeated_renames_edit_the_same_language_title(
     project.name = "Bravo"
     project.description = "Bleu"
     project.source_file_path = "ontologies/projects/abc/ontology.ttl"
+    project.git_file_path = None
     project.github_integration = None
     mock_result = MagicMock()
     mock_result.scalar_one_or_none.return_value = project

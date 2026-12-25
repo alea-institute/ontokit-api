@@ -18,6 +18,7 @@ from slowapi import Limiter
 from slowapi.errors import RateLimitExceeded
 from slowapi.util import get_remote_address
 from sqlalchemy import text
+from sqlalchemy.exc import DBAPIError
 
 from ontokit import __version__
 from ontokit.api.routes import router as api_router
@@ -218,32 +219,19 @@ openapi_tags: list[dict[str, str]] = [
         ),
     },
     {
-        "name": "Ontologies",
-        "description": (
-            "CRUD operations on standalone ontology resources. Create, read, update, delete "
-            "ontologies, and manage their classes, properties, import/export, diff, and history."
-        ),
-    },
-    {
-        "name": "Classes",
-        "description": (
-            "OWL class operations within an ontology: list, create, read, update, delete, "
-            "and query the class hierarchy."
-        ),
-    },
-    {
-        "name": "Properties",
-        "description": (
-            "OWL property operations within an ontology: list, create, read, update, and "
-            "delete object, datatype, and annotation properties."
-        ),
-    },
-    {
         "name": "Pull Requests",
         "description": (
             "Git-based pull request workflow for collaborative ontology editing. Create "
             "branches, propose changes via PRs with semantic diffs, review with comments, "
             "and merge. Includes GitHub integration for two-way sync."
+        ),
+    },
+    {
+        "name": "Compare",
+        "description": (
+            "Compare two branches or commits change by change. Accept or reject each change, "
+            "revise it, and apply the accepted ones as a pull request. Also accepts drafted "
+            "changes for review."
         ),
     },
     {
@@ -253,6 +241,20 @@ openapi_tags: list[dict[str, str]] = [
             "ontology changes without direct write access. Each session creates a dedicated "
             "branch, auto-saves edits, and can be submitted for editor review. Includes a "
             "sendBeacon endpoint for saving on tab close."
+        ),
+    },
+    {
+        "name": "anonymous-suggestions",
+        "description": (
+            "Suggestion sessions for visitors without an account on public projects. A session "
+            "token authorizes its saves and its submission."
+        ),
+    },
+    {
+        "name": "Trust Ladder",
+        "description": (
+            "How a contributor's accepted suggestions earn trust: project settings, standing, "
+            "and promotion."
         ),
     },
     {
@@ -279,6 +281,13 @@ openapi_tags: list[dict[str, str]] = [
         ),
     },
     {
+        "name": "duplicate-check",
+        "description": (
+            "Warn about likely duplicates before an entity is created, and record which pairs "
+            "are not duplicates."
+        ),
+    },
+    {
         "name": "Quality",
         "description": (
             "Ontology quality analysis: consistency checking (cycle detection, hierarchy "
@@ -292,6 +301,10 @@ openapi_tags: list[dict[str, str]] = [
             "Project and entity-level analytics: activity timelines, contributor statistics, "
             "hot entities (most frequently edited), and per-entity change history."
         ),
+    },
+    {
+        "name": "Notifications",
+        "description": ("The signed-in user's notifications: list them and mark them as read."),
     },
     {
         "name": "Embeddings",
@@ -315,6 +328,31 @@ openapi_tags: list[dict[str, str]] = [
             "Full-text search across ontologies using PostgreSQL tsvector/tsquery with "
             "ranking. Also provides a read-only SPARQL endpoint supporting SELECT, ASK, "
             "and CONSTRUCT queries."
+        ),
+    },
+    {
+        "name": "LLM",
+        "description": (
+            "Per-project language model settings, budgets, usage, and the provider list."
+        ),
+    },
+    {
+        "name": "Generation",
+        "description": (
+            "Draft class and property suggestions with a language model, for review before use."
+        ),
+    },
+    {
+        "name": "Translations",
+        "description": (
+            "Machine translation of labels and annotations: settings, coverage, backfill, and "
+            "review."
+        ),
+    },
+    {
+        "name": "Sync from Remote",
+        "description": (
+            "Bring changes from a remote Git repository into a project, on demand or on a schedule."
         ),
     },
     {
@@ -461,6 +499,24 @@ async def request_validation_handler(
     return JSONResponse(
         status_code=422,
         content={"detail": _json_safe(jsonable_encoder(exc.errors()))},
+    )
+
+
+# PostgreSQL's character_not_in_repertoire: the text holds a NUL character.
+_UNSTORABLE_TEXT = "22021"
+
+
+@app.exception_handler(DBAPIError)
+async def unstorable_text_handler(_request: Request, exc: DBAPIError) -> JSONResponse:
+    """Answer 422 when a caller's text holds a NUL character.
+
+    JSON, form fields, and URLs can all carry one, but PostgreSQL text cannot. Any
+    other database error stays a server error.
+    """
+    if getattr(exc.orig, "sqlstate", None) != _UNSTORABLE_TEXT:
+        raise exc
+    return JSONResponse(
+        status_code=422, content={"detail": "Text cannot contain the NUL character (U+0000)."}
     )
 
 

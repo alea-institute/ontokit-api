@@ -1,11 +1,12 @@
 """Suggestion session service for managing suggester workflows."""
 
+import asyncio
 import json
 import logging
 import os
 import secrets
 import unicodedata
-from collections.abc import AsyncIterator, Callable, Mapping
+from collections.abc import AsyncIterator, Callable, Mapping, Sequence
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
@@ -14,7 +15,7 @@ from uuid import UUID
 from fastapi import HTTPException, status
 from rdflib import BNode, Graph, Literal, URIRef
 from rdflib.namespace import OWL, RDF, RDFS
-from sqlalchemy import or_, select, update
+from sqlalchemy import and_, or_, select, update
 from sqlalchemy.exc import IntegrityError, InvalidRequestError
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
@@ -119,6 +120,9 @@ class _PendingSuggestionPullRequest:
 
 SUGGESTION_BRANCH_PREFIX = "suggest/"
 PULL_REQUEST_ALREADY_MERGED = "Pull request is already merged"
+SUGGESTION_HAS_NO_PULL_REQUEST = (
+    "This suggestion has no pull request yet. Try again after it finishes submitting."
+)
 _MEMBER_SEGMENT = "member"
 
 
@@ -381,7 +385,7 @@ class SuggestionService:
 
     def _get_git_ontology_path(self, project: Project) -> str:
         """Resolve the ontology path from the default branch's Git tree."""
-        if project.github_integration:
+        if project.github_integration or project.git_file_path:
             return get_git_ontology_path(project)
 
         configured_path = "ontology.ttl"
@@ -462,7 +466,7 @@ class SuggestionService:
         """Re-run duplicate gates against current fingerprint-bound decisions."""
         proposed = Graph()
         try:
-            proposed.parse(data=content, format="turtle")
+            await asyncio.to_thread(proposed.parse, data=content, format="turtle")
         except Exception as exc:
             raise HTTPException(
                 status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
@@ -475,7 +479,9 @@ class SuggestionService:
             baseline_content = self.git_service.get_file_from_branch(
                 project_id, default_branch, filename
             )
-            baseline.parse(data=baseline_content.decode("utf-8"), format="turtle")
+            await asyncio.to_thread(
+                baseline.parse, data=baseline_content.decode("utf-8"), format="turtle"
+            )
         except KeyError:
             existing_paths = self._find_existing_ontology_path(project_id, default_branch)
             if existing_paths:
@@ -583,7 +589,7 @@ class SuggestionService:
                         detail="Suggestion is a semantic duplicate of an existing entity",
                     )
 
-    def _assert_branch_content_can_mint(
+    async def _assert_branch_content_can_mint(
         self,
         project: Project,
         user: CurrentUser | None,
@@ -591,11 +597,12 @@ class SuggestionService:
         proposed_content: bytes | str,
     ) -> None:
         """Enforce minting from the actual branch delta, never a client hint."""
-        proposed_entities = self._declared_entity_iris(proposed_content)
+        # Parsing a large ontology takes seconds; other requests must not wait for it.
+        proposed_entities = await asyncio.to_thread(self._declared_entity_iris, proposed_content)
         tier = self.trust.resolve_tier(project, user)
         if self.trust.can_mint_entities(tier):
             return
-        current_entities = self._declared_entity_iris(current_content)
+        current_entities = await asyncio.to_thread(self._declared_entity_iris, current_content)
         if proposed_entities - current_entities:
             self._assert_can_mint(project, user)
 
@@ -925,7 +932,7 @@ class SuggestionService:
             current_content = self.git_service.get_file_from_branch(
                 project_id, session.branch, filename
             )
-            self._assert_branch_content_can_mint(project, user, current_content, data.content)
+            await self._assert_branch_content_can_mint(project, user, current_content, data.content)
             # Commit to the suggestion branch
             commit_message = f"Update {commit_subject_label(data.entity_label)}"
             try:
@@ -1722,8 +1729,19 @@ class SuggestionService:
         )
         sessions = result.scalars().all()
 
-        items = [await self._build_summary(s) for s in sessions]
+        pull_requests = await self._linked_pull_requests(sessions)
+        items = [await self._build_summary(s, pull_requests=pull_requests) for s in sessions]
         return SuggestionSessionListResponse(items=items)
+
+    async def _linked_pull_requests(
+        self, sessions: Sequence[SuggestionSession]
+    ) -> dict[UUID, PullRequest]:
+        """Load the pull requests of many suggestions in one query."""
+        pr_ids = [session.pr_id for session in sessions if session.pr_id is not None]
+        if not pr_ids:
+            return {}
+        result = await self.db.execute(select(PullRequest).where(PullRequest.id.in_(pr_ids)))
+        return {pr.id: pr for pr in result.scalars().all()}
 
     async def list_pending(
         self,
@@ -1772,11 +1790,7 @@ class SuggestionService:
                 if tiers_by_session_id[session.id] in (TrustTier.TRUSTED, TrustTier.REVIEWER)
             ]
 
-        pull_requests: dict[UUID, PullRequest] = {}
-        pr_ids = [session.pr_id for session in sessions if session.pr_id is not None]
-        if pr_ids:
-            pr_result = await self.db.execute(select(PullRequest).where(PullRequest.id.in_(pr_ids)))
-            pull_requests = {pr.id: pr for pr in pr_result.scalars().all()}
+        pull_requests = await self._linked_pull_requests(sessions)
 
         items = [
             await self._build_summary(
@@ -1880,17 +1894,18 @@ class SuggestionService:
         project_id = project.id
         session = await self._get_session(project_id, session_id)
 
-        if session.status not in (
-            SuggestionSessionStatus.SUBMITTED.value,
-            SuggestionSessionStatus.AUTO_SUBMITTED.value,
-        ):
-            raise HTTPException(
-                status_code=status.HTTP_400_BAD_REQUEST,
-                detail=f"Session is {session.status}, cannot approve",
-            )
+        self._require_awaiting_decision(session, "approve")
 
         if session.user_id == user.id and user.id != SYSTEM_AUTO_ACCEPT_ACTOR:
             raise HTTPException(status_code=403, detail="You cannot approve your own suggestion")
+
+        # The auto-submit sweep marks a session before its pull request exists. Without
+        # one there is nothing to merge, so approving would lose the edit and call it accepted.
+        if session.pr_number is None:
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail=SUGGESTION_HAS_NO_PULL_REQUEST,
+            )
 
         # The PR service commits its merge before returning. If a later session
         # finalization failed, a retry sees the already-merged PR and resumes
@@ -1907,10 +1922,20 @@ class SuggestionService:
             )
             if pr_already_merged and linked_pr is not None:
                 merge_commit_hash = linked_pr.merge_commit_hash
+                # The pull request's own page may have merged it since the check above,
+                # and recorded the outcome. Only an unrecorded merge is left to finish.
+                await self.db.refresh(session)
+                self._require_awaiting_decision(session, "approve")
 
-        # Merge the PR if it exists and has not already crossed that boundary.
-        if session.pr_number and not pr_already_merged:
+        # Merge the PR unless it has already crossed that boundary.
+        if not pr_already_merged:
             from ontokit.schemas.pull_request import PRMergeRequest
+
+            async def still_awaiting_decision() -> None:
+                # Another reviewer may have asked for changes while this approval
+                # waited for the branch, and the contributor may be editing again.
+                await self.db.refresh(session)
+                self._require_awaiting_decision(session, "approve")
 
             pr_service = get_pull_request_service(self.db)
             try:
@@ -1925,16 +1950,47 @@ class SuggestionService:
                         merge_req,
                         user,
                         system_auto_accept=True,
+                        require_mergeable=still_awaiting_decision,
                     )
                 else:
                     merge_response = await pr_service._merge_pull_request_for_suggestion(
-                        project_id, session.pr_number, merge_req, user
+                        project_id,
+                        session.pr_number,
+                        merge_req,
+                        user,
+                        require_mergeable=still_awaiting_decision,
                     )
                 merge_commit_hash = merge_response.merge_commit_hash
             except HTTPException:
                 logger.warning("PR merge failed for suggestion session %s", session_id)
                 raise
 
+        await self._mark_merged(project, session, user, decided_by)
+        await self.db.commit()
+        default_branch = self.git_service.get_default_branch(project_id)
+        if merge_commit_hash:
+            try:
+                from ontokit.services.translation_jobs import enqueue_label_diff_after_commit
+
+                await enqueue_label_diff_after_commit(
+                    project_id=project_id,
+                    branch=default_branch,
+                    commit_hash=merge_commit_hash,
+                    actor_id=user.id,
+                    role=self._get_user_role(project, user) or "viewer",
+                )
+            except Exception:
+                logger.warning("Failed to queue suggestion translation label diff", exc_info=True)
+        await self._enqueue_branch_refresh(project_id, default_branch, full_embedding=True)
+
+    async def _mark_merged(
+        self,
+        project: Project,
+        session: SuggestionSession,
+        user: CurrentUser,
+        decided_by: str | None = None,
+    ) -> None:
+        """Record that a session's work landed; the caller commits."""
         session.status = SuggestionSessionStatus.MERGED.value
         session.reviewer_id = user.id
         session.reviewer_name = user.name
@@ -1952,23 +2008,35 @@ class SuggestionService:
             outcome_actor,
             outcome_actor_name,
         )
-        await self._notify_decision(project, session, "approved", "Your suggestion was approved")
-        await self.db.commit()
-        default_branch = self.git_service.get_default_branch(project_id)
-        if merge_commit_hash:
-            try:
-                from ontokit.services.translation_jobs import enqueue_label_diff_after_commit
+        if session.user_id != user.id:
+            await self._notify_decision(
+                project, session, "approved", "Your suggestion was approved"
+            )
 
-                await enqueue_label_diff_after_commit(
-                    project_id=project_id,
-                    branch=default_branch,
-                    commit_hash=merge_commit_hash,
-                    actor_id=user.id,
-                    role=self._get_user_role(project, user) or "viewer",
-                )
-            except Exception:
-                logger.warning("Failed to queue suggestion translation label diff", exc_info=True)
-        await self._enqueue_branch_refresh(project_id, default_branch, full_embedding=True)
+    async def finish_merged_suggestion(
+        self, project: Project, pull_request_id: UUID, user: CurrentUser
+    ) -> None:
+        """Resolve the suggestion behind a pull request merged from its own page.
+
+        The caller holds the branch lock and commits this with the merge.
+        """
+        session = await self.db.scalar(
+            select(SuggestionSession)
+            .where(
+                SuggestionSession.pr_id == pull_request_id,
+                SuggestionSession.status.in_(
+                    [
+                        SuggestionSessionStatus.ACTIVE.value,
+                        SuggestionSessionStatus.SUBMITTED.value,
+                        SuggestionSessionStatus.AUTO_SUBMITTED.value,
+                        SuggestionSessionStatus.CHANGES_REQUESTED.value,
+                    ]
+                ),
+            )
+            .execution_options(populate_existing=True)
+        )
+        if session is not None:
+            await self._mark_merged(project, session, user)
 
     async def dismiss(
         self, project_id: UUID, session_id: str, user: CurrentUser, note: str | None = None
@@ -2022,15 +2090,20 @@ class SuggestionService:
         """
         async with branch_write_lock(self.db, session.project_id, session.branch):
             await self.db.refresh(session)
-            if session.status not in (
-                SuggestionSessionStatus.SUBMITTED.value,
-                SuggestionSessionStatus.AUTO_SUBMITTED.value,
-            ):
-                raise HTTPException(
-                    status_code=status.HTTP_400_BAD_REQUEST,
-                    detail=f"Session is {session.status}, cannot {action}",
-                )
+            self._require_awaiting_decision(session, action)
             yield
+
+    @staticmethod
+    def _require_awaiting_decision(session: SuggestionSession, action: str) -> None:
+        """Refuse to decide a session that is not waiting for a reviewer."""
+        if session.status not in (
+            SuggestionSessionStatus.SUBMITTED.value,
+            SuggestionSessionStatus.AUTO_SUBMITTED.value,
+        ):
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail=f"Session is {session.status}, cannot {action}",
+            )
 
     async def _close_linked_pull_request_already_locked(
         self, session: SuggestionSession
@@ -2196,7 +2269,10 @@ class SuggestionService:
                 review.status = ReviewStatus.COMMENTED.value
         session.status = new_status
         session.revision = (session.revision or 1) + 1
-        session.summary = summary
+        # As on a first submission: the inactivity sweep's system reason is not the
+        # contributor's note, so it stays out of the review UI.
+        auto = new_status == SuggestionSessionStatus.AUTO_SUBMITTED.value
+        session.summary = None if auto else (summary or None)
         session.reviewer_feedback = None
         session.reviewed_at = None
         session.reviewer_id = None
@@ -2212,7 +2288,7 @@ class SuggestionService:
             project_id=project.id,
             project_name=project.name,
             roles=["owner", "admin", "editor"],
-            notification_type="suggestion_submitted",
+            notification_type="suggestion_auto_submitted" if auto else "suggestion_submitted",
             title=f"Suggestion resubmitted (revision {session.revision})",
             body=summary[:200] if summary else None,
             target_id=str(session.pr_id),
@@ -2382,7 +2458,9 @@ class SuggestionService:
             current_content = self.git_service.get_file_from_branch(
                 project_id, session.branch, filename
             )
-            self._assert_branch_content_can_mint(project, actor, current_content, data.content)
+            await self._assert_branch_content_can_mint(
+                project, actor, current_content, data.content
+            )
             try:
                 self.git_service.commit_changes(
                     project_id=project_id,
@@ -2568,7 +2646,7 @@ class SuggestionService:
             current_content = self.git_service.get_file_from_branch(
                 project_id, session.branch, filename
             )
-            self._assert_branch_content_can_mint(project, None, current_content, data.content)
+            await self._assert_branch_content_can_mint(project, None, current_content, data.content)
             commit_message = f"Update {commit_subject_label(data.entity_label)}"
             try:
                 commit_info = self.git_service.commit_changes(
@@ -2705,13 +2783,24 @@ class SuggestionService:
     async def auto_submit_stale_sessions(self) -> int:
         """Auto-create PRs for stale suggestion sessions.
 
+        Claiming a session marks it auto-submitted before its pull request exists.
+        If the worker stops in between, the claim lapses with the same cutoff and a
+        later sweep finishes the submission.
+
         Returns the number of sessions auto-submitted.
         """
         cutoff = datetime.now(UTC) - timedelta(minutes=30)
+        unsubmitted = or_(
+            SuggestionSession.status == SuggestionSessionStatus.ACTIVE.value,
+            and_(
+                SuggestionSession.status == SuggestionSessionStatus.AUTO_SUBMITTED.value,
+                SuggestionSession.pr_number.is_(None),
+            ),
+        )
 
         result = await self.db.execute(
             select(SuggestionSession).where(
-                SuggestionSession.status == SuggestionSessionStatus.ACTIVE.value,
+                unsubmitted,
                 SuggestionSession.changes_count > 0,
                 SuggestionSession.last_activity < cutoff,
                 # Anonymous sessions are handled by reap_stale_anonymous_sessions:
@@ -2793,19 +2882,26 @@ class SuggestionService:
             # Atomically claim the session to prevent concurrent workers from
             # processing the same session.  Only proceed if this UPDATE affects
             # exactly one row (i.e. no other worker claimed it first).
+            stale_since = session.last_activity
             claim_result = await self.db.execute(
                 update(SuggestionSession)
                 .where(
                     SuggestionSession.id == session.id,
-                    SuggestionSession.status == SuggestionSessionStatus.ACTIVE.value,
+                    unsubmitted,
                     SuggestionSession.changes_count > 0,
                     SuggestionSession.last_activity < cutoff,
                     SuggestionSession.is_anonymous.is_(False),
                 )
-                .values(status=SuggestionSessionStatus.AUTO_SUBMITTED.value)
+                .values(
+                    status=SuggestionSessionStatus.AUTO_SUBMITTED.value,
+                    last_activity=datetime.now(UTC),
+                )
             )
             if claim_result.rowcount != 1:  # type: ignore[attr-defined]
-                continue  # Another worker already claimed this session
+                # Another worker already claimed this session. Release the row, which a lost
+                # claim still locks, so that worker can finish.
+                await self.db.commit()
+                continue
             await self.db.commit()
             # Refresh so the in-memory object reflects the new status
             await self.db.refresh(session)
@@ -2829,6 +2925,7 @@ class SuggestionService:
                 await self.db.rollback()
                 try:
                     session.status = SuggestionSessionStatus.ACTIVE.value
+                    session.last_activity = stale_since
                     await self.db.commit()
                 except Exception as revert_err:
                     logger.error(f"Failed to revert session {session_id} to ACTIVE: {revert_err}")
@@ -2907,7 +3004,10 @@ class SuggestionService:
                 .values(auto_accept_claimed_until=lease_until)
             )
             if claim_result.rowcount != 1:  # type: ignore[attr-defined]
-                continue  # Another worker claimed it first
+                # Another worker claimed it first. Release the row, which a lost
+                # claim still locks, so that worker can finish.
+                await self.db.commit()
+                continue
             await self.db.commit()
 
             project = await self._get_project(session.project_id)
