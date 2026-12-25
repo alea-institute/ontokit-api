@@ -8,6 +8,7 @@ from pathlib import Path
 import pytest
 
 from ontokit.git.bare_repository import BareGitRepositoryService, BareOntologyRepository
+from ontokit.services.commit_identity import noreply_alias
 
 
 @pytest.fixture
@@ -1292,3 +1293,35 @@ def test_review_ref_refuses_aliases_of_a_branch(
     assert repo.resolve_review_ref("main")[1] is True
     with pytest.raises(ValueError, match="Cannot resolve"):
         repo.resolve_review_ref(alias)
+
+
+@pytest.mark.parametrize(
+    ("display_name", "recorded"),
+    [
+        ("Ann <Annie> Lee", "Ann Annie Lee"),
+        ("Ann<Annie>", "Ann Annie"),
+        ("Ann\nLee", "Ann Lee"),
+        ("   ", "Contributor"),
+        ("Zoë O'Hara-李雷", "Zoë O'Hara-李雷"),
+    ],
+)
+def test_any_display_name_can_author_a_commit(
+    initialized_service: BareGitRepositoryService,
+    project_id: uuid.UUID,
+    display_name: str,
+    recorded: str,
+) -> None:
+    alias = noreply_alias("user", display_name)
+    commit = initialized_service.commit_changes(
+        project_id,
+        b"# edited\n",
+        "ontology.ttl",
+        "Edit",
+        author_name=display_name,
+        author_email=alias,
+        branch_name="main",
+    )
+
+    assert commit.author_name == recorded
+    # Change history credits the author by deriving the address from the name.
+    assert noreply_alias("user", commit.author_name) == alias

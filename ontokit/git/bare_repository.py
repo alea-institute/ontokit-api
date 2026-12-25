@@ -28,6 +28,14 @@ from ontokit.core.demo_targets import (
 )
 
 
+def git_author_name(name: str) -> str:
+    """Drop what git refuses in a name: angle brackets, controls, and blank names.
+
+    Each becomes a space, so the name still yields the same no-reply address.
+    """
+    return " ".join(re.sub(r"[<>\x00-\x1f\x7f]", " ", name).split()) or "Contributor"
+
+
 @dataclass
 class CommitInfo:
     """Information about a commit."""
@@ -147,7 +155,7 @@ class BareOntologyRepository:
         from ontokit.core.constants import ONTOKIT_COMMITTER_EMAIL, ONTOKIT_COMMITTER_NAME
 
         return pygit2.Signature(
-            name=name or ONTOKIT_COMMITTER_NAME,
+            name=git_author_name(name) if name else ONTOKIT_COMMITTER_NAME,
             email=email or ONTOKIT_COMMITTER_EMAIL,
         )
 
