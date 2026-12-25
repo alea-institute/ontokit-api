@@ -10,12 +10,12 @@ from uuid import UUID, uuid4
 
 import pytest
 from fastapi import HTTPException
-from rdflib import Graph
 from sqlalchemy import delete, func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from ontokit.api.routes import generation, semantic_search
 from ontokit.core.auth import CurrentUser
+from ontokit.core.config import settings
 from ontokit.git.bare_repository import BareGitRepositoryService
 from ontokit.models.embedding import EntityEmbedding, ProjectEmbeddingConfig
 from ontokit.models.llm_config import ProjectLLMConfig
@@ -219,7 +219,9 @@ async def test_r2_1_saved_entity_embedding_does_not_block_its_own_submit(
     """The live pgvector row minted on this suggestion branch is excluded at submit."""
     project_id = uuid4()
     user = CurrentUser(id="r2-self-user", name="Self User", email="self@example.test")
-    project = Project(id=project_id, name="R2 self", owner_id=user.id)
+    project = Project(
+        id=project_id, name="R2 self", owner_id=user.id, source_file_path="ontology.ttl"
+    )
     project.members.append(ProjectMember(user_id=user.id, role="editor"))
     session = SuggestionSession(
         project_id=project_id,
@@ -271,11 +273,8 @@ async def test_r2_1_saved_entity_embedding_does_not_block_its_own_submit(
             user,
         )
 
-        graph = Graph().parse(data=content, format="turtle")
-        ontology = MagicMock()
-        ontology.is_loaded.return_value = True
-        ontology._get_graph = AsyncMock(return_value=graph)
-        monkeypatch.setattr("ontokit.services.ontology.get_ontology_service", lambda: ontology)
+        monkeypatch.setattr(settings, "git_repos_base_path", str(tmp_path))
+        monkeypatch.setattr("ontokit.services.storage.get_storage_service", MagicMock())
         embedder = EmbeddingService(real_db_session)
         provider = AsyncMock()
         provider.provider_name = "local"

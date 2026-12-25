@@ -1738,8 +1738,6 @@ async def save_source_content(
     # Auto-embed changed entities if configured
     if change_events:
         try:
-            from ontokit.models.change_event import ChangeEventType
-
             embed_config = await embed_service.get_config(project_id)
             if embed_config and embed_config.auto_embed_on_save:
                 pool = await get_arq_pool()
@@ -1749,18 +1747,13 @@ async def save_source_content(
                         project_id,
                     )
                 else:
-                    entity_iris = [
-                        event.entity_iri
-                        for event in change_events
-                        if event.event_type != ChangeEventType.DELETE
-                    ]
-                    if entity_iris:
-                        await pool.enqueue_job(
-                            "run_batch_entity_embed_task",
-                            str(project_id),
-                            current_branch,
-                            entity_iris,
-                        )
+                    # Deleted entities too: the job drops their embeddings.
+                    await pool.enqueue_job(
+                        "run_batch_entity_embed_task",
+                        str(project_id),
+                        current_branch,
+                        [event.entity_iri for event in change_events],
+                    )
         except Exception:
             logger.warning("Failed to queue auto-embed", exc_info=True)
 
