@@ -73,6 +73,7 @@ def _project(
     project.is_public = True
     project.source_file_path = "ontology.ttl"
     project.github_integration = None
+    project.git_file_path = None
     project.members = members if members is not None else []
     project.trust_promotion_threshold = threshold
     project.auto_accept_enabled = auto_accept_enabled

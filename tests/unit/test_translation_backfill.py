@@ -253,7 +253,38 @@ async def test_repeated_provider_failures_stop_spending() -> None:
     job, runner = await _run_with_outcomes([None, *["provider_error"] * 50])
 
     assert runner.await_count == 1 + MAX_CONSECUTIVE_BACKFILL_FAILURES
-    assert job.error_message == "Backfill stopped after 5 failures in a row (provider_error)"
+    assert job.error_message == (
+        "Backfill stopped: the translation provider failed on 5 texts with no success in between"
+    )
+
+
+@pytest.mark.asyncio
+async def test_untranslatable_texts_do_not_block_the_texts_behind_them() -> None:
+    blocked = MAX_CONSECUTIVE_BACKFILL_FAILURES + 1
+    job, runner = await _run_with_outcomes([*["invalid_response"] * blocked, None, None])
+
+    assert runner.await_count == blocked + 2
+    assert (job.total_literals, job.completed_literals) == (blocked + 2, 2)
+    assert job.error_message == (
+        f"{blocked} of {blocked + 2} literals failed (invalid_response: {blocked}); "
+        "launch the backfill again to retry them"
+    )
+
+
+@pytest.mark.asyncio
+async def test_untranslatable_texts_do_not_hide_a_dead_provider() -> None:
+    _, runner = await _run_with_outcomes(["provider_error", "invalid_response"] * 50)
+
+    assert runner.await_count == 2 * MAX_CONSECUTIVE_BACKFILL_FAILURES - 1
+
+
+@pytest.mark.asyncio
+async def test_a_success_clears_earlier_provider_failures() -> None:
+    almost = ["provider_error"] * (MAX_CONSECUTIVE_BACKFILL_FAILURES - 1)
+    job, runner = await _run_with_outcomes([*almost, None, *almost, None])
+
+    assert runner.await_count == 2 * MAX_CONSECUTIVE_BACKFILL_FAILURES
+    assert job.completed_literals == 2
 
 
 @pytest.mark.asyncio

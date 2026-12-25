@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from typing import Any, Literal
 
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
 # --- Cross-References ---
 
@@ -19,6 +19,10 @@ ReferenceContext = Literal[
     "annotation_value",
     "see_also",
     "inverse_of",
+    "parent_property_iris",
+    "restriction",
+    "expression_member",
+    "property_value",
 ]
 
 CONTEXT_LABELS: dict[str, str] = {
@@ -32,6 +36,10 @@ CONTEXT_LABELS: dict[str, str] = {
     "annotation_value": "As annotation value",
     "see_also": "Referenced via seeAlso",
     "inverse_of": "As inverse property",
+    "parent_property_iris": "As parent property",
+    "restriction": "In another restriction",
+    "expression_member": "In a class or property expression",
+    "property_value": "As property value",
 }
 
 
@@ -53,6 +61,15 @@ class CrossReferencesResponse(BaseModel):
     total: int
     groups: list[CrossReferenceGroup]
 
+
+# --- Latest run ---
+
+# "none" also covers a run whose record expired.
+LastRun = Literal["none", "running", "failed", "finished"]
+_LAST_RUN_DESCRIPTION = (
+    "The latest run for this branch. While it is running, or after it failed, the "
+    "findings and checked_at are those of the run before it, if one is still stored."
+)
 
 # --- Consistency ---
 
@@ -85,8 +102,29 @@ class ConsistencyCheckResult(BaseModel):
     project_id: str
     branch: str
     issues: list[ConsistencyIssue]
-    checked_at: str
+    checked_at: str | None = Field(
+        ...,
+        description=(
+            "When the check finished. Null when no finished check is stored for this branch: "
+            "it never ran, or its result expired after ten minutes."
+        ),
+    )
     duration_ms: float
+    commit_hash: str | None = Field(
+        default=None,
+        description="Commit whose content was checked. Null when unknown.",
+    )
+
+
+class LatestConsistencyCheck(ConsistencyCheckResult):
+    is_current: bool | None = Field(
+        default=None,
+        description=(
+            "Whether the branch still points at `commit_hash`. False means that the ontology "
+            "has changed since. Null when no check is stored or its commit is unknown."
+        ),
+    )
+    last_run: LastRun = Field(..., description=_LAST_RUN_DESCRIPTION)
 
 
 class ConsistencyCheckTriggerResponse(BaseModel):
@@ -114,7 +152,28 @@ class DuplicateDetectionTriggerResponse(BaseModel):
 class DuplicateDetectionResult(BaseModel):
     clusters: list[DuplicateCluster]
     threshold: float
-    checked_at: str
+    checked_at: str | None = Field(
+        ...,
+        description=(
+            "When detection finished. Null when no finished run is stored for this branch: "
+            "it never ran, or its result expired after ten minutes."
+        ),
+    )
+    commit_hash: str | None = Field(
+        default=None,
+        description="Commit whose content was checked. Null when unknown.",
+    )
+
+
+class LatestDuplicateDetection(DuplicateDetectionResult):
+    is_current: bool | None = Field(
+        default=None,
+        description=(
+            "Whether the branch still points at `commit_hash`. False means that the ontology "
+            "has changed since. Null when no check is stored or its commit is unknown."
+        ),
+    )
+    last_run: LastRun = Field(..., description=_LAST_RUN_DESCRIPTION)
 
 
 # --- Shared job status ---

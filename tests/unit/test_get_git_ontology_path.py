@@ -16,6 +16,7 @@ def _make_project(
     project = MagicMock()
     project.source_file_path = source_file_path
     project.github_integration = github_integration
+    project.git_file_path = None
     return project
 
 
@@ -78,3 +79,10 @@ class TestGetGitOntologyPath:
 
         result = get_git_ontology_path(project)
         assert result == "ontology.ttl"
+
+    def test_path_kept_from_a_former_connection(self) -> None:
+        """A stored path wins once no integration names the file."""
+        project = _make_project(source_file_path="projects/abc/ontology.ttl")
+        project.git_file_path = "src/ontology.ttl"
+
+        assert get_git_ontology_path(project) == "src/ontology.ttl"

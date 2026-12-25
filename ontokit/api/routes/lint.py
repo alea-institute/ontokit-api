@@ -11,6 +11,7 @@ from sqlalchemy import case, delete, func, select
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from ontokit.api.utils.numbers import MAX_INT64
 from ontokit.api.utils.redis import get_arq_pool
 from ontokit.core.auth import CurrentUser, OptionalUser, RequiredUser
 from ontokit.core.constants import LINT_UPDATES_CHANNEL
@@ -254,7 +255,7 @@ async def list_lint_runs(
     project_id: UUID,
     db: Annotated[AsyncSession, Depends(get_db)],
     user: OptionalUser,
-    skip: int = Query(default=0, ge=0),
+    skip: int = Query(default=0, ge=0, le=MAX_INT64),
     limit: int = Query(default=20, ge=1, le=100),
 ) -> LintRunListResponse:
     """
@@ -366,7 +367,7 @@ async def get_lint_issues(
         default=None, description="Filter by subject IRI (the class/property the issue relates to)"
     ),
     include_resolved: bool = Query(default=False, description="Include resolved issues"),
-    skip: int = Query(default=0, ge=0),
+    skip: int = Query(default=0, ge=0, le=MAX_INT64),
     limit: int = Query(default=100, ge=1, le=500),
 ) -> LintIssueListResponse:
     """

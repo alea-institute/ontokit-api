@@ -3,12 +3,12 @@
 import asyncio
 import json
 import logging
-import os
 from pathlib import Path
 from uuid import UUID
 
 from fastapi import HTTPException, status
 from sqlalchemy import and_, func, literal, or_, select
+from sqlalchemy import delete as sa_delete
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
@@ -17,7 +17,7 @@ from ontokit.core.auth import CurrentUser
 from ontokit.git import GitRepositoryService, get_git_service
 from ontokit.models.demo_generation import DemoGenerationStatus
 from ontokit.models.normalization import NormalizationRun
-from ontokit.models.project import Project, ProjectMember
+from ontokit.models.project import Project, ProjectMember, get_git_ontology_path
 from ontokit.models.pull_request import GitHubIntegration
 from ontokit.models.user_github_token import UserGitHubToken
 from ontokit.schemas.project import (
@@ -48,6 +48,7 @@ from ontokit.services.ontology_extractor import (
     OntologyParseError,
     UnsupportedFormatError,
 )
+from ontokit.services.ontology_path import keep_connection_path
 from ontokit.services.project_access_policy import (
     require_user_managed_project,
     require_visible_project,
@@ -55,6 +56,44 @@ from ontokit.services.project_access_policy import (
 from ontokit.services.storage import StorageError, StorageService
 
 logger = logging.getLogger(__name__)
+
+_DEMO_SOURCE_CONSTRAINT = "fk_projects_demo_source_project_id"
+
+# ``projects.name`` and ``projects.ontology_iri`` are String(255) and String(1000).
+_MAX_NAME_LENGTH = 255
+_MAX_ONTOLOGY_IRI_LENGTH = 1000
+
+
+def _new_project_name(override: str | None, title: str | None, filename: str) -> str:
+    """Name a new project: the caller's choice, then the ontology's title, then the file's.
+
+    A title is free text with no limit, so a long one is shortened to fit the column.
+    The ontology keeps it in full.
+    """
+    name = override or title or Path(filename).stem
+    if len(name) > _MAX_NAME_LENGTH:
+        name = name[: _MAX_NAME_LENGTH - 3].rstrip() + "..."
+    return name
+
+
+def _storable_ontology_iri(iri: str | None) -> str | None:
+    """Refuse an ontology IRI too long to store. A shortened one would name another ontology."""
+    if iri is not None and len(iri) > _MAX_ONTOLOGY_IRI_LENGTH:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+            detail=(
+                f"The ontology IRI has {len(iri):,} characters. "
+                f"The limit is {_MAX_ONTOLOGY_IRI_LENGTH:,}."
+            ),
+        )
+    return iri
+
+
+def _repository_not_created() -> HTTPException:
+    return HTTPException(
+        status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+        detail="The project could not be created. Please try again.",
+    )
 
 
 class ProjectService:
@@ -148,13 +187,7 @@ class ProjectService:
             logger.warning(f"Failed to normalize ontology to Turtle: {e}")
             normalized_content = file_content
 
-        # Determine project name (priority: override > extracted > filename)
-        project_name = name_override
-        if not project_name:
-            project_name = metadata.title
-        if not project_name:
-            # Derive from filename (strip extension)
-            project_name = Path(filename).stem
+        project_name = _new_project_name(name_override, metadata.title, filename)
 
         # Determine project description
         project_description = description_override or metadata.description
@@ -165,7 +198,7 @@ class ProjectService:
             description=project_description,
             is_public=is_public,
             owner_id=owner.id,
-            ontology_iri=metadata.ontology_iri,
+            ontology_iri=_storable_ontology_iri(metadata.ontology_iri),
             normalization_report=normalization_report_json,
         )
         self.db.add(db_project)
@@ -216,11 +249,11 @@ class ProjectService:
                 project_name=project_name,
             )
             commit_hash = init_commit.hash
-            await enqueue_change_history(db_project.id, "main")
             logger.info(f"Initialized git repository for project {db_project.id}")
         except Exception as e:
-            # Log the error but don't fail the import - git is supplementary
-            logger.warning(f"Failed to initialize git repository for project {db_project.id}: {e}")
+            await self._abandon_new_project(db_project.id, object_name, storage)
+            raise _repository_not_created() from e
+        await enqueue_change_history(db_project.id, "main")
 
         # Record normalization run for history tracking
         if normalization_report is not None:
@@ -243,6 +276,24 @@ class ProjectService:
             await self.db.commit()
 
         return self._to_import_response(db_project, owner, file_path)
+
+    async def _abandon_new_project(
+        self, project_id: UUID, object_name: str, storage: StorageService
+    ) -> None:
+        """Remove a project that got no repository. Git holds the ontology, so it could never open."""
+        logger.error("Could not create a git repository for project %s", project_id, exc_info=True)
+        await self.db.rollback()
+        await self.db.execute(sa_delete(Project).where(Project.id == project_id))
+        await self.db.commit()
+        # The project is gone already, so a failure to tidy up is only logged.
+        try:
+            self.git_service.delete_repository(project_id)
+        except Exception:
+            logger.warning("Could not remove the repository of %s", project_id, exc_info=True)
+        try:
+            await storage.delete_file(object_name)
+        except Exception:
+            logger.warning("Could not remove the stored file of %s", project_id, exc_info=True)
 
     async def create_from_github(
         self,
@@ -315,8 +366,7 @@ class ProjectService:
             logger.warning(f"Failed to normalize ontology to Turtle: {e}")
             normalized_content = file_content
 
-        # Determine project name
-        project_name = name_override or metadata.title or Path(filename).stem
+        project_name = _new_project_name(name_override, metadata.title, filename)
         project_description = description_override or metadata.description
 
         # Create project in database
@@ -325,7 +375,7 @@ class ProjectService:
             description=project_description,
             is_public=is_public,
             owner_id=owner.id,
-            ontology_iri=metadata.ontology_iri,
+            ontology_iri=_storable_ontology_iri(metadata.ontology_iri),
             normalization_report=normalization_report_json,
         )
         self.db.add(db_project)
@@ -428,10 +478,8 @@ class ProjectService:
                 landed_branch = "main"
                 logger.info(f"Initialized fallback git repository for project {db_project.id}")
             except Exception as init_err:
-                logger.warning(
-                    f"Failed to initialize fallback git repo for project {db_project.id}: "
-                    f"{init_err}"
-                )
+                await self._abandon_new_project(db_project.id, object_name, storage)
+                raise _repository_not_created() from init_err
 
         # Record normalization run for history tracking
         if normalization_report is not None:
@@ -710,7 +758,7 @@ class ProjectService:
         Sync project metadata changes to the ontology RDF source.
 
         This method:
-        1. Downloads the ontology content from storage
+        1. Reads the ontology from git, or from storage without a repository
         2. Updates the appropriate metadata properties (dc:title, dcterms:title, etc.)
         3. Serializes back to Turtle
         4. Uploads to storage and commits to git
@@ -802,25 +850,20 @@ class ProjectService:
             # projects, e.g. "source/ontology-semantic-canon.ttl" vs "ontology.ttl")
             git_filename = self._get_git_ontology_path(project)
 
-            # For GitHub-cloned projects, git is the source of truth — the editor
-            # loads from git, so MinIO content may be stale.  Read from git when
-            # a repository exists to ensure we update the correct content.
-            content: bytes | None = None
+            # Git holds the current ontology once a repository exists. The storage copy
+            # dates from the import, so committing it would undo every later edit: when
+            # git cannot supply the file, leave the repository alone.
             if branch is not None:
-                try:
-                    content = self.git_service.get_file_at_version(
-                        project.id, git_filename, branch
-                    ).encode("utf-8")
-                except Exception:
-                    # Fall back to MinIO below
-                    content = None
-
-            if content is None:
+                content = self.git_service.get_file_at_version(
+                    project.id, git_filename, branch
+                ).encode("utf-8")
+            else:
                 content = await storage.download_file(object_name)
 
             # Update metadata in the RDF
             updater = OntologyMetadataUpdater()
-            updated_content, changes = updater.update_metadata(
+            updated_content, changes = await asyncio.to_thread(
+                updater.update_metadata,
                 content=content,
                 filename=git_filename,
                 new_title=new_name,
@@ -875,9 +918,12 @@ class ProjectService:
             )
             return None
 
-    async def delete(self, project_id: UUID, user: CurrentUser) -> None:
-        """Delete a project (owner or superadmin only)."""
-        project = await self._get_project(project_id)
+    async def delete(
+        self, project_id: UUID, user: CurrentUser, storage: StorageService | None = None
+    ) -> None:
+        """Delete a project, its repository, and its stored files (owner or superadmin only)."""
+        # Hold the row: of two simultaneous requests, the second waits and answers 404.
+        project = await self._get_project(project_id, for_member_change=True)
         require_user_managed_project(project)
 
         if project.owner_id != user.id and not user.is_superadmin:
@@ -886,8 +932,18 @@ class ProjectService:
                 detail="Only the owner can delete a project",
             )
 
-        await self.db.delete(project)
-        await self.db.commit()
+        source_path = project.source_file_path
+        try:
+            await self.db.delete(project)
+            await self.db.commit()
+        except IntegrityError as e:
+            await self.db.rollback()
+            if _DEMO_SOURCE_CONSTRAINT not in str(e.orig):
+                raise
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail="Demo projects still use this project as their source. Remove them first.",
+            ) from e
 
         # Clean up git repository
         try:
@@ -895,6 +951,20 @@ class ProjectService:
             logger.info(f"Deleted git repository for project {project_id}")
         except Exception as e:
             logger.warning(f"Failed to delete git repository for project {project_id}: {e}")
+
+        # Clean up stored files. The project is gone already, so a failure is only logged.
+        if storage is not None:
+            try:
+                await storage.delete_project_files(project_id, db=self.db)
+                # Source saves keep their copy under a key that repeats the bucket name.
+                if source_path and source_path.startswith(
+                    f"{storage.bucket}/projects/{project_id}/"
+                ):
+                    await storage.delete_file(source_path)
+            except Exception:
+                logger.warning(
+                    "Failed to delete stored files for project %s", project_id, exc_info=True
+                )
 
     # Branch preference
 
@@ -1267,6 +1337,7 @@ class ProjectService:
                 )
             else:
                 # force=True at this point (checked above)
+                keep_connection_path(project, project.github_integration, self.git_service)
                 await self.db.delete(project.github_integration)
                 logger.info(
                     f"Deleted GitHub integration for project {project_id} "
@@ -1331,16 +1402,7 @@ class ProjectService:
 
     def _get_git_ontology_path(self, project: Project) -> str:
         """Get the actual file path within the git repo for a project's ontology."""
-        if project.github_integration:
-            path = (
-                project.github_integration.turtle_file_path
-                or project.github_integration.ontology_file_path
-            )
-            if path:
-                return path
-        if project.source_file_path:
-            return os.path.basename(project.source_file_path)
-        return "ontology.ttl"
+        return get_git_ontology_path(project)
 
     @staticmethod
     def _demo_repository_full_name(project: Project) -> str | None:
@@ -1373,7 +1435,7 @@ class ProjectService:
             try:
                 report_data = json.loads(project.normalization_report)
                 norm_report = NormalizationReportResponse(**report_data)
-            except (json.JSONDecodeError, TypeError):
+            except (ValueError, TypeError):  # bad JSON, or a report that lacks a field
                 norm_report = None
 
         # Compute git_ontology_path: the actual file path within the git repo

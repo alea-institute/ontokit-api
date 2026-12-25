@@ -39,7 +39,12 @@ def _alive(pid: int) -> bool:
 
 
 def _db() -> AsyncMock:
-    project = Mock(source_file_path="o.ttl", git_ontology_path=None, github_integration=None)
+    project = Mock(
+        source_file_path="o.ttl",
+        git_ontology_path=None,
+        github_integration=None,
+        git_file_path=None,
+    )
     return AsyncMock(
         execute=AsyncMock(return_value=Mock(scalar_one_or_none=Mock(return_value=project)))
     )

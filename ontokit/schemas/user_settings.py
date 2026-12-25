@@ -66,4 +66,6 @@ class CommitIdentityUpdate(BaseModel):
         max_length=320,
         description="Verified author address to store; explicit null clears the preference.",
     )
-    use_verified_email: bool | None = Field(default=None)
+    use_verified_email: bool | None = Field(
+        default=None, description="Use the verified address; null leaves the choice unchanged."
+    )
