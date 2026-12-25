@@ -268,6 +268,10 @@ def select_preferred_label(
     return None
 
 
+# Marks an injected graph, which has no commit to compare and stays current.
+_PINNED = "pinned"
+
+
 class OntologyService:
     """Service for ontology CRUD operations."""
 
@@ -1033,7 +1037,7 @@ class OntologyService:
 
     def set_graph(self, project_id: UUID, branch: str, graph: Graph) -> None:
         """Inject a pre-parsed graph into the cache (for testing/benchmarks)."""
-        self._cache(project_id, branch, graph, None)
+        self._cache(project_id, branch, graph, _PINNED)
 
     async def get_graph(self, ontology_id: UUID, branch: str = "main") -> Graph:
         """Get the cached RDF graph for a project and branch.
@@ -1054,7 +1058,7 @@ class OntologyService:
         key = (project_id, branch)
         if key not in self._graphs:
             return False
-        return revision is None or self._revisions.get(key) == revision
+        return revision is None or self._revisions.get(key) in (revision, _PINNED)
 
     def unload(self, project_id: UUID, branch: str | None = None) -> None:
         """Remove a project's ontology graph from memory.
