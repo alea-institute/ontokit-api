@@ -67,7 +67,8 @@ _TERMINAL_BACKFILL_ERRORS = {
     TranslationErrorCode.configuration_error: "the translation configuration is invalid",
 }
 # A failed provider call still counts against the budget, so a dead provider or a
-# revoked key must not be retried once per literal.
+# revoked key must not be retried once per literal. An answer that cannot be used is
+# the fault of one text: it neither counts here nor proves that the provider recovered.
 MAX_CONSECUTIVE_BACKFILL_FAILURES = 5
 
 
@@ -565,11 +566,11 @@ async def run_translation_backfill_job(
             job.total_literals = len(literals)
         await db.commit()
         failures: Counter[str] = Counter()
-        consecutive = 0
+        provider_failures = 0
         for literal in literals:
             error_code = await task_runner(ctx, project_id, branch, actor_id, literal)
             if error_code is None:
-                consecutive = 0
+                provider_failures = 0
                 job.completed_literals = min(job.total_literals, (job.completed_literals or 0) + 1)
                 await db.commit()
                 continue
@@ -578,10 +579,12 @@ async def run_translation_backfill_job(
                     f"Backfill stopped: {_TERMINAL_BACKFILL_ERRORS[error_code]}"
                 )
             failures[error_code] += 1
-            consecutive += 1
-            if consecutive >= MAX_CONSECUTIVE_BACKFILL_FAILURES:
+            if error_code == TranslationErrorCode.provider_error:
+                provider_failures += 1
+            if provider_failures >= MAX_CONSECUTIVE_BACKFILL_FAILURES:
                 raise TranslationBackfillStopped(
-                    f"Backfill stopped after {consecutive} failures in a row ({error_code})"
+                    "Backfill stopped: the translation provider failed on "
+                    f"{provider_failures} texts with no success in between"
                 )
         if failures:
             summary = ", ".join(f"{code}: {count}" for code, count in sorted(failures.items()))

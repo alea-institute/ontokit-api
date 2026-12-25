@@ -23,7 +23,11 @@ from ontokit.models.project import Project
 from ontokit.models.translation import TranslationJob
 from ontokit.schemas.translation import TranslationBackfillRequest
 from ontokit.services.translation_backfill import BackfillLiteral
-from ontokit.services.translation_jobs import run_translation_backfill_job
+from ontokit.services.translation_jobs import (
+    MAX_CONSECUTIVE_BACKFILL_FAILURES,
+    TranslationBackfillStopped,
+    run_translation_backfill_job,
+)
 
 LITERALS = [
     BackfillLiteral(f"https://example.test/{index}", "https://example.test/p", "Cat", "en", "fr")
@@ -64,10 +68,16 @@ async def _row(db: AsyncSession, job_id: UUID) -> tuple[str, int, str | None]:
     return row.status, row.completed_literals, row.error_message
 
 
-async def _run(db: AsyncSession, project_id: UUID, job_id: UUID, runner: Any) -> dict[str, Any]:
+async def _run(
+    db: AsyncSession,
+    project_id: UUID,
+    job_id: UUID,
+    runner: Any,
+    literals: list[BackfillLiteral] = LITERALS,
+) -> dict[str, Any]:
     with patch(
         "ontokit.services.translation_jobs.select_backfill_literals",
-        AsyncMock(return_value=LITERALS),
+        AsyncMock(return_value=literals),
     ):
         return await run_translation_backfill_job(
             {"db": db}, str(project_id), "main", str(job_id), "actor", task_runner=runner
@@ -177,3 +187,37 @@ async def test_rerun_yields_to_a_newer_job(real_db_session: AsyncSession, projec
     runner.assert_not_awaited()
     assert (await _row(real_db_session, first))[0] == "failed"
     assert (await _row(real_db_session, second))[0] == "pending"
+
+
+@pytest.mark.asyncio
+async def test_relaunches_get_past_texts_that_can_never_be_translated(
+    real_db_session: AsyncSession, project_id: UUID
+) -> None:
+    """Texts that keep failing stay at the front of the queue at every relaunch."""
+    hopeless = [
+        BackfillLiteral(
+            f"https://example.test/bad{index}", "https://example.test/p", "-", "en", "fr"
+        )
+        for index in range(MAX_CONSECUTIVE_BACKFILL_FAILURES)
+    ]
+    translated: list[str] = []
+
+    async def runner(
+        _ctx: Any, _project: str, _branch: str, _actor: str, literal: BackfillLiteral
+    ) -> str | None:
+        if literal in hopeless:
+            return "invalid_response"
+        translated.append(literal.entity_iri)
+        return None
+
+    for _launch_number in range(2):
+        job_id = await _add_job(real_db_session, project_id, status="pending")
+        remaining = [item for item in LITERALS if item.entity_iri not in translated]
+        with pytest.raises(TranslationBackfillStopped):
+            await _run(real_db_session, project_id, job_id, runner, [*hopeless, *remaining])
+
+        status, completed, error = await _row(real_db_session, job_id)
+        assert (status, completed) == ("failed", len(remaining))
+        assert error is not None and "invalid_response: 5" in error
+
+    assert translated == [item.entity_iri for item in LITERALS]
