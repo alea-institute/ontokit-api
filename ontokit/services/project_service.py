@@ -47,6 +47,7 @@ from ontokit.services.ontology_extractor import (
     OntologyParseError,
     UnsupportedFormatError,
 )
+from ontokit.services.ontology_path import keep_connection_path
 from ontokit.services.project_access_policy import (
     require_user_managed_project,
     require_visible_project,
@@ -1266,6 +1267,7 @@ class ProjectService:
                 )
             else:
                 # force=True at this point (checked above)
+                keep_connection_path(project, project.github_integration, self.git_service)
                 await self.db.delete(project.github_integration)
                 logger.info(
                     f"Deleted GitHub integration for project {project_id} "

@@ -11,17 +11,24 @@ import httpx
 import pytest
 import pytest_asyncio
 from fastapi import Depends, FastAPI
-from sqlalchemy import delete
+from sqlalchemy import delete, select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from ontokit.api.routes import projects, pull_requests
-from ontokit.core.auth import CurrentUser, get_current_user, get_current_user_optional
+from ontokit.core.auth import (
+    CurrentUser,
+    get_current_user,
+    get_current_user_optional,
+    get_current_user_with_token,
+)
 from ontokit.core.database import get_db
 from ontokit.git.bare_repository import BareGitRepositoryService
 from ontokit.models.project import Project, ProjectMember
 from ontokit.models.pull_request import GitHubIntegration
+from ontokit.models.remote_sync import RemoteSyncConfig
 from ontokit.services.project_service import ProjectService
 from ontokit.services.pull_request_service import PullRequestService
+from ontokit.services.suggestion_service import SuggestionService
 
 OWNER = CurrentUser(id="owner", name="Owner", email="owner@example.test")
 ADDRESS = {"repo_owner": "example", "repo_name": "ontology"}
@@ -98,6 +105,7 @@ async def client(
     app.dependency_overrides[pull_requests.get_service] = pull_request_service
     app.dependency_overrides[get_current_user] = lambda: OWNER
     app.dependency_overrides[get_current_user_optional] = lambda: OWNER
+    app.dependency_overrides[get_current_user_with_token] = lambda: (OWNER, "token")
     async with httpx.AsyncClient(
         transport=httpx.ASGITransport(app=app, raise_app_exceptions=False), base_url="http://test"
     ) as http:
@@ -131,11 +139,28 @@ async def test_disconnecting_keeps_the_ontology_readable(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("path", ["src/other.ttl", "src"])
-async def test_connecting_with_a_path_the_repository_lacks_is_refused(
-    client: httpx.AsyncClient, add_project: AddProject, path: str
+async def test_disconnecting_forgets_a_path_that_never_worked(
+    client: httpx.AsyncClient, add_project: AddProject, real_db_session: AsyncSession
 ) -> None:
     project_id = await add_project("ontology.ttl", connected=False)
+    # Connections made before paths were checked can name a missing file.
+    real_db_session.add(
+        GitHubIntegration(project_id=project_id, turtle_file_path="src/absent.ttl", **ADDRESS)
+    )
+    await real_db_session.commit()
+
+    await client.delete(f"/projects/{project_id}/github-integration")
+
+    assert await _read(client, project_id) == (200, "# edited\n")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("path", ["src/other.ttl", "docs", "ontology.ttl/part.ttl"])
+async def test_connecting_with_a_path_the_repository_lacks_is_refused(
+    client: httpx.AsyncClient, add_project: AddProject, git: BareGitRepositoryService, path: str
+) -> None:
+    project_id = await add_project("ontology.ttl", connected=False)
+    git.commit_changes(project_id, b"# notes\n", "docs/notes.md", "Notes", branch_name="main")
 
     refused = await client.post(
         f"/projects/{project_id}/github-integration", json={**ADDRESS, "turtle_file_path": path}
@@ -161,3 +186,57 @@ async def test_changed_paths_are_saved_or_refused_never_ignored(
     refused = await client.patch(url, json={"turtle_file_path": "src/absent.ttl"})
     assert refused.status_code == 422
     assert await _read(client, project_id) == (200, "# moved\n")
+
+
+@pytest.mark.asyncio
+async def test_transfer_that_disconnects_keeps_the_ontology_readable(
+    client: httpx.AsyncClient, add_project: AddProject, real_db_session: AsyncSession
+) -> None:
+    project_id = await add_project("src/legal.ttl", connected=True)
+    real_db_session.add(ProjectMember(project_id=project_id, user_id="successor", role="admin"))
+    await real_db_session.commit()
+
+    moved = await client.post(
+        f"/projects/{project_id}/transfer-ownership?force=true", json={"new_owner_id": "successor"}
+    )
+
+    assert moved.status_code == 200, moved.text
+    assert await _read(client, project_id) == (200, "# edited\n")
+
+
+@pytest.mark.asyncio
+async def test_suggestions_edit_the_same_file_after_disconnecting(
+    client: httpx.AsyncClient,
+    add_project: AddProject,
+    real_db_session: AsyncSession,
+    git: BareGitRepositoryService,
+) -> None:
+    project_id = await add_project("src/legal.ttl", connected=True)
+    await client.delete(f"/projects/{project_id}/github-integration")
+    real_db_session.expire_all()
+
+    suggestions = SuggestionService(real_db_session, git)
+    project = await suggestions._get_project(project_id)
+
+    assert suggestions._get_git_ontology_path(project) == "src/legal.ttl"
+
+
+@pytest.mark.asyncio
+async def test_webhook_watches_a_changed_path(
+    client: httpx.AsyncClient,
+    add_project: AddProject,
+    real_db_session: AsyncSession,
+    git: BareGitRepositoryService,
+) -> None:
+    project_id = await add_project("src/legal.ttl", connected=True)
+    git.commit_changes(project_id, b"# moved\n", "src/moved.ttl", "Move", branch_name="main")
+    url = f"/projects/{project_id}/github-integration"
+    await client.patch(url, json={"webhooks_enabled": True})
+
+    moved = await client.patch(
+        url, json={"ontology_file_path": "src/moved.ttl", "turtle_file_path": "src/moved.ttl"}
+    )
+
+    assert moved.status_code == 200, moved.text
+    watched = select(RemoteSyncConfig.file_path).where(RemoteSyncConfig.project_id == project_id)
+    assert await real_db_session.scalar(watched) == "src/moved.ttl"

@@ -76,6 +76,7 @@ def _make_project(project_id: uuid.UUID = PROJECT_ID, is_public: bool = True) ->
     project.is_public = is_public
     project.source_file_path = None
     project.github_integration = None
+    project.git_file_path = None
 
     member = MagicMock()
     member.user_id = "test-user-id"
