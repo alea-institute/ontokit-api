@@ -8,6 +8,7 @@ from uuid import UUID
 from fastapi import APIRouter, Depends, HTTPException, Query, status
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from ontokit.api.utils.numbers import MAX_INT64
 from ontokit.core.auth import RequiredUser, require_authenticated_identity
 from ontokit.core.database import get_db
 from ontokit.schemas.duplicate_check import (
@@ -150,7 +151,7 @@ async def list_distinct_decisions(
     db: Annotated[AsyncSession, Depends(get_db)],
     user: RequiredUser,
     include_inactive: bool = False,
-    skip: Annotated[int, Query(ge=0)] = 0,
+    skip: Annotated[int, Query(ge=0, le=MAX_INT64)] = 0,
     limit: Annotated[int, Query(ge=1, le=100)] = 50,
 ) -> list[DistinctDecisionResponse]:
     """List active decisions, optionally including revoked audit history."""
