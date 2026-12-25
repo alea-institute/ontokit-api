@@ -418,6 +418,8 @@ class TestGetConsistencyIssues:
         data = response.json()
         assert data["issues"] == []
         assert data["branch"] == "main"
+        # A time here would read as a finished check that found nothing.
+        assert data["checked_at"] is None
 
     @patch("ontokit.api.routes.quality._get_redis")
     @patch("ontokit.api.routes.quality.resolve_branch", new_callable=AsyncMock)
@@ -810,6 +812,7 @@ class TestGetLatestDuplicates:
         assert response.status_code == 200
         data = response.json()
         assert data["clusters"] == []
+        assert data["checked_at"] is None
 
     @patch("ontokit.api.routes.quality._get_redis")
     @patch("ontokit.api.routes.quality.resolve_branch", new_callable=AsyncMock)

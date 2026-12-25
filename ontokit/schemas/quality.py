@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from typing import Any, Literal
 
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
 # --- Cross-References ---
 
@@ -85,7 +85,13 @@ class ConsistencyCheckResult(BaseModel):
     project_id: str
     branch: str
     issues: list[ConsistencyIssue]
-    checked_at: str
+    checked_at: str | None = Field(
+        ...,
+        description=(
+            "When the check finished. Null when no finished check is stored for this branch: "
+            "it never ran, or its result expired after ten minutes."
+        ),
+    )
     duration_ms: float
 
 
@@ -114,7 +120,13 @@ class DuplicateDetectionTriggerResponse(BaseModel):
 class DuplicateDetectionResult(BaseModel):
     clusters: list[DuplicateCluster]
     threshold: float
-    checked_at: str
+    checked_at: str | None = Field(
+        ...,
+        description=(
+            "When detection finished. Null when no finished run is stored for this branch: "
+            "it never ran, or its result expired after ten minutes."
+        ),
+    )
 
 
 # --- Shared job status ---

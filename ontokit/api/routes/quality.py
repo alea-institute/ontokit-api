@@ -182,7 +182,10 @@ async def get_consistency_issues(
     user: OptionalUser,
     branch: str | None = Query(default=None, description="Branch name"),
 ) -> ConsistencyCheckResult:
-    """Get cached consistency check results."""
+    """Get the branch's latest consistency check.
+
+    ``checked_at`` is null, with no issues, when no finished check is stored for the branch.
+    """
     await verify_project_access(project_id, db, user)
 
     # Resolve the branch so cache keys match what trigger_consistency_check stored
@@ -200,14 +203,12 @@ async def get_consistency_issues(
                 detail="Cached result is corrupt",
             ) from e
 
-    # No cached result — return empty
-    from datetime import UTC, datetime
-
+    # An empty list with a time would read as a clean result.
     return ConsistencyCheckResult(
         project_id=str(project_id),
         branch=resolved_branch,
         issues=[],
-        checked_at=datetime.now(UTC).isoformat(),
+        checked_at=None,
         duration_ms=0,
     )
 
@@ -313,7 +314,10 @@ async def get_latest_duplicates(
     user: OptionalUser,
     branch: str | None = Query(default=None, description="Branch name"),
 ) -> DuplicateDetectionResult:
-    """Get cached duplicate detection results."""
+    """Get the branch's latest duplicate detection run.
+
+    ``checked_at`` is null, with no clusters, when no finished run is stored for the branch.
+    """
     await verify_project_access(project_id, db, user)
     resolved_branch = await resolve_branch(project_id, branch)
 
@@ -329,12 +333,10 @@ async def get_latest_duplicates(
                 detail="Cached result is corrupt",
             ) from e
 
-    from datetime import UTC, datetime
-
     return DuplicateDetectionResult(
         clusters=[],
         threshold=0.85,
-        checked_at=datetime.now(UTC).isoformat(),
+        checked_at=None,
     )
 
 
