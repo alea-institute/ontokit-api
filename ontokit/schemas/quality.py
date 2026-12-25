@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from typing import Any, Literal
 
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
 # --- Cross-References ---
 
@@ -62,6 +62,15 @@ class CrossReferencesResponse(BaseModel):
     groups: list[CrossReferenceGroup]
 
 
+# --- Latest run ---
+
+# "none" also covers a run whose record expired.
+LastRun = Literal["none", "running", "failed", "finished"]
+_LAST_RUN_DESCRIPTION = (
+    "The latest run for this branch. While it is running, or after it failed, the "
+    "findings and checked_at are those of the run before it, if one is still stored."
+)
+
 # --- Consistency ---
 
 ConsistencyRuleId = Literal[
@@ -93,8 +102,18 @@ class ConsistencyCheckResult(BaseModel):
     project_id: str
     branch: str
     issues: list[ConsistencyIssue]
-    checked_at: str
+    checked_at: str | None = Field(
+        ...,
+        description=(
+            "When the check finished. Null when no finished check is stored for this branch: "
+            "it never ran, or its result expired after ten minutes."
+        ),
+    )
     duration_ms: float
+
+
+class LatestConsistencyCheck(ConsistencyCheckResult):
+    last_run: LastRun = Field(..., description=_LAST_RUN_DESCRIPTION)
 
 
 class ConsistencyCheckTriggerResponse(BaseModel):
@@ -122,7 +141,17 @@ class DuplicateDetectionTriggerResponse(BaseModel):
 class DuplicateDetectionResult(BaseModel):
     clusters: list[DuplicateCluster]
     threshold: float
-    checked_at: str
+    checked_at: str | None = Field(
+        ...,
+        description=(
+            "When detection finished. Null when no finished run is stored for this branch: "
+            "it never ran, or its result expired after ten minutes."
+        ),
+    )
+
+
+class LatestDuplicateDetection(DuplicateDetectionResult):
+    last_run: LastRun = Field(..., description=_LAST_RUN_DESCRIPTION)
 
 
 # --- Shared job status ---
