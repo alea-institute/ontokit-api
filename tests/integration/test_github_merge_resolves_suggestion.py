@@ -8,16 +8,19 @@ from __future__ import annotations
 
 from collections.abc import AsyncIterator
 from pathlib import Path
+from typing import Any
 from unittest.mock import AsyncMock, patch
 from uuid import uuid4
 
 import pygit2
 import pytest
 import pytest_asyncio
-from sqlalchemy import delete, select
-from sqlalchemy.ext.asyncio import AsyncSession
+from fastapi import HTTPException
+from sqlalchemy import delete, select, update
+from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from ontokit import worker
+from ontokit.core.auth import CurrentUser
 from ontokit.core.config import settings
 from ontokit.git.bare_repository import BareGitRepositoryService
 from ontokit.models.notification import Notification
@@ -25,15 +28,18 @@ from ontokit.models.project import Project, ProjectMember
 from ontokit.models.pull_request import GitHubIntegration, PullRequest
 from ontokit.models.suggestion_outcome import SuggestionOutcome
 from ontokit.models.suggestion_session import SuggestionSession
-from ontokit.services import mirror_credential
+from ontokit.services import mirror_credential, suggestion_service
 from ontokit.services.demo_target_authorizer import integration_target_load
 from ontokit.services.pull_request_service import PullRequestService
+from ontokit.services.suggestion_service import SuggestionService
 
 pytestmark = pytest.mark.integration
 
 BASE = b"<http://example.test/A> a <http://www.w3.org/2002/07/owl#Class> .\n"
 EDIT = BASE + b"<http://example.test/B> a <http://www.w3.org/2002/07/owl#Class> .\n"
 MORE = EDIT + b"<http://example.test/C> a <http://www.w3.org/2002/07/owl#Class> .\n"
+
+OWNER = CurrentUser(id="owner", name="Owner", email="owner@example.test")
 
 
 class Case:
@@ -136,6 +142,20 @@ class Case:
         assert integration is not None
         with patch("ontokit.services.github_sync.enqueue_change_history", AsyncMock()):
             await worker.sync_github_integration(self.db, integration, self.git)
+
+    async def approve(self) -> None:
+        await self.db.rollback()
+        self.db.expire_all()
+        pull_requests = PullRequestService(self.db, self.git)
+        with patch.object(
+            suggestion_service, "get_pull_request_service", lambda _db: pull_requests
+        ):
+            await SuggestionService(self.db, self.git).approve(
+                self.project_id, f"s-{self.project_id.hex}", OWNER
+            )
+
+    def ontology(self) -> bytes:
+        return self.git.get_file_from_branch(self.project_id, "main", "ontology.ttl")
 
     async def state(self) -> tuple[str, str]:
         await self.db.rollback()
@@ -243,3 +263,178 @@ async def test_edits_github_never_saw_keep_the_suggestion_open(case: Case, squas
 
     assert (await case.state())[0] == "submitted"
     assert await case.outcomes() == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("squash", [False, True])
+async def test_approving_an_unlanded_merge_brings_the_edit_in(
+    case: Case, monkeypatch: pytest.MonkeyPatch, squash: bool
+) -> None:
+    monkeypatch.setattr(settings, "github_mirror_outbound_only", True)
+    await case.webhook(case.merge_on_github(squash=squash))
+    assert case.ontology() == BASE
+
+    await case.approve()
+
+    assert case.ontology() == EDIT
+    assert await case.state() == ("merged", "merged")
+    assert await case.outcomes() == [("accepted", "owner")]
+
+
+@pytest.mark.asyncio
+async def test_approving_a_landed_merge_does_not_merge_twice(case: Case) -> None:
+    await case.webhook(case.merge_on_github())
+    # The edit arrives, but the sync stops before it resolves the suggestion.
+    with patch.object(SuggestionService, "finish_landed_suggestions", AsyncMock()):
+        await case.sync()
+    before = case.git.get_repository(case.project_id).get_branch_commit_hash("main")
+
+    await case.approve()
+
+    assert case.git.get_repository(case.project_id).get_branch_commit_hash("main") == before
+    assert await case.outcomes() == [("accepted", "owner")]
+
+
+@pytest.mark.asyncio
+async def test_conflict_leaves_an_unlanded_merge_open_for_review(
+    case: Case, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(settings, "github_mirror_outbound_only", True)
+    await case.webhook(case.merge_on_github())
+    other = BASE + b"<http://example.test/Z> a <http://www.w3.org/2002/07/owl#Class> .\n"
+    case.git.commit_changes(case.project_id, other, "ontology.ttl", "Edit", branch_name="main")
+
+    with pytest.raises(HTTPException) as refused:
+        await case.approve()
+
+    assert refused.value.status_code == 409
+    assert await case.state() == ("submitted", "open")
+    assert await case.outcomes() == []
+
+
+@pytest.mark.asyncio
+async def test_sync_that_overtakes_an_approval_leaves_one_outcome(case: Case) -> None:
+    """The approval finds the merge unrecorded, then the sync records it first."""
+    await case.webhook(case.merge_on_github())
+    with patch.object(SuggestionService, "finish_landed_suggestions", AsyncMock()):
+        await case.sync()
+    look = SuggestionService._reopen_unlanded_merge
+    sessions = async_sessionmaker(case.db.bind, expire_on_commit=False)
+
+    async def overtaken(
+        service: SuggestionService, session: SuggestionSession, pr: PullRequest
+    ) -> bool:
+        reopened = await look(service, session, pr)
+        async with sessions() as other:
+            assert await SuggestionService(other, case.git).finish_landed_suggestions(
+                case.project_id, "main"
+            )
+        return reopened
+
+    with (
+        patch.object(SuggestionService, "_reopen_unlanded_merge", overtaken),
+        pytest.raises(HTTPException) as refused,
+    ):
+        await case.approve()
+
+    assert (refused.value.status_code, refused.value.detail) == (
+        400,
+        "Session is merged, cannot approve",
+    )
+    assert await case.outcomes() == [("accepted", "github:octocat")]
+    assert len(await case.told()) == 1
+
+
+@pytest.mark.asyncio
+async def test_approval_whose_merge_another_reviewer_recorded_still_succeeds(case: Case) -> None:
+    """The second approval sees the first one's merge before the first records it."""
+    other_reviewer = CurrentUser(id="second", name="Second", email="second@example.test")
+    case.db.add(ProjectMember(project_id=case.project_id, user_id="second", role="editor"))
+    await case.db.commit()
+    merge = PullRequestService._merge_pull_request_for_suggestion
+    sessions = async_sessionmaker(case.db.bind, expire_on_commit=False)
+
+    async def overtaken(service: PullRequestService, *args: Any, **kwargs: Any) -> Any:
+        response = await merge(service, *args, **kwargs)
+        async with sessions() as other:
+            await SuggestionService(other, case.git).approve(
+                case.project_id, f"s-{case.project_id.hex}", other_reviewer
+            )
+        return response
+
+    with patch.object(PullRequestService, "_merge_pull_request_for_suggestion", overtaken):
+        await case.approve()
+
+    assert await case.state() == ("merged", "merged")
+    assert await case.outcomes() == [("accepted", "second")]
+    assert [kind for _, kind in await case.told()].count("suggestion_approved") == 1
+
+
+@pytest.mark.asyncio
+async def test_approval_never_reopens_a_suggestion_rejected_meanwhile(
+    case: Case, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(settings, "github_mirror_outbound_only", True)
+    await case.webhook(case.merge_on_github())
+    landed = SuggestionService._work_landed
+    sessions = async_sessionmaker(case.db.bind, expire_on_commit=False)
+    looks = 0
+
+    def rejected_after_the_first_look(*args: Any) -> bool:
+        nonlocal looks
+        looks += 1
+        return landed(*args)
+
+    refresh = AsyncSession.refresh
+
+    async def refresh_after_rejection(db: AsyncSession, row: object, **kwargs: Any) -> None:
+        # The first look at git happens before the approval waits for the branch.
+        if looks == 1:
+            async with sessions() as other:
+                await other.execute(
+                    update(SuggestionSession)
+                    .where(SuggestionSession.project_id == case.project_id)
+                    .values(status="rejected")
+                )
+                await other.commit()
+        await refresh(db, row, **kwargs)
+
+    with (
+        patch.object(SuggestionService, "_work_landed", rejected_after_the_first_look),
+        patch.object(AsyncSession, "refresh", refresh_after_rejection),
+        pytest.raises(HTTPException) as refused,
+    ):
+        await case.approve()
+
+    assert refused.value.status_code == 400
+    assert await case.state() == ("rejected", "merged")
+    assert case.ontology() == BASE
+
+
+@pytest.mark.asyncio
+async def test_approval_closes_what_another_approval_reopened(case: Case) -> None:
+    """One approval reopens the pull request just before the sync brings the work in."""
+    await case.webhook(case.merge_on_github())
+    with patch.object(SuggestionService, "finish_landed_suggestions", AsyncMock()):
+        await case.sync()
+    look = SuggestionService._reopen_unlanded_merge
+    sessions = async_sessionmaker(case.db.bind, expire_on_commit=False)
+
+    async def reopened_by_another(
+        service: SuggestionService, session: SuggestionSession, pr: PullRequest
+    ) -> bool:
+        reopened = await look(service, session, pr)
+        async with sessions() as other:
+            await other.execute(
+                update(PullRequest)
+                .where(PullRequest.id == pr.id)
+                .values(status="open", merged_at=None, merged_by=None, merge_commit_hash=None)
+            )
+            await other.commit()
+        return reopened
+
+    with patch.object(SuggestionService, "_reopen_unlanded_merge", reopened_by_another):
+        await case.approve()
+
+    assert await case.state() == ("merged", "merged")
+    assert await case.outcomes() == [("accepted", "owner")]
