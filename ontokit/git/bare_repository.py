@@ -94,6 +94,10 @@ class MergeResult:
     conflicts: list[str] = field(default_factory=list)
 
 
+class BranchNotFoundError(ValueError):
+    """Raised when an operation names a branch that does not exist."""
+
+
 class BranchHeadMismatchError(RuntimeError):
     """Raised when a guarded branch update observes a different head."""
 
@@ -802,7 +806,7 @@ class BareOntologyRepository:
 
         ref_name = f"refs/heads/{name}"
         if ref_name not in self.repo.references:
-            raise ValueError(f"Branch not found: {name}")
+            raise BranchNotFoundError(f"Branch not found: {name}")
 
         # Check if branch is merged (unless force)
         if not force:
