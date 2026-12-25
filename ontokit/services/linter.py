@@ -78,6 +78,10 @@ class LintRuleInfo:
 # Scope constants for rule applicability
 _ALL = ["class", "property", "individual"]
 
+# Every resource belongs to these, whether or not the ontology says so. As a domain or
+# range they restrict nothing, and they lift no restriction that another class sets.
+_UNIVERSAL_CLASSES = frozenset({str(OWL.Thing), str(RDFS.Resource)})
+
 # Available lint rules with their metadata
 LINT_RULES: list[LintRuleInfo] = [
     LintRuleInfo(
@@ -445,10 +449,12 @@ class OntologyLinter:
 
         # Build set of all defined classes
         defined_classes = {
-            str(c) for c in graph.subjects(RDF.type, OWL.Class) if isinstance(c, URIRef)
+            str(c)
+            for class_type in (OWL.Class, RDFS.Class)
+            for c in graph.subjects(RDF.type, class_type)
+            if isinstance(c, URIRef)
         }
-        # Add owl:Thing as it's always implicitly defined
-        defined_classes.add(str(OWL.Thing))
+        defined_classes |= _UNIVERSAL_CLASSES
 
         for class_uri in graph.subjects(RDF.type, OWL.Class):
             if not isinstance(class_uri, URIRef):
@@ -764,13 +770,13 @@ class OntologyLinter:
         for prop in graph.subjects(RDF.type, OWL.ObjectProperty):
             if isinstance(prop, URIRef):
                 for domain in graph.objects(prop, RDFS.domain):
-                    if isinstance(domain, URIRef):
+                    if isinstance(domain, URIRef) and str(domain) not in _UNIVERSAL_CLASSES:
                         property_domains[str(prop)].add(str(domain))
 
         for prop in graph.subjects(RDF.type, OWL.DatatypeProperty):
             if isinstance(prop, URIRef):
                 for domain in graph.objects(prop, RDFS.domain):
-                    if isinstance(domain, URIRef):
+                    if isinstance(domain, URIRef) and str(domain) not in _UNIVERSAL_CLASSES:
                         property_domains[str(prop)].add(str(domain))
 
         # Check property usage
@@ -827,7 +833,10 @@ class OntologyLinter:
         for prop in graph.subjects(RDF.type, OWL.ObjectProperty):
             if isinstance(prop, URIRef):
                 for range_class in graph.objects(prop, RDFS.range):
-                    if isinstance(range_class, URIRef):
+                    if (
+                        isinstance(range_class, URIRef)
+                        and str(range_class) not in _UNIVERSAL_CLASSES
+                    ):
                         property_ranges[str(prop)].add(str(range_class))
 
         # Check property usage
