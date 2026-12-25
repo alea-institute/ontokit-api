@@ -313,6 +313,7 @@ class PRSettingsUpdate(BaseModel):
     pr_approval_required: int = Field(
         ...,
         ge=0,
+        le=2**31 - 1,  # The column's limit.
         description="Minimum approvals required before merge (0 = no approval needed)",
     )
 

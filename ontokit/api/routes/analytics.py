@@ -3,13 +3,13 @@
 import asyncio
 import logging
 from typing import Annotated
-from urllib.parse import unquote
 from uuid import UUID
 
 from fastapi import APIRouter, Depends, HTTPException, Query
 from pydantic import StringConstraints
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from ontokit.api.utils.iri import iri_from_path
 from ontokit.core.auth import CurrentUser, OptionalUser
 from ontokit.core.database import get_db
 from ontokit.git import get_git_service
@@ -155,12 +155,13 @@ async def get_project_activity(
     user: OptionalUser,
     days: int = Query(default=30, ge=1, le=365),
 ) -> ProjectActivity:
-    """Get project activity over time.
+    """Get activity on the default branch over time.
 
     Readers who are not project members receive the counts with `top_editors` empty.
     """
     sees_authors = await _verify_access(project_id, db, user)
-    activity = await service.get_activity(project_id, days)
+    branch = await _resolve_branch(project_id, None)
+    activity = await service.get_activity(project_id, days, branch=branch)
     return activity if sees_authors else redact_activity(activity)
 
 
@@ -183,7 +184,7 @@ async def get_entity_history(
     `user_name` null.
     """
     sees_authors = await _verify_access(project_id, db, user)
-    decoded_iri = unquote(iri)
+    decoded_iri = iri_from_path(iri)
     history = await service.get_entity_history(project_id, decoded_iri, branch, limit)
     return history if sees_authors else redact_entity_history(history)
 
@@ -199,9 +200,10 @@ async def get_hot_entities(
     user: OptionalUser,
     limit: int = Query(default=20, ge=1, le=100),
 ) -> list[HotEntity]:
-    """Get most frequently edited entities in the last 30 days."""
+    """Get the entities edited most on the default branch in the last 30 days."""
     await _verify_access(project_id, db, user)
-    return await service.get_hot_entities(project_id, limit)
+    branch = await _resolve_branch(project_id, None)
+    return await service.get_hot_entities(project_id, limit, branch=branch)
 
 
 @router.get(
@@ -215,10 +217,11 @@ async def get_contributors(
     user: OptionalUser,
     days: int = Query(default=30, ge=1, le=365),
 ) -> list[ContributorStats]:
-    """Get contributor statistics.
+    """Get contributor statistics for the default branch.
 
     Readers who are not project members receive an empty list.
     """
     sees_authors = await _verify_access(project_id, db, user)
-    contributors = await service.get_contributors(project_id, days)
+    branch = await _resolve_branch(project_id, None)
+    contributors = await service.get_contributors(project_id, days, branch=branch)
     return contributors if sees_authors else redact_contributors(contributors)

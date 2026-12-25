@@ -24,6 +24,14 @@ _PREDICATE_CONTEXT: dict[URIRef, ReferenceContext] = {
     OWL.someValuesFrom: "some_values_from",
     RDFS.seeAlso: "see_also",
     OWL.inverseOf: "inverse_of",
+    RDFS.subPropertyOf: "parent_property_iris",
+    OWL.onProperty: "restriction",
+    OWL.onClass: "restriction",
+    OWL.allValuesFrom: "restriction",
+    OWL.hasValue: "restriction",
+    # Members of unions, intersections, enumerations, property chains, and keys.
+    RDF.first: "expression_member",
+    OWL.complementOf: "expression_member",
 }
 
 
@@ -65,11 +73,13 @@ def get_cross_references(graph: Graph, target_iri: str) -> CrossReferencesRespon
         # Cast predicate to URIRef for typed dict lookup (p is always URIRef here)
         context = _PREDICATE_CONTEXT.get(URIRef(str(p)))
         if context is None:
-            # Only classify as annotation_value if the predicate is declared
-            # as an owl:AnnotationProperty in the graph; skip other unknown
-            # structural predicates to avoid misclassification.
+            # Only classify a predicate the graph declares as an annotation or
+            # object property; skip other unknown structural predicates to
+            # avoid misclassification.
             if isinstance(p, URIRef) and (p, RDF.type, OWL.AnnotationProperty) in graph:
                 context = "annotation_value"
+            elif isinstance(p, URIRef) and (p, RDF.type, OWL.ObjectProperty) in graph:
+                context = "property_value"
             else:
                 continue
 

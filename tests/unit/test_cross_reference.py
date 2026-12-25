@@ -111,3 +111,56 @@ def test_subclass_reference() -> None:
     parent_groups = [grp for grp in result.groups if grp.context == "parent_iris"]
     assert len(parent_groups) == 1
     assert parent_groups[0].references[0].source_iri == str(EX.Dog)
+
+
+@pytest.mark.parametrize(
+    ("target", "expected"),
+    [
+        (
+            "Wheel",
+            {
+                "restriction": {"OnlyWheels", "FourWheels"},
+                "expression_member": {"WheelOrDoor", "NotWheel"},
+            },
+        ),
+        (
+            "hasPart",
+            {
+                "restriction": {"OnlyWheels", "FourWheels", "HasHorn"},
+                "parent_property_iris": {"hasWheel"},
+                "expression_member": {"hasDeepPart"},
+            },
+        ),
+        ("horn", {"restriction": {"HasHorn"}, "property_value": {"myCar"}}),
+    ],
+)
+def test_every_use_in_an_axiom_is_reported(target: str, expected: dict[str, set[str]]) -> None:
+    """An entity must never look unused while axioms still depend on it."""
+    g = Graph()
+    g.parse(
+        data="""
+        @prefix : <http://example.test/car#> .
+        @prefix owl: <http://www.w3.org/2002/07/owl#> .
+        @prefix rdfs: <http://www.w3.org/2000/01/rdf-schema#> .
+        :Wheel a owl:Class . :hasPart a owl:ObjectProperty .
+        :OnlyWheels rdfs:subClassOf [ owl:onProperty :hasPart ; owl:allValuesFrom :Wheel ] .
+        :FourWheels rdfs:subClassOf
+            [ owl:onProperty :hasPart ; owl:onClass :Wheel ; owl:qualifiedCardinality 4 ] .
+        :WheelOrDoor owl:equivalentClass [ owl:unionOf ( :Door :Wheel ) ] .
+        :NotWheel owl:equivalentClass [ owl:complementOf :Wheel ] .
+        :HasHorn rdfs:subClassOf [ owl:onProperty :hasPart ; owl:hasValue :horn ] .
+        :hasWheel rdfs:subPropertyOf :hasPart .
+        :hasDeepPart owl:propertyChainAxiom ( :hasPart :hasWheel ) .
+        :myCar :hasPart :horn .
+        """,
+        format="turtle",
+    )
+
+    result = get_cross_references(g, f"http://example.test/car#{target}")
+
+    found = {
+        str(group.context): {ref.source_iri.rpartition("#")[2] for ref in group.references}
+        for group in result.groups
+    }
+    assert found == expected
+    assert result.total == sum(len(sources) for sources in expected.values())

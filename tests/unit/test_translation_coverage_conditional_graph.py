@@ -148,7 +148,9 @@ async def test_conditional_graph_explicit_read_skips_coverage_queries(
 ) -> None:
     service = TranslationCoverageService(db, git)
     filename = "sources/current.ttl"
-    db.scalar.return_value = SimpleNamespace(github_integration=None, source_file_path=filename)
+    db.scalar.return_value = SimpleNamespace(
+        github_integration=None, git_file_path=None, source_file_path=filename
+    )
     db.execute.side_effect = _bulk_results([], [])[:3]
     git.get_repository.return_value.list_files.return_value = ["ontology.ttl", "current.ttl"]
     git.get_file_from_branch.return_value = (

@@ -1,11 +1,12 @@
 """Suggestion session service for managing suggester workflows."""
 
+import asyncio
 import json
 import logging
 import os
 import secrets
 import unicodedata
-from collections.abc import AsyncIterator, Callable, Mapping
+from collections.abc import AsyncIterator, Callable, Mapping, Sequence
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
@@ -415,7 +416,7 @@ class SuggestionService:
 
     def _get_git_ontology_path(self, project: Project) -> str:
         """Resolve the ontology path from the default branch's Git tree."""
-        if project.github_integration:
+        if project.github_integration or project.git_file_path:
             return get_git_ontology_path(project)
 
         configured_path = "ontology.ttl"
@@ -496,7 +497,7 @@ class SuggestionService:
         """Re-run duplicate gates against current fingerprint-bound decisions."""
         proposed = Graph()
         try:
-            proposed.parse(data=content, format="turtle")
+            await asyncio.to_thread(proposed.parse, data=content, format="turtle")
         except Exception as exc:
             raise HTTPException(
                 status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
@@ -509,7 +510,9 @@ class SuggestionService:
             baseline_content = self.git_service.get_file_from_branch(
                 project_id, default_branch, filename
             )
-            baseline.parse(data=baseline_content.decode("utf-8"), format="turtle")
+            await asyncio.to_thread(
+                baseline.parse, data=baseline_content.decode("utf-8"), format="turtle"
+            )
         except KeyError:
             existing_paths = self._find_existing_ontology_path(project_id, default_branch)
             if existing_paths:
@@ -617,7 +620,7 @@ class SuggestionService:
                         detail="Suggestion is a semantic duplicate of an existing entity",
                     )
 
-    def _assert_branch_content_can_mint(
+    async def _assert_branch_content_can_mint(
         self,
         project: Project,
         user: CurrentUser | None,
@@ -625,11 +628,12 @@ class SuggestionService:
         proposed_content: bytes | str,
     ) -> None:
         """Enforce minting from the actual branch delta, never a client hint."""
-        proposed_entities = self._declared_entity_iris(proposed_content)
+        # Parsing a large ontology takes seconds; other requests must not wait for it.
+        proposed_entities = await asyncio.to_thread(self._declared_entity_iris, proposed_content)
         tier = self.trust.resolve_tier(project, user)
         if self.trust.can_mint_entities(tier):
             return
-        current_entities = self._declared_entity_iris(current_content)
+        current_entities = await asyncio.to_thread(self._declared_entity_iris, current_content)
         if proposed_entities - current_entities:
             self._assert_can_mint(project, user)
 
@@ -959,7 +963,7 @@ class SuggestionService:
             current_content = self.git_service.get_file_from_branch(
                 project_id, session.branch, filename
             )
-            self._assert_branch_content_can_mint(project, user, current_content, data.content)
+            await self._assert_branch_content_can_mint(project, user, current_content, data.content)
             # Commit to the suggestion branch
             commit_message = f"Update {commit_subject_label(data.entity_label)}"
             try:
@@ -1756,8 +1760,19 @@ class SuggestionService:
         )
         sessions = result.scalars().all()
 
-        items = [await self._build_summary(s) for s in sessions]
+        pull_requests = await self._linked_pull_requests(sessions)
+        items = [await self._build_summary(s, pull_requests=pull_requests) for s in sessions]
         return SuggestionSessionListResponse(items=items)
+
+    async def _linked_pull_requests(
+        self, sessions: Sequence[SuggestionSession]
+    ) -> dict[UUID, PullRequest]:
+        """Load the pull requests of many suggestions in one query."""
+        pr_ids = [session.pr_id for session in sessions if session.pr_id is not None]
+        if not pr_ids:
+            return {}
+        result = await self.db.execute(select(PullRequest).where(PullRequest.id.in_(pr_ids)))
+        return {pr.id: pr for pr in result.scalars().all()}
 
     async def list_pending(
         self,
@@ -1806,11 +1821,7 @@ class SuggestionService:
                 if tiers_by_session_id[session.id] in (TrustTier.TRUSTED, TrustTier.REVIEWER)
             ]
 
-        pull_requests: dict[UUID, PullRequest] = {}
-        pr_ids = [session.pr_id for session in sessions if session.pr_id is not None]
-        if pr_ids:
-            pr_result = await self.db.execute(select(PullRequest).where(PullRequest.id.in_(pr_ids)))
-            pull_requests = {pr.id: pr for pr in pr_result.scalars().all()}
+        pull_requests = await self._linked_pull_requests(sessions)
 
         items = [
             await self._build_summary(
@@ -2356,7 +2367,10 @@ class SuggestionService:
                 review.status = ReviewStatus.COMMENTED.value
         session.status = new_status
         session.revision = (session.revision or 1) + 1
-        session.summary = summary
+        # As on a first submission: the inactivity sweep's system reason is not the
+        # contributor's note, so it stays out of the review UI.
+        auto = new_status == SuggestionSessionStatus.AUTO_SUBMITTED.value
+        session.summary = None if auto else (summary or None)
         session.reviewer_feedback = None
         session.reviewed_at = None
         session.reviewer_id = None
@@ -2372,7 +2386,7 @@ class SuggestionService:
             project_id=project.id,
             project_name=project.name,
             roles=["owner", "admin", "editor"],
-            notification_type="suggestion_submitted",
+            notification_type="suggestion_auto_submitted" if auto else "suggestion_submitted",
             title=f"Suggestion resubmitted (revision {session.revision})",
             body=summary[:200] if summary else None,
             target_id=str(session.pr_id),
@@ -2542,7 +2556,9 @@ class SuggestionService:
             current_content = self.git_service.get_file_from_branch(
                 project_id, session.branch, filename
             )
-            self._assert_branch_content_can_mint(project, actor, current_content, data.content)
+            await self._assert_branch_content_can_mint(
+                project, actor, current_content, data.content
+            )
             try:
                 self.git_service.commit_changes(
                     project_id=project_id,
@@ -2728,7 +2744,7 @@ class SuggestionService:
             current_content = self.git_service.get_file_from_branch(
                 project_id, session.branch, filename
             )
-            self._assert_branch_content_can_mint(project, None, current_content, data.content)
+            await self._assert_branch_content_can_mint(project, None, current_content, data.content)
             commit_message = f"Update {commit_subject_label(data.entity_label)}"
             try:
                 commit_info = self.git_service.commit_changes(
