@@ -1107,7 +1107,9 @@ class TestEmbedSingleEntity:
         cfg_result = MagicMock()
         cfg_result.scalar_one_or_none.return_value = _make_config_row()
 
-        mock_db.execute.side_effect = [cfg_result, MagicMock()]
+        # The settings still name the provider's model when the vector is stored.
+        cfg_result.one_or_none.return_value = ("local", "all-MiniLM-L6-v2")
+        mock_db.execute.side_effect = [cfg_result, cfg_result, MagicMock()]
 
         with (
             patch.object(service, "_load_branch_source", AsyncMock(return_value=(g, None, None))),
@@ -1130,7 +1132,7 @@ class TestEmbedSingleEntity:
         ):
             await service.embed_single_entity(PROJECT_ID, BRANCH, "http://example.org/Foo")
 
-        upsert_stmt = mock_db.execute.await_args_list[1].args[0]
+        upsert_stmt = mock_db.execute.await_args_list[2].args[0]
         compiled = upsert_stmt.compile(dialect=postgresql.dialect())  # type: ignore[no-untyped-call]
         assert "ON CONFLICT ON CONSTRAINT uq_entity_embedding DO UPDATE" in str(compiled)
         mock_db.commit.assert_awaited_once()
@@ -1156,7 +1158,9 @@ class TestEmbedSingleEntity:
         cfg_result = MagicMock()
         cfg_result.scalar_one_or_none.return_value = _make_config_row()
 
-        mock_db.execute.side_effect = [cfg_result, MagicMock()]
+        # The settings still name the provider's model when the vector is stored.
+        cfg_result.one_or_none.return_value = ("local", "all-MiniLM-L6-v2")
+        mock_db.execute.side_effect = [cfg_result, cfg_result, MagicMock()]
 
         with (
             patch.object(service, "_load_branch_source", AsyncMock(return_value=(g, None, None))),
@@ -1181,7 +1185,7 @@ class TestEmbedSingleEntity:
 
         # The one conflict-safe statement covers both insert and concurrent update paths.
         mock_db.add.assert_not_called()
-        upsert_stmt = mock_db.execute.await_args_list[1].args[0]
+        upsert_stmt = mock_db.execute.await_args_list[2].args[0]
         compiled = upsert_stmt.compile(dialect=postgresql.dialect())  # type: ignore[no-untyped-call]
         assert "ON CONFLICT ON CONSTRAINT uq_entity_embedding DO UPDATE" in str(compiled)
         mock_db.commit.assert_awaited_once()

@@ -856,7 +856,15 @@ class EmbeddingService:
                     }
 
                 async with branch_write_lock(self._db, project_id, branch):
-                    if repository is None or repository.get_branch_commit_hash(branch) == revision:
+                    # A removal writes no vector, so it is right under any model.
+                    model_is_current = (
+                        values is None
+                        or provider is None
+                        or await self._lock_config_of(project_id, provider)
+                    )
+                    if model_is_current and (
+                        repository is None or repository.get_branch_commit_hash(branch) == revision
+                    ):
                         await self._db.execute(
                             _active_embedding_upsert(values)
                             if values is not None
@@ -870,9 +878,26 @@ class EmbeddingService:
                         break
                     await self._db.rollback()  # releases the cross-process lock
 
-                # The branch moved while this entity was embedded. Look again; the
-                # provider is called again only if the entity's own text changed.
+                # The branch or the model moved while this entity was embedded. Look
+                # again; the provider is called again only if the entity's own text or
+                # the model changed.
+                if not model_is_current:
+                    provider = embedded = None
                 graph, repository, revision = await self._load_branch_source(project_id, branch)
+
+    async def _lock_config_of(self, project_id: UUID, provider: EmbeddingProviderBase) -> bool:
+        """Hold the embedding settings; tell whether they still name this provider's model.
+
+        Changing the model deletes every vector, and vectors of two models cannot be
+        compared. The lock keeps the settings until the caller's transaction ends.
+        """
+        result = await self._db.execute(
+            select(ProjectEmbeddingConfig.provider, ProjectEmbeddingConfig.model_name)
+            .where(ProjectEmbeddingConfig.project_id == project_id)
+            .with_for_update()
+        )
+        current = result.one_or_none()
+        return current is None or tuple(current) == (provider.provider_name, provider.model_id)
 
     async def embed_single_entity(self, project_id: UUID, branch: str, entity_iri: str) -> None:
         """Refresh one entity's embedding."""
