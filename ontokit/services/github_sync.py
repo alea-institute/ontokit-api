@@ -168,9 +168,11 @@ async def sync_github_project(
                 # whether the remote is simply ahead or genuinely diverged. Report
                 # it and leave the local refs alone.
                 integration.sync_status = "diverged"
+                # Whoever reads the integration gets the current details and the way out
+                # from ``mirror_divergence``.
                 integration.sync_error = (
-                    f"Remote has {behind} commit(s) not in the canonical repository. The mirror "
-                    "is outbound-only; resolve on the GitHub side or reset the mirror."
+                    f"GitHub's branch {branch} has {behind} commit(s) that this project does "
+                    "not have. The mirror is outbound-only, so GitHub gets no updates."
                 )
                 await db.commit()
                 logger.warning(

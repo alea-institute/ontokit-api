@@ -10,6 +10,7 @@ from datetime import UTC, datetime, timedelta
 from typing import Any, cast
 from uuid import UUID
 
+import pygit2
 from fastapi import HTTPException, status
 from sqlalchemy import ColumnElement, and_, func, or_, select, update
 from sqlalchemy import delete as sa_delete
@@ -1990,7 +1991,7 @@ class PullRequestService:
         if not integration:
             return None
 
-        return self._to_github_integration_response(integration)
+        return await self._describe_github_integration(integration)
 
     async def _sync_remote_config_for_webhooks(
         self,
@@ -2168,7 +2169,7 @@ class PullRequestService:
         await self.db.commit()
         await self.db.refresh(integration)
 
-        return self._to_github_integration_response(integration)
+        return await self._describe_github_integration(integration)
 
     async def get_webhook_secret(
         self, project_id: UUID, user: CurrentUser
@@ -2355,7 +2356,7 @@ class PullRequestService:
             )
 
         integration = await self._get_github_integration(project_id)
-        github_resp = self._to_github_integration_response(integration) if integration else None
+        github_resp = await self._describe_github_integration(integration) if integration else None
 
         return PRSettingsResponse(
             pr_approval_required=project.pr_approval_required,
@@ -2384,7 +2385,7 @@ class PullRequestService:
         await self.db.refresh(project)
 
         integration = await self._get_github_integration(project_id)
-        github_resp = self._to_github_integration_response(integration) if integration else None
+        github_resp = await self._describe_github_integration(integration) if integration else None
 
         return PRSettingsResponse(
             pr_approval_required=project.pr_approval_required,
@@ -2890,6 +2891,25 @@ class PullRequestService:
             updated_at=comment.updated_at,
             replies=replies,
         )
+
+    async def _describe_github_integration(
+        self, integration: GitHubIntegration
+    ) -> GitHubIntegrationResponse:
+        """Convert an integration, and explain a mirror that cannot update GitHub."""
+        from ontokit.services.mirror_divergence import describe_divergence
+
+        response = self._to_github_integration_response(integration)
+        if response.sync_status != "diverged":
+            return response
+        try:
+            described = await describe_divergence(self.db, self.git_service, integration)
+        except (pygit2.GitError, ValueError):
+            # The settings page must open even when the repository cannot be read.
+            logger.exception("Could not compare project %s with GitHub", integration.project_id)
+            return response
+        if described is not None:
+            response.divergence, response.sync_error = described
+        return response
 
     def _to_github_integration_response(
         self, integration: GitHubIntegration
