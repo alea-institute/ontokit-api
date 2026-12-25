@@ -16,6 +16,30 @@ from ontokit.models.lint import LintIssueType
 DC = Namespace("http://purl.org/dc/elements/1.1/")
 DCTERMS = Namespace("http://purl.org/dc/terms/")
 
+# Registered URI schemes that ontologies cite without "//". `urn:isbn:1` is a complete
+# IRI, not a prefixed name whose prefix is missing.
+_URI_SCHEMES = frozenset(
+    [
+        "about",
+        "ark",
+        "cid",
+        "data",
+        "did",
+        "doi",
+        "geo",
+        "info",
+        "mailto",
+        "mid",
+        "news",
+        "oid",
+        "sms",
+        "tag",
+        "tel",
+        "urn",
+        "xmpp",
+    ]
+)
+
 
 @dataclass
 class LintResult:
@@ -649,8 +673,9 @@ class OntologyLinter:
                     has_known_prefix = any(iri.startswith(ns) for ns in defined_namespaces)
 
                     # If it looks like a prefixed name but doesn't resolve
-                    if not has_known_prefix and ":" in iri and not iri.startswith("http"):
-                        prefix = iri.split(":")[0]
+                    prefix, colon, rest = iri.partition(":")
+                    is_absolute = rest.startswith("//") or prefix.lower() in _URI_SCHEMES
+                    if not has_known_prefix and colon and not is_absolute:
                         issues.append(
                             LintResult(
                                 issue_type=LintIssueType.ERROR.value,
