@@ -2037,6 +2037,15 @@ class PullRequestService:
                 detail="GitHub integration not found",
             )
 
+        # The sync skips a conflicted integration until its owner acts. Turning
+        # the sync on again, or pointing it at another branch, is that action.
+        if integration.sync_status == "conflict" and (
+            integration_update.sync_enabled
+            or integration_update.default_branch not in (None, integration.default_branch)
+        ):
+            integration.sync_status = "idle"
+            integration.sync_error = None
+
         if integration_update.default_branch is not None:
             integration.default_branch = integration_update.default_branch
         if integration_update.sync_enabled is not None:
@@ -2731,6 +2740,8 @@ class PullRequestService:
             ontology_file_path=integration.ontology_file_path,
             turtle_file_path=integration.turtle_file_path,
             sync_enabled=integration.sync_enabled,
+            sync_status=integration.sync_status or "idle",
+            sync_error=integration.sync_error,
             last_sync_at=integration.last_sync_at,
             created_at=integration.created_at,
             updated_at=integration.updated_at,

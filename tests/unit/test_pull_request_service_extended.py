@@ -1011,6 +1011,8 @@ class TestGetGitHubIntegration:
         integration.last_sync_at = None
         integration.created_at = datetime.now(UTC)
         integration.updated_at = None
+        integration.sync_status = "idle"
+        integration.sync_error = None
 
         mock_db.execute.side_effect = [
             _project_result(project),
@@ -1731,6 +1733,8 @@ class TestUpdateGitHubIntegration:
         integration.installation_id = None
         integration.created_at = datetime.now(UTC)
         integration.updated_at = None
+        integration.sync_status = "idle"
+        integration.sync_error = None
 
         mock_db.execute.side_effect = [
             _project_result(project),
@@ -1772,6 +1776,8 @@ class TestUpdateGitHubIntegration:
         integration.installation_id = None
         integration.created_at = datetime.now(UTC)
         integration.updated_at = None
+        integration.sync_status = "idle"
+        integration.sync_error = None
 
         mock_db.execute.side_effect = [
             _project_result(project),
