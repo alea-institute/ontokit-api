@@ -165,7 +165,10 @@ class GitHubService:
         """
         if query:
             # Use search API to find repos matching query
-            endpoint = f"/search/repositories?q={query}+fork:true&sort=updated&per_page={per_page}&page={page}"
+            endpoint = (
+                f"/search/repositories?q={_enc(query)}+fork:true"
+                f"&sort=updated&per_page={per_page}&page={page}"
+            )
             result = await self._request("GET", endpoint, token)
             return result.get("items", []) if isinstance(result, dict) else []
         else:
