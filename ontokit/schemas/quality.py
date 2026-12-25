@@ -110,9 +110,20 @@ class ConsistencyCheckResult(BaseModel):
         ),
     )
     duration_ms: float
+    commit_hash: str | None = Field(
+        default=None,
+        description="Commit whose content was checked. Null when unknown.",
+    )
 
 
 class LatestConsistencyCheck(ConsistencyCheckResult):
+    is_current: bool | None = Field(
+        default=None,
+        description=(
+            "Whether the branch still points at `commit_hash`. False means that the ontology "
+            "has changed since. Null when no check is stored or its commit is unknown."
+        ),
+    )
     last_run: LastRun = Field(..., description=_LAST_RUN_DESCRIPTION)
 
 
@@ -148,9 +159,20 @@ class DuplicateDetectionResult(BaseModel):
             "it never ran, or its result expired after ten minutes."
         ),
     )
+    commit_hash: str | None = Field(
+        default=None,
+        description="Commit whose content was checked. Null when unknown.",
+    )
 
 
 class LatestDuplicateDetection(DuplicateDetectionResult):
+    is_current: bool | None = Field(
+        default=None,
+        description=(
+            "Whether the branch still points at `commit_hash`. False means that the ontology "
+            "has changed since. Null when no check is stored or its commit is unknown."
+        ),
+    )
     last_run: LastRun = Field(..., description=_LAST_RUN_DESCRIPTION)
 
 
