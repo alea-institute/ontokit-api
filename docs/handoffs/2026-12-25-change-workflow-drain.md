@@ -6,9 +6,15 @@ This file stands alone. No private companion exists.
 
 One unattended session looked for defects in the change workflow: git storage and branches, pull requests, reviews, suggestions, remote sync, the GitHub integration, and membership. It opened one pull request for each fix against `dev`, from branches named `claude/drain-1224-<topic>`. It merged and deployed nothing.
 
+Later that day, 19 of the 22 were merged. Rows 9, 16, and 19 stay open. A review of those rows, and of the merged fixes, found three defects, and each has its own pull request:
+
+- **Row 18 (`github-ids`):** a review that objects to a suggestion could hang when GitHub's webhook landed first. #193 fixes it.
+- **Row 19 (`author-names`):** names made only of quotes or punctuation still could not save. #195 replaces #191.
+- **Translation backfill (#160, from another session):** texts that can never be translated blocked the texts behind them. #194 fixes it.
+
 Each pull request has a test that fails on `dev`, plus a full local run on its exact head. A trial merge of all 22 fix branches passed the local checks and the full suite with 5,464 tests.
 
-Merge in this order. Later rows touch files that earlier rows change, but git combined every row without a conflict.
+The table lists all 22 in their merge order.
 
 | Order | Topic | Fix |
 |---|---|---|
@@ -55,8 +61,9 @@ Most valuable first:
 7. **Integration removal.** Remote sync stays on "webhook" after its integration is gone, so it never runs.
 8. **First remote sync save.** Two at once can answer 500.
 9. **Short commit hashes.** A missing branch whose name looks like a hash can resolve to an unrelated commit.
-10. **Old records.** Merged pull requests recorded in error, and suggestions dismissed while their pull requests stayed open, need an owner's decision.
+10. **Auto-accept during a review.** An objection halts auto-accept once GitHub answers. If the quiet period ends in those seconds, the sweep can still merge the suggestion. A second check of the halt under the branch lock, just before the merge, would close the gap.
+11. **Old records.** Merged pull requests recorded in error, and suggestions dismissed while their pull requests stayed open, need an owner's decision.
 
 ## Next step
 
-Review and merge `normalize-current`, then take open item 1.
+Merge these in order: #193, #194, #188, #190, and #195. Close #191. Then take open item 1.
