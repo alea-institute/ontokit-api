@@ -2,8 +2,9 @@
 
 The Redis counter covers queued plus running per-entity jobs for one project. Reservation is
 atomic, rejected reservations are rolled back, enqueue failures release unqueued slots, and each
-worker releases its slot in ``finally``. ``mode=batch`` is preserved in every payload as the U7
-provider-batch seam; until that adapter lands, execution uses the existing standard service path.
+worker releases its slot in ``finally``, on failure as well as success. ``mode=batch`` is
+preserved in every payload as the U7 provider-batch seam; until that adapter lands, execution
+uses the existing standard service path.
 """
 
 from __future__ import annotations
@@ -45,6 +46,9 @@ logger = logging.getLogger(__name__)
 AUTO_PREDICATES = frozenset((RDFS.label, SKOS.prefLabel, SKOS.altLabel))
 SCOPED_PREDICATES = {SKOS.definition: "translate_definitions", SKOS.example: "translate_examples"}
 MAX_PENDING_TRANSLATIONS_PER_PROJECT = 100
+# Outlives every ARQ job: a queued payload expires after a day. Each accepted
+# reservation renews it, so it only fires on a counter with no job left behind it.
+PENDING_COUNTER_TTL_SECONDS = 25 * 60 * 60
 # Five default ARQ attempts can each consume the worker's five-minute timeout.
 # Keep the release receipt beyond that retry window, but below the worker's
 # one-hour result retention so a later legitimate reuse of the deterministic
@@ -190,12 +194,16 @@ async def enqueue_translation_tasks(
     pending = int(await redis.incrby(_pending_key(project_id), reserved))
     if pending > MAX_PENDING_TRANSLATIONS_PER_PROJECT:
         await redis.decrby(_pending_key(project_id), reserved)
+        # Never renew here: a counter stuck at the cap has to age out. NX still
+        # gives one to a counter written before the expiry existed.
+        await redis.expire(_pending_key(project_id), PENDING_COUNTER_TTL_SECONDS, nx=True)
         raise TranslationEnqueueError("project translation fan-out cap reached")
     job_ids: list[str] = []
     newly_queued_job_ids: list[str] = []
     newly_queued = 0
     owned_slots = reserved
     try:
+        await redis.expire(_pending_key(project_id), PENDING_COUNTER_TTL_SECONDS)
         for task in tasks:
             requested_job_id = translation_entity_job_id(
                 project_id, branch, task, commit_hash=commit_hash
@@ -357,7 +365,6 @@ async def run_translation_entity_job(
 ) -> dict[str, Any]:
     db: AsyncSession = ctx["db"]
     project_uuid = UUID(project_id)
-    completed = False
     try:
         config = await db.scalar(
             select(ProjectTranslationConfig).where(
@@ -403,7 +410,6 @@ async def run_translation_entity_job(
             results=results,
             model_version=config.primary_model or "unknown",
         )
-        completed = True
         failed = {
             language: str(result.error_code)
             for language, result in results.items()
@@ -417,8 +423,11 @@ async def run_translation_entity_job(
             "failed": failed,
         }
     finally:
-        attempt = int(ctx.get("job_try", TRANSLATION_ENTITY_MAX_TRIES))
-        if release_slot and (completed or attempt >= TRANSLATION_ENTITY_MAX_TRIES):
+        # ARQ ends a job on its first exception or timeout; it reruns only a job
+        # that a worker shutdown cancelled. Holding the slot for a later attempt
+        # would leak it. A rerun counts as one job too few, and the receipt keeps
+        # it from releasing twice.
+        if release_slot:
             arq_job_id = str(ctx.get("job_id", ""))
             release_key = f"translation:released:{project_uuid}:{arq_job_id}"
             if arq_job_id:

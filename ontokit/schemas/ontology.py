@@ -1,10 +1,13 @@
 """Ontology schemas."""
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel
 
 
 class LocalizedString(BaseModel):
-    """A string with language tag."""
+    """A string with language tag, as read from the ontology.
 
-    value: str = Field(..., max_length=5000)
-    lang: str = Field(default="en", max_length=10)
+    Unbounded: a limit here would fail the whole class over one long literal.
+    """
+
+    value: str
+    lang: str = "en"

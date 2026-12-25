@@ -82,6 +82,10 @@ def _extract_local_name(iri: str) -> str:
     return iri.rsplit("/", 1)[-1]
 
 
+class IndexingInProgressError(RuntimeError):
+    """Another run holds this branch's index, so the requested reindex did not happen."""
+
+
 class OntologyIndexService:
     """Service for populating and querying the ontology index tables."""
 
@@ -128,17 +132,15 @@ class OntologyIndexService:
         """
         Perform a full reindex of an ontology graph into the index tables.
 
-        Returns the number of entities indexed.
+        Returns the number of entities indexed. Raises
+        :class:`IndexingInProgressError` when another run holds the branch:
+        that run may be loading an older commit, so the caller must try again.
         """
-        # Upsert status to 'indexing', skip if already indexing
         status_row = await self._upsert_status(project_id, branch, IndexingStatus.INDEXING)
         if status_row is None:
-            logger.info(
-                "Skipping reindex for project %s branch %s: already indexing",
-                project_id,
-                branch,
+            raise IndexingInProgressError(
+                f"Project {project_id} branch {branch} is already being indexed"
             )
-            return 0
 
         try:
             # Delete existing data for this project/branch
@@ -173,9 +175,11 @@ class OntologyIndexService:
             )
             return entity_count
 
-        except Exception as e:
+        except BaseException as e:
+            # BaseException: ARQ's timeout and shutdown arrive as CancelledError. A
+            # row left "indexing" would block every reindex until it goes stale.
             await self.db.rollback()
-            # Update status to failed
+            error_message = str(e) or "Indexing was interrupted before it finished"
             try:
                 await self.db.execute(
                     update(OntologyIndexStatus)
@@ -185,7 +189,7 @@ class OntologyIndexService:
                     )
                     .values(
                         status=IndexingStatus.FAILED.value,
-                        error_message=str(e)[:2000],
+                        error_message=error_message[:2000],
                     )
                 )
                 await self.db.commit()

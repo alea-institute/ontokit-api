@@ -189,6 +189,7 @@ def mock_db() -> AsyncMock:
     session.execute = AsyncMock()
     session.refresh = AsyncMock()
     session.add = Mock()
+    session.merge = AsyncMock(side_effect=lambda instance: instance)
     session.delete = AsyncMock()
     session.scalar = AsyncMock()
     return session
@@ -203,6 +204,7 @@ def mock_git_service() -> MagicMock:
     git.get_commits_between = MagicMock(return_value=[])
     git.merge_branch = MagicMock()
     git.delete_branch = MagicMock()
+    git.get_merge_base = MagicMock(return_value=None)
     git.diff_versions = MagicMock()
     git.get_history = MagicMock(return_value=[])
     return git
@@ -254,8 +256,8 @@ def _setup_project_and_pr_lookup(
     pr_result = MagicMock()
     pr_result.scalar_one_or_none.return_value = pr
 
-    # A merge also takes the target branch advisory lock.
-    mock_db.execute.side_effect = [project_result, pr_result, MagicMock()]
+    # A merge also takes the source and target branch advisory locks.
+    mock_db.execute.side_effect = [project_result, pr_result, MagicMock(), MagicMock()]
 
 
 def _setup_multi_execute(mock_db: AsyncMock, *results: MagicMock | None) -> None:
@@ -685,7 +687,7 @@ class TestClosePullRequest:
         project_result_2 = MagicMock()
         project_result_2.scalar_one_or_none.return_value = project
 
-        mock_db.execute.side_effect = [project_result, pr_result, project_result_2]
+        mock_db.execute.side_effect = [project_result, pr_result, MagicMock(), project_result_2]
         service._sync_pull_request_to_github = AsyncMock()  # type: ignore[method-assign]
 
         await service.close_pull_request(PROJECT_ID, 1, user)
@@ -860,7 +862,8 @@ class TestMergePullRequest:
         mock_db.execute.side_effect = [
             project_result,
             pr_result,
-            MagicMock(),
+            MagicMock(),  # source branch lock
+            MagicMock(),  # target branch lock
             gh_integration_result,
         ]
 
@@ -1300,7 +1303,7 @@ async def test_comment_review_access_controls_keep_notification_and_sync(
         "github_review_id": 777,
         "created_at": "2026-10-27T00:00:00Z",
     }
-    review = mock_db.add.call_args.args[0]
+    review = mock_db.merge.await_args.args[0]
     assert (review.pull_request_id, review.reviewer_id, review.status) == (
         PR_ID,
         user_id,
@@ -1984,7 +1987,7 @@ class TestHandleGitHubPRWebhook:
         gh_result.scalar_one_or_none.return_value = integration
         pr_result = MagicMock()
         pr_result.scalar_one_or_none.return_value = pr
-        mock_db.execute.side_effect = [gh_result, pr_result]
+        mock_db.execute.side_effect = [gh_result, pr_result, MagicMock()]
 
         await service.handle_github_pr_webhook(PROJECT_ID, "closed", {"number": 42, "merged": True})
         assert pr.status == "merged"
@@ -2007,7 +2010,7 @@ class TestHandleGitHubPRWebhook:
         pr_result = MagicMock()
         pr_result.scalar_one_or_none.return_value = pr
 
-        mock_db.execute.side_effect = [gh_result, pr_result]
+        mock_db.execute.side_effect = [gh_result, pr_result, MagicMock()]
 
         await service.handle_github_pr_webhook(
             PROJECT_ID, "closed", {"number": 42, "merged": False}
@@ -2436,6 +2439,7 @@ async def test_suggestion_close_seam(
     pr_status: str,
 ) -> None:
     """Reviewer policy authorizes the internal close; local success survives mirror failure."""
+    from ontokit.schemas.suggestion import SuggestionRejectRequest
     from ontokit.services.suggestion_service import SuggestionService
 
     db = AsyncMock()
@@ -2456,6 +2460,18 @@ async def test_suggestion_close_seam(
         yield
 
     monkeypatch.setattr("ontokit.services.pull_request_service.branch_write_lock", unlocked)
+    monkeypatch.setattr("ontokit.services.suggestion_service.branch_write_lock", unlocked)
+    session = MagicMock(
+        project_id=PROJECT_ID, branch=pr.source_branch, status="submitted", pr_number=1
+    )
+    suggestions = SuggestionService(db, git)
+    monkeypatch.setattr(suggestions, "_get_session", AsyncMock(return_value=session))
+    monkeypatch.setattr(suggestions, "_record_terminal_outcome", AsyncMock())
+    monkeypatch.setattr(suggestions, "_notify_decision", AsyncMock())
+    monkeypatch.setattr(
+        "ontokit.services.suggestion_service.get_pull_request_service", lambda _: service
+    )
+    reason = SuggestionRejectRequest(reason="No")
     if role in ("editor", "suggester"):
         with pytest.raises(HTTPException) as direct:
             await service.close_pull_request(PROJECT_ID, 1, user)
@@ -2463,12 +2479,12 @@ async def test_suggestion_close_seam(
         assert pr.status == pr_status
     if role == "suggester":
         with pytest.raises(HTTPException) as internal:
-            await service._close_pull_request_for_suggestion(PROJECT_ID, 1, user)
+            await suggestions.reject(PROJECT_ID, "s_1", reason, user)
         assert internal.value.status_code == 403
         db.commit.assert_not_awaited()
     elif pr_status == "merged":
         with pytest.raises(HTTPException) as merged:
-            await service._close_pull_request_for_suggestion(PROJECT_ID, 1, user)
+            await suggestions.reject(PROJECT_ID, "s_1", reason, user)
         assert merged.value.status_code == 400
         assert merged.value.detail == "Pull request is already merged"
         assert pr.status == "merged"
@@ -2483,7 +2499,7 @@ async def test_suggestion_close_seam(
                 raise RuntimeError("GitHub unavailable")
 
         sync.side_effect = check_committed
-        await service._close_pull_request_for_suggestion(PROJECT_ID, 1, user)
+        await suggestions.reject(PROJECT_ID, "s_1", reason, user)
         assert pr.status == "closed"
         sync.assert_awaited_once()
         assert db.rollback.await_count == int(sync_fails)
@@ -2542,7 +2558,7 @@ async def test_merge_enqueues_change_history_after_local_status_is_durable(
 
 
 @pytest.mark.asyncio
-async def test_merge_holds_the_target_branch_lock_until_the_pull_request_commits(
+async def test_merge_holds_both_branch_locks_until_the_pull_request_commits(
     service: PullRequestService, mock_db: AsyncMock, mock_git_service: MagicMock
 ) -> None:
     """History reconciliation shares this lock, so it never sees the ref without the PR row."""
@@ -2553,8 +2569,8 @@ async def test_merge_holds_the_target_branch_lock_until_the_pull_request_commits
     steps: list[object] = []
 
     @asynccontextmanager
-    async def lock(_db: object, project_id: uuid.UUID, branch: str) -> AsyncIterator[None]:
-        steps.append(("lock", project_id, branch))
+    async def locks(_db: object, project_id: uuid.UUID, branches: set[str]) -> AsyncIterator[None]:
+        steps.append(("lock", project_id, branches))
         try:
             yield
         finally:
@@ -2570,7 +2586,7 @@ async def test_merge_holds_the_target_branch_lock_until_the_pull_request_commits
     mock_git_service.merge_branch.side_effect = merge
     mock_db.commit.side_effect = commit
     with (
-        patch("ontokit.services.pull_request_service.branch_write_lock", lock),
+        patch("ontokit.services.pull_request_service.branch_write_locks", locks),
         patch("ontokit.api.utils.redis.get_arq_pool", AsyncMock(return_value=None)),
         patch.object(service, "_sync_pull_request_to_github", AsyncMock()),
     ):
@@ -2579,7 +2595,7 @@ async def test_merge_holds_the_target_branch_lock_until_the_pull_request_commits
         )
 
     assert steps[:4] == [
-        ("lock", PROJECT_ID, pr.target_branch),
+        ("lock", PROJECT_ID, {pr.source_branch, pr.target_branch}),
         "merge",
         ("commit", "a" * 40),
         "unlock",

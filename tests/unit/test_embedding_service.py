@@ -470,10 +470,10 @@ class TestEmbedProject:
             cfg_result,  # _get_provider -> select config
             MagicMock(),  # clear retry-left staging rows
             MagicMock(),  # stage batch
+            cfg_result,  # lock config, compare model, set last_full_embed_at
             MagicMock(),  # delete prior live snapshot
             MagicMock(),  # activate staged snapshot
             MagicMock(),  # clear activated staging rows
-            cfg_result,  # select config for last_full_embed_at
         ]
 
         with (
@@ -550,10 +550,10 @@ class TestEmbedProject:
             proj_result,  # select Project
             cfg_result,  # _get_provider
             MagicMock(),  # clear retry-left staging rows
+            cfg_result,  # lock config, compare model, set last_full_embed_at
             MagicMock(),  # delete prior live snapshot
             MagicMock(),  # activate empty staged snapshot
             MagicMock(),  # clear activated staging rows
-            cfg_result,  # config for last_full_embed_at
         ]
 
         mock_provider = AsyncMock()
@@ -728,10 +728,10 @@ class TestEmbedProject:
             cfg_result,  # _get_provider
             MagicMock(),  # clear retry-left staging rows
             MagicMock(),  # stage batch
+            cfg_result,  # lock config, compare model, set last_full_embed_at
             MagicMock(),  # delete prior live snapshot
             MagicMock(),  # activate staged snapshot
             MagicMock(),  # clear activated staging rows
-            cfg_result,  # config for last_full_embed_at
         ]
 
         with (
@@ -813,10 +813,10 @@ class TestEmbedProject:
             proj_result,  # select Project
             cfg_result,  # _get_provider
             MagicMock(),  # clear retry-left staging rows
+            cfg_result,  # lock config, compare model, set last_full_embed_at
             MagicMock(),  # delete prior live snapshot
             MagicMock(),  # activate empty staged snapshot
             MagicMock(),  # clear activated staging rows
-            cfg_result,  # config for last_full_embed_at
         ]
 
         with (
@@ -1017,16 +1017,16 @@ class TestEmbedProject:
             proj_result,  # select Project
             cfg_result,  # _get_provider
             MagicMock(),  # clear retry-left staging rows
+            cfg_result,  # lock config, compare model, set last_full_embed_at
             MagicMock(),  # delete prior live snapshot
             MagicMock(),  # activate empty staged snapshot
             MagicMock(),  # clear activated staging rows
-            cfg_result,  # config for last_full_embed_at
         ]
 
         with (
             patch(
                 "ontokit.services.embedding_service.get_embedding_provider",
-                return_value=AsyncMock(provider_name="local", model_id="m"),
+                return_value=AsyncMock(provider_name="local", model_id="all-MiniLM-L6-v2"),
             ),
             patch(
                 "ontokit.services.ontology.get_ontology_service",
@@ -1082,52 +1082,6 @@ class TestEmbedSingleEntity:
     """Tests for embed_single_entity()."""
 
     @pytest.mark.asyncio
-    async def test_skips_when_ontology_not_loaded(
-        self, service: EmbeddingService, mock_db: AsyncMock
-    ) -> None:
-        """Returns early when ontology is not loaded for the project/branch."""
-        from unittest.mock import patch
-
-        mock_ontology = MagicMock()
-        mock_ontology.is_loaded.return_value = False
-
-        with patch(
-            "ontokit.services.ontology.get_ontology_service",
-            return_value=mock_ontology,
-        ):
-            await service.embed_single_entity(PROJECT_ID, BRANCH, "http://example.org/Foo")
-
-        # No DB operations should have occurred beyond what the fixture provides
-        mock_db.commit.assert_not_awaited()
-
-    @pytest.mark.asyncio
-    async def test_skips_unknown_entity_type(
-        self, service: EmbeddingService, mock_db: AsyncMock
-    ) -> None:
-        """Returns early when entity type is 'unknown'."""
-        from unittest.mock import patch
-
-        from rdflib import Graph
-
-        mock_ontology = MagicMock()
-        mock_ontology.is_loaded.return_value = True
-        mock_ontology._get_graph = AsyncMock(return_value=Graph())
-
-        with (
-            patch(
-                "ontokit.services.ontology.get_ontology_service",
-                return_value=mock_ontology,
-            ),
-            patch(
-                "ontokit.services.embedding_service._get_entity_type",
-                return_value="unknown",
-            ),
-        ):
-            await service.embed_single_entity(PROJECT_ID, BRANCH, "http://example.org/Foo")
-
-        mock_db.commit.assert_not_awaited()
-
-    @pytest.mark.asyncio
     async def test_creates_new_embedding(
         self, service: EmbeddingService, mock_db: AsyncMock
     ) -> None:
@@ -1141,10 +1095,6 @@ class TestEmbedSingleEntity:
         g = Graph()
         uri = URIRef("http://example.org/Foo")
         g.add((uri, RDFS.label, RDFLiteral("Foo")))
-
-        mock_ontology = MagicMock()
-        mock_ontology.is_loaded.return_value = True
-        mock_ontology._get_graph = AsyncMock(return_value=g)
 
         mock_provider = AsyncMock()
         mock_provider.dimensions = 3
@@ -1160,10 +1110,7 @@ class TestEmbedSingleEntity:
         mock_db.execute.side_effect = [cfg_result, MagicMock()]
 
         with (
-            patch(
-                "ontokit.services.ontology.get_ontology_service",
-                return_value=mock_ontology,
-            ),
+            patch.object(service, "_load_branch_source", AsyncMock(return_value=(g, None, None))),
             patch(
                 "ontokit.services.embedding_service._get_entity_type",
                 return_value="class",
@@ -1199,10 +1146,6 @@ class TestEmbedSingleEntity:
 
         g = Graph()
 
-        mock_ontology = MagicMock()
-        mock_ontology.is_loaded.return_value = True
-        mock_ontology._get_graph = AsyncMock(return_value=g)
-
         mock_provider = AsyncMock()
         mock_provider.dimensions = 3
         mock_provider.provider_name = "local"
@@ -1216,10 +1159,7 @@ class TestEmbedSingleEntity:
         mock_db.execute.side_effect = [cfg_result, MagicMock()]
 
         with (
-            patch(
-                "ontokit.services.ontology.get_ontology_service",
-                return_value=mock_ontology,
-            ),
+            patch.object(service, "_load_branch_source", AsyncMock(return_value=(g, None, None))),
             patch(
                 "ontokit.services.embedding_service._get_entity_type",
                 return_value="property",

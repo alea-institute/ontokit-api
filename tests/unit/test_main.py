@@ -365,6 +365,22 @@ class TestRequestValidationHandler:
         assert name_error["type"] == "string_type"
         assert name_error["input"] == echoed
 
+    def test_unpaired_surrogate_answers_422(
+        self, authed_client: tuple[TestClient, AsyncMock]
+    ) -> None:
+        """An unpaired surrogate parses as JSON but cannot be encoded as UTF-8."""
+        client, _ = authed_client
+        response = client.post(
+            "/api/v1/projects",
+            content=rb'{"name": "caf\u00e9 \ud800", "is_public": {"\udfff": 1}}',
+            headers={"content-type": "application/json"},
+        )
+        assert response.status_code == 422
+        errors = {error["loc"][-1]: error for error in response.json()["detail"]}
+        assert errors["name"]["type"] == "string_unicode"
+        assert errors["name"]["input"] == "caf\u00e9 \\ud800"
+        assert errors["is_public"]["input"] == {"\\udfff": 1}
+
     def test_finite_input_keeps_default_shape(
         self, authed_client: tuple[TestClient, AsyncMock]
     ) -> None:

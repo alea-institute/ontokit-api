@@ -421,11 +421,11 @@ async def get_llm_usage(
     config = await _get_llm_config(db, project_id)
     usage = await get_usage_summary(db, str(project_id))
 
-    # Patch in budget_consumed_pct using the config context
-    if config and config.monthly_budget_usd and config.monthly_budget_usd > 0:
-        usage.budget_consumed_pct = round(
-            (usage.total_cost_usd / config.monthly_budget_usd) * 100, 2
-        )
+    # The totals include calls on users' own keys, which the project does not pay
+    # for. Take the budget share from the figures that enforce the budget.
+    if config:
+        budget_status = await get_budget_status(db, project_id, config)
+        usage.budget_consumed_pct = budget_status["budget_consumed_pct"]
 
     return usage
 

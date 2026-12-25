@@ -350,7 +350,7 @@ class TestSyncGitHubProject:
         assert result["status"] == "error"
         assert "unexpected failure" in str(result["reason"])
         assert integration.sync_status == "error"
-        assert "unexpected failure" in str(integration.sync_error)
+        assert integration.sync_error == "Synchronization failed unexpectedly"
 
     @pytest.mark.asyncio
     async def test_default_branch_none_uses_main(self) -> None:

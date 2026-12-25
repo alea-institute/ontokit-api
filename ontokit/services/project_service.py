@@ -9,6 +9,7 @@ from uuid import UUID
 
 from fastapi import HTTPException, status
 from sqlalchemy import and_, func, literal, or_, select
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
@@ -558,7 +559,7 @@ class ProjectService:
         total = await self.db.scalar(count_query) or 0
 
         # Apply pagination and ordering
-        query = query.order_by(Project.created_at.desc()).offset(skip).limit(limit)
+        query = query.order_by(Project.created_at.desc(), Project.id).offset(skip).limit(limit)
 
         result = await self.db.execute(query)
         projects = result.scalars().all()
@@ -664,6 +665,8 @@ class ProjectService:
             and project_update.description != project.description
         )
 
+        previous_name, previous_description = project.name, project.description
+
         # Apply updates
         if project_update.name is not None:
             project.name = project_update.name
@@ -686,6 +689,8 @@ class ProjectService:
                 new_description=project_update.description if description_changed else None,
                 user=user,
                 storage=storage,
+                previous_name=previous_name,
+                previous_description=previous_description,
             )
 
         return self._to_response(project, user)
@@ -697,6 +702,9 @@ class ProjectService:
         new_description: str | None,
         user: CurrentUser,
         storage: StorageService,
+        *,
+        previous_name: str | None = None,
+        previous_description: str | None = None,
     ) -> str | None:
         """
         Sync project metadata changes to the ontology RDF source.
@@ -713,6 +721,8 @@ class ProjectService:
             new_description: New project description (None to skip)
             user: The current user (for git commit author)
             storage: Storage service for file operations
+            previous_name: Name before this update; finds the title to replace
+            previous_description: Description before this update, likewise
 
         Returns:
             Commit hash if changes were committed, None otherwise
@@ -737,6 +747,8 @@ class ProjectService:
                         storage,
                         branch=branch,
                         expected_head=expected_head,
+                        previous_name=previous_name,
+                        previous_description=previous_description,
                     )
                 finally:
                     # End the transaction-scoped advisory lock before the
@@ -754,6 +766,8 @@ class ProjectService:
             storage,
             branch=None,
             expected_head=None,
+            previous_name=previous_name,
+            previous_description=previous_description,
         )
 
     async def _sync_metadata_to_rdf_locked(
@@ -766,6 +780,8 @@ class ProjectService:
         *,
         branch: str | None,
         expected_head: str | None,
+        previous_name: str | None = None,
+        previous_description: str | None = None,
     ) -> str | None:
         """Apply the metadata update after any branch writer lock is held."""
         source_file_path = project.source_file_path
@@ -809,6 +825,8 @@ class ProjectService:
                 filename=git_filename,
                 new_title=new_name,
                 new_description=new_description,
+                current_title=previous_name,
+                current_description=previous_description,
             )
 
             if not changes:
@@ -1007,7 +1025,15 @@ class ProjectService:
             role=role,
         )
         self.db.add(db_member)
-        await self.db.commit()
+        try:
+            await self.db.commit()
+        except IntegrityError as exc:
+            # Someone else added the same user after the check above.
+            await self.db.rollback()
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="User is already a member of this project",
+            ) from exc
         await self.db.refresh(db_member)
 
         # Fetch user info from Zitadel so the response includes name/email
@@ -1033,7 +1059,7 @@ class ProjectService:
         user: CurrentUser,
     ) -> MemberResponse:
         """Update a member's role."""
-        project = await self._get_project(project_id)
+        project = await self._get_project(project_id, for_member_change=True)
         require_user_managed_project(project)
         user_role = self._get_user_role(project, user)
 
@@ -1100,7 +1126,7 @@ class ProjectService:
 
     async def remove_member(self, project_id: UUID, member_user_id: str, user: CurrentUser) -> None:
         """Remove a member from a project."""
-        project = await self._get_project(project_id)
+        project = await self._get_project(project_id, for_member_change=True)
         require_user_managed_project(project)
         user_role = self._get_user_role(project, user)
 
@@ -1168,7 +1194,7 @@ class ProjectService:
         Raises:
             HTTPException: If validation fails or user lacks permission
         """
-        project = await self._get_project(project_id)
+        project = await self._get_project(project_id, for_member_change=True)
         require_user_managed_project(project)
 
         # Only the current owner or a superadmin can transfer ownership
@@ -1255,13 +1281,20 @@ class ProjectService:
 
     # Helper methods
 
-    async def _get_project(self, project_id: UUID) -> Project:
-        """Get a project by ID or raise 404."""
-        result = await self.db.execute(
+    async def _get_project(self, project_id: UUID, *, for_member_change: bool = False) -> Project:
+        """Get a project by ID or raise 404.
+
+        ``for_member_change`` holds the project row until the transaction ends,
+        so role changes, removals, and ownership transfers take turns.
+        """
+        query = (
             select(Project)
             .options(selectinload(Project.members), selectinload(Project.github_integration))
             .where(Project.id == project_id)
         )
+        if for_member_change:
+            query = query.with_for_update(key_share=True).execution_options(populate_existing=True)
+        result = await self.db.execute(query)
         project = result.scalar_one_or_none()
 
         if project is None:

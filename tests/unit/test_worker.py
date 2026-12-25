@@ -1402,13 +1402,13 @@ class TestRunBatchEntityEmbedTask:
 
         with patch("ontokit.services.embedding_service.EmbeddingService") as mock_cls:
             mock_svc = mock_cls.return_value
-            mock_svc.embed_single_entity = AsyncMock()
+            mock_svc.embed_entities = AsyncMock()
 
             result = await run_batch_entity_embed_task(mock_ctx, project_id, "main", iris)
 
         assert result["status"] == "completed"
         assert result["entity_count"] == 2
-        assert mock_svc.embed_single_entity.await_count == 2
+        mock_svc.embed_entities.assert_awaited_once_with(uuid.UUID(project_id), "main", iris)
 
     @pytest.mark.asyncio
     async def test_batch_embed_failure_reraises(
@@ -1417,7 +1417,7 @@ class TestRunBatchEntityEmbedTask:
         """Re-raises when batch embedding fails."""
         with patch("ontokit.services.embedding_service.EmbeddingService") as mock_cls:
             mock_svc = mock_cls.return_value
-            mock_svc.embed_single_entity = AsyncMock(side_effect=RuntimeError("batch err"))
+            mock_svc.embed_entities = AsyncMock(side_effect=RuntimeError("batch err"))
 
             with pytest.raises(RuntimeError, match="batch err"):
                 await run_batch_entity_embed_task(
