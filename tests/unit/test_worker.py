@@ -264,16 +264,18 @@ class TestRunOntologyIndexTask:
     """Tests for the run_ontology_index_task background function."""
 
     @pytest.mark.asyncio
-    async def test_project_not_found_raises(
+    async def test_deleted_project_ends_the_job_quietly(
         self, mock_ctx: dict[str, Any], project_id: str
     ) -> None:
-        """Raises ValueError when the project does not exist in the DB."""
+        """A project deleted while its job waited is no failure."""
         mock_result = Mock()
         mock_result.scalar_one_or_none.return_value = None
         mock_ctx["db"].execute.return_value = mock_result
+        mock_ctx["db"].scalar = AsyncMock(return_value=None)
 
-        with pytest.raises(ValueError, match="not found"):
-            await run_ontology_index_task(mock_ctx, project_id)
+        result = await run_ontology_index_task(mock_ctx, project_id)
+
+        assert result == {"status": "skipped", "reason": "The project was deleted"}
 
     @pytest.mark.asyncio
     async def test_project_no_source_file_raises(
