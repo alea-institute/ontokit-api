@@ -428,17 +428,21 @@ def _error_response(
 
 
 def _json_safe(value: object) -> object:
-    """Replace non-finite floats with their JSON5 spellings, recursively.
+    """Replace values ``JSONResponse`` cannot emit, recursively.
 
     Python's JSON parser accepts the bare tokens ``NaN``, ``Infinity`` and
-    ``-Infinity`` in request bodies, but ``JSONResponse`` refuses to emit them.
+    ``-Infinity`` and unpaired surrogate escapes such as ``\\ud800`` in request
+    bodies. Non-finite floats become their JSON5 spellings; an unpaired
+    surrogate, which UTF-8 cannot encode, becomes its literal escape text.
     """
+    if isinstance(value, str):
+        return value.encode("utf-8", "backslashreplace").decode("utf-8")
     if isinstance(value, float) and not math.isfinite(value):
         if math.isnan(value):
             return "NaN"
         return "Infinity" if value > 0 else "-Infinity"
     if isinstance(value, dict):
-        return {key: _json_safe(item) for key, item in value.items()}
+        return {_json_safe(key): _json_safe(item) for key, item in value.items()}
     if isinstance(value, list):
         return [_json_safe(item) for item in value]
     return value
@@ -448,11 +452,11 @@ def _json_safe(value: object) -> object:
 async def request_validation_handler(
     _request: Request, exc: RequestValidationError
 ) -> JSONResponse:
-    """FastAPI's default 422, made safe for non-finite inputs.
+    """FastAPI's default 422, made safe for inputs JSON cannot carry back.
 
-    The default handler echoes each offending ``input``; a ``NaN`` or
-    ``Infinity`` there made serialization raise, so the caller got a 500
-    instead of the 422 that names the bad field.
+    The default handler echoes each offending ``input``; a ``NaN``, an
+    ``Infinity``, or an unpaired surrogate there made serialization raise, so
+    the caller got a 500 instead of the 422 that names the bad field.
     """
     return JSONResponse(
         status_code=422,
