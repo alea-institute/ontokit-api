@@ -12,6 +12,16 @@ from ontokit.schemas.notification import NotificationListResponse, NotificationR
 
 logger = logging.getLogger(__name__)
 
+# Width of Notification.title.
+MAX_TITLE_LENGTH = 500
+
+
+def _fit_title(title: str) -> str:
+    """Shorten a title that wraps user text, such as a PR title, past the column width."""
+    if len(title) <= MAX_TITLE_LENGTH:
+        return title
+    return title[: MAX_TITLE_LENGTH - 1] + "…"
+
 
 class NotificationService:
     """Service for notification CRUD operations."""
@@ -35,7 +45,7 @@ class NotificationService:
         notification = Notification(
             user_id=user_id,
             type=notification_type,
-            title=title,
+            title=_fit_title(title),
             body=body,
             project_id=project_id,
             project_name=project_name,
