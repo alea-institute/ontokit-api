@@ -222,8 +222,8 @@ async def import_project(
     storage: Annotated[StorageService, Depends(get_storage)],
     user: RequiredUser,
     background_tasks: BackgroundTasks,
-    name: Annotated[str | None, Form()] = None,
-    description: Annotated[str | None, Form()] = None,
+    name: Annotated[str | None, Form(max_length=255)] = None,
+    description: Annotated[str | None, Form(max_length=5000)] = None,
 ) -> ProjectImportResponse:
     """
     Create a project by importing an ontology file.
