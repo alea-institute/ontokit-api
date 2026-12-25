@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import threading
 from collections.abc import AsyncIterator
 from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -12,15 +13,17 @@ import httpx
 import pytest
 import pytest_asyncio
 from fastapi import FastAPI
+from rdflib import Graph
 from sqlalchemy import delete
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from ontokit.api.dependencies import _graph_load_locks
 from ontokit.api.routes import projects, quality
-from ontokit.core.auth import CurrentUser, get_current_user_optional
+from ontokit.core.auth import CurrentUser, get_current_user, get_current_user_optional
 from ontokit.core.database import get_db
 from ontokit.git.bare_repository import BareGitRepositoryService
 from ontokit.models.project import Project, ProjectMember
+from ontokit.services.indexed_ontology import IndexedOntologyService
 from ontokit.services.ontology import OntologyService
 
 OWNER = CurrentUser(id="owner", name="Owner", email="owner@example.test")
@@ -95,6 +98,8 @@ async def api(real_db_session: AsyncSession, tmp_path: Path) -> AsyncIterator[Ap
     app.include_router(quality.router, prefix="/projects")
     app.dependency_overrides[get_db] = request_db
     app.dependency_overrides[projects.get_git] = lambda: git
+    app.dependency_overrides[projects.get_storage] = lambda: AsyncMock()
+    app.dependency_overrides[get_current_user] = lambda: OWNER
     app.dependency_overrides[get_current_user_optional] = lambda: OWNER
     client = httpx.AsyncClient(
         transport=httpx.ASGITransport(app=app, raise_app_exceptions=False), base_url="http://test"
@@ -159,3 +164,63 @@ async def test_unchanged_branch_is_parsed_once_for_simultaneous_readers(api: Api
         await asyncio.gather(api.root_children(), api.root_children(), api.references())
         await api.root_children()
     assert loads == 1
+
+
+@pytest.mark.asyncio
+async def test_a_save_never_takes_the_graph_from_a_reader(api: Api) -> None:
+    """A save reparses in a thread, so readers already under way still need a graph."""
+    loop = asyncio.get_running_loop()
+    reader_checked, reparsing = asyncio.Event(), asyncio.Event()
+    reader_done = threading.Event()
+    committed = False
+    use_index = IndexedOntologyService._should_use_index
+    commit_changes, parse = api.git.commit_changes, Graph.parse
+
+    async def pause_after_the_freshness_check(
+        self: IndexedOntologyService, project_id: UUID, branch: str
+    ) -> bool:
+        reader_checked.set()
+        await asyncio.wait_for(reparsing.wait(), timeout=10)
+        return await use_index(self, project_id, branch)
+
+    def commit(*args: object, **kwargs: object) -> object:
+        nonlocal committed
+        result = commit_changes(*args, **kwargs)  # type: ignore[arg-type]
+        committed = True
+        return result
+
+    def hold_the_reparse(self: Graph, *args: object, **kwargs: object) -> Graph:
+        nonlocal committed
+        if committed:
+            committed = False  # hold only the first parse after the commit
+            loop.call_soon_threadsafe(reparsing.set)
+            reader_done.wait(timeout=2)
+        return parse(self, *args, **kwargs)  # type: ignore[arg-type]
+
+    with (
+        patch.object(IndexedOntologyService, "_should_use_index", pause_after_the_freshness_check),
+        patch.object(api.git, "commit_changes", commit),
+        patch.object(Graph, "parse", hold_the_reparse),
+    ):
+        reading = asyncio.create_task(api.root_children())
+        await asyncio.wait_for(reader_checked.wait(), timeout=10)
+        saving = asyncio.create_task(
+            api.client.put(
+                f"/projects/{api.project_id}/source",
+                json={
+                    "content": HEADER + CHILD,
+                    "commit_message": "Add a class",
+                    "base_revision": api.git.get_repository(api.project_id).get_branch_commit_hash(
+                        "main"
+                    ),
+                },
+            )
+        )
+        try:
+            assert await reading in (0, 1)
+        finally:
+            reader_done.set()
+            saved = await saving
+
+    assert saved.status_code == 200, saved.text
+    assert await api.root_children() == 1
