@@ -1,6 +1,8 @@
 """Ontology linting service for checking ontology health."""
 
+import asyncio
 import contextlib
+import threading
 from collections import defaultdict
 from collections.abc import Set as AbstractSet
 from dataclasses import dataclass, field
@@ -280,6 +282,10 @@ class OntologyLinter:
         """
         Run all enabled lint rules on the ontology graph.
 
+        The rules are pure computation that can take minutes, so they run in a
+        thread. On the caller's event loop they would hold up every other worker
+        job and the job's own timeout.
+
         Args:
             graph: The RDF graph to lint
             project_id: The project ID (for context)
@@ -287,6 +293,15 @@ class OntologyLinter:
         Returns:
             List of lint results (issues found)
         """
+        stop = threading.Event()
+        try:
+            return await asyncio.to_thread(lambda: asyncio.run(self._run_rules(graph, stop)))
+        finally:
+            # A thread cannot be cancelled, so tell it to end after the current rule.
+            stop.set()
+
+    async def _run_rules(self, graph: Graph, stop: threading.Event) -> list[LintResult]:
+        """Run the enabled rules one after another until 'stop' is set."""
         issues: list[LintResult] = []
 
         # Pre-compute subjects once for all checkers
@@ -296,6 +311,8 @@ class OntologyLinter:
 
         # Run each enabled rule
         for rule_id in self.enabled_rules:
+            if stop.is_set():
+                break
             checker_name = f"_check_{rule_id.replace('-', '_')}"
             checker = getattr(self, checker_name, None)
             if checker:
