@@ -240,8 +240,8 @@ class TestClearEmbeddings:
         cfg = _make_config_row(last_full_embed_at=datetime.now(UTC))
         result = MagicMock()
         result.scalar_one_or_none.return_value = cfg
-        # First two are delete calls, third is select config
-        mock_db.execute.side_effect = [MagicMock(), MagicMock(), result]
+        # Fail active jobs, select config, delete embeddings, delete completed jobs
+        mock_db.execute.side_effect = [MagicMock(), result, MagicMock(), MagicMock()]
 
         await service.clear_embeddings(PROJECT_ID)
         # Verify commit was called
@@ -256,7 +256,7 @@ class TestClearEmbeddings:
         """Handles case where no config exists (just deletes embeddings/jobs)."""
         result = MagicMock()
         result.scalar_one_or_none.return_value = None
-        mock_db.execute.side_effect = [MagicMock(), MagicMock(), result]
+        mock_db.execute.side_effect = [MagicMock(), result, MagicMock(), MagicMock()]
 
         await service.clear_embeddings(PROJECT_ID)
         mock_db.commit.assert_awaited_once()
