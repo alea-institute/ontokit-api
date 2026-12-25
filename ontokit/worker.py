@@ -34,6 +34,7 @@ from ontokit.core.redis import get_redis_settings
 from ontokit.git.bare_repository import BareGitRepositoryService
 from ontokit.models.lint import LintIssue, LintRun, LintRunStatus
 from ontokit.models.lint_config import ProjectLintConfig
+from ontokit.models.ontology_index import IndexingStatus
 from ontokit.models.project import Project, get_git_ontology_path
 from ontokit.models.pull_request import GitHubIntegration
 from ontokit.services.ai_origin_service import AIOriginService
@@ -867,6 +868,19 @@ async def run_duplicate_detection_task(
 
         # Run duplicate detection via PostgreSQL trigram similarity
         from ontokit.services.duplicate_detection_service import find_duplicates_sql
+        from ontokit.services.ontology_index import OntologyIndexService
+
+        # Detection reads the index. Without one it would find nothing and report
+        # "no duplicates". An index that was ready once keeps its rows through a
+        # rebuild or a failed one, so it can still answer.
+        index_status = await OntologyIndexService(db).get_index_status(project_uuid, branch)
+        if index_status is None or index_status.indexed_at is None:
+            if index_status is None or index_status.status == IndexingStatus.FAILED.value:
+                await redis.enqueue_job("run_ontology_index_task", project_id, branch)
+            raise ValueError(
+                f"The index of branch {branch} is not ready yet; "
+                "run duplicate detection again once indexing finishes"
+            )
 
         detection_result = await find_duplicates_sql(db, project_uuid, branch, threshold)
 
