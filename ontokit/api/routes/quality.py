@@ -3,8 +3,7 @@
 import json
 import logging
 import uuid
-from typing import Annotated
-from urllib.parse import unquote
+from typing import Annotated, Literal
 from uuid import UUID
 
 import pydantic
@@ -14,7 +13,13 @@ from fastapi.responses import JSONResponse
 from sqlalchemy.ext.asyncio import AsyncSession
 from starlette.responses import Response
 
-from ontokit.api.dependencies import load_project_graph, resolve_branch, verify_project_access
+from ontokit.api.dependencies import (
+    branch_head,
+    load_project_graph,
+    resolve_branch,
+    verify_project_access,
+)
+from ontokit.api.utils.iri import iri_from_path
 from ontokit.api.utils.redis import get_arq_pool
 from ontokit.core.auth import OptionalUser, RequiredUser
 from ontokit.core.constants import QUALITY_JOB_STATUS_TTL_SECONDS, QUALITY_UPDATES_CHANNEL
@@ -25,6 +30,8 @@ from ontokit.schemas.quality import (
     CrossReferencesResponse,
     DuplicateDetectionResult,
     DuplicateDetectionTriggerResponse,
+    LatestConsistencyCheck,
+    LatestDuplicateDetection,
     QualityJobPendingResponse,
 )
 from ontokit.services.cross_reference_service import get_cross_references
@@ -41,6 +48,16 @@ def _get_redis() -> aioredis.Redis:
     if redis_pool is None:
         raise RuntimeError("Redis pool is not available")
     return redis_pool
+
+
+def _is_current(project_id: UUID, branch: str, checked_commit: str | None) -> bool | None:
+    """Tell whether a branch still points at the commit a check read."""
+    from ontokit.git.bare_repository import get_bare_git_service
+
+    git = get_bare_git_service()
+    if checked_commit is None or not git.repository_exists(project_id):
+        return None
+    return branch_head(git, project_id, branch) == checked_commit
 
 
 def _quality_job_status_response(job_status: bytes | str, job_id: str) -> JSONResponse:
@@ -65,6 +82,28 @@ def _quality_job_status_response(job_status: bytes | str, job_id: str) -> JSONRe
     )
 
 
+def _last_run_key(kind: str, project_id: UUID, branch: str) -> str:
+    return f"{kind}_last_run:{project_id}:{branch}"
+
+
+async def _unfinished_run(
+    redis: aioredis.Redis, kind: str, project_id: UUID, branch: str
+) -> Literal["running", "failed"] | None:
+    """Say how the branch's latest run stands, unless it stored a result or expired.
+
+    Read this before the result. The job stores its result and then deletes its status,
+    so a run that finishes between the two reads is never mistaken for no run at all.
+    """
+    job_id = await redis.get(_last_run_key(kind, project_id, branch))
+    if job_id is None:
+        return None
+    name = job_id.decode("utf-8") if isinstance(job_id, bytes) else job_id
+    job_status = await redis.get(f"{kind}_job_status:{project_id}:{name}")
+    if job_status is None:
+        return None
+    return "running" if job_status in (b"pending", "pending") else "failed"
+
+
 @router.get(
     "/{project_id}/entities/{iri:path}/references",
     response_model=CrossReferencesResponse,
@@ -78,7 +117,7 @@ async def get_entity_references(
 ) -> CrossReferencesResponse:
     """Get all cross-references to a specific entity."""
     await verify_project_access(project_id, db, user)
-    decoded_iri = unquote(iri)
+    decoded_iri = iri_from_path(iri)
     graph, _ = await load_project_graph(project_id, branch, db)
     return get_cross_references(graph, decoded_iri)
 
@@ -103,6 +142,11 @@ async def trigger_consistency_check(
     redis = _get_redis()
     status_key = f"quality_job_status:{project_id}:{job_id}"
     await redis.set(status_key, "pending", ex=QUALITY_JOB_STATUS_TTL_SECONDS)
+    await redis.set(
+        _last_run_key("quality", project_id, resolved_branch),
+        job_id,
+        ex=QUALITY_JOB_STATUS_TTL_SECONDS,
+    )
 
     try:
         pool = await get_arq_pool()
@@ -174,25 +218,35 @@ async def get_quality_job_result(
 
 @router.get(
     "/{project_id}/quality/issues",
-    response_model=ConsistencyCheckResult,
+    response_model=LatestConsistencyCheck,
 )
 async def get_consistency_issues(
     project_id: UUID,
     db: Annotated[AsyncSession, Depends(get_db)],
     user: OptionalUser,
     branch: str | None = Query(default=None, description="Branch name"),
-) -> ConsistencyCheckResult:
-    """Get cached consistency check results."""
+) -> LatestConsistencyCheck:
+    """Get the branch's latest consistency check.
+
+    ``checked_at`` is null, with no issues, when no finished check is stored for the branch.
+    ``last_run`` tells a branch that was never checked from one whose check is running or failed.
+    """
     await verify_project_access(project_id, db, user)
 
     # Resolve the branch so cache keys match what trigger_consistency_check stored
     resolved_branch = await resolve_branch(project_id, branch)
 
     redis = _get_redis()
+    unfinished = await _unfinished_run(redis, "quality", project_id, resolved_branch)
     cached = await redis.get(f"quality:{project_id}:{resolved_branch}")
     if cached is not None:
         try:
-            return ConsistencyCheckResult.model_validate_json(cached)
+            result = ConsistencyCheckResult.model_validate_json(cached)
+            return LatestConsistencyCheck(
+                **result.model_dump(),
+                is_current=_is_current(project_id, resolved_branch, result.commit_hash),
+                last_run=unfinished or "finished",
+            )
         except pydantic.ValidationError as e:
             logger.error("Corrupt cached consistency result: %s", e)
             raise HTTPException(
@@ -200,15 +254,14 @@ async def get_consistency_issues(
                 detail="Cached result is corrupt",
             ) from e
 
-    # No cached result — return empty
-    from datetime import UTC, datetime
-
-    return ConsistencyCheckResult(
+    # An empty list with a time would read as a clean result.
+    return LatestConsistencyCheck(
         project_id=str(project_id),
         branch=resolved_branch,
         issues=[],
-        checked_at=datetime.now(UTC).isoformat(),
+        checked_at=None,
         duration_ms=0,
+        last_run=unfinished or "none",
     )
 
 
@@ -233,6 +286,11 @@ async def detect_duplicates(
     redis = _get_redis()
     status_key = f"duplicates_job_status:{project_id}:{job_id}"
     await redis.set(status_key, "pending", ex=QUALITY_JOB_STATUS_TTL_SECONDS)
+    await redis.set(
+        _last_run_key("duplicates", project_id, resolved_branch),
+        job_id,
+        ex=QUALITY_JOB_STATUS_TTL_SECONDS,
+    )
 
     try:
         pool = await get_arq_pool()
@@ -305,23 +363,33 @@ async def get_duplicate_job_result(
 
 @router.get(
     "/{project_id}/quality/duplicates/latest",
-    response_model=DuplicateDetectionResult,
+    response_model=LatestDuplicateDetection,
 )
 async def get_latest_duplicates(
     project_id: UUID,
     db: Annotated[AsyncSession, Depends(get_db)],
     user: OptionalUser,
     branch: str | None = Query(default=None, description="Branch name"),
-) -> DuplicateDetectionResult:
-    """Get cached duplicate detection results."""
+) -> LatestDuplicateDetection:
+    """Get the branch's latest duplicate detection run.
+
+    ``checked_at`` is null, with no clusters, when no finished run is stored for the branch.
+    ``last_run`` tells a branch that was never checked from one whose run is going on or failed.
+    """
     await verify_project_access(project_id, db, user)
     resolved_branch = await resolve_branch(project_id, branch)
 
     redis = _get_redis()
+    unfinished = await _unfinished_run(redis, "duplicates", project_id, resolved_branch)
     cached = await redis.get(f"duplicates:{project_id}:{resolved_branch}")
     if cached is not None:
         try:
-            return DuplicateDetectionResult.model_validate_json(cached)
+            result = DuplicateDetectionResult.model_validate_json(cached)
+            return LatestDuplicateDetection(
+                **result.model_dump(),
+                is_current=_is_current(project_id, resolved_branch, result.commit_hash),
+                last_run=unfinished or "finished",
+            )
         except pydantic.ValidationError as e:
             logger.error("Corrupt cached duplicates result: %s", e)
             raise HTTPException(
@@ -329,12 +397,11 @@ async def get_latest_duplicates(
                 detail="Cached result is corrupt",
             ) from e
 
-    from datetime import UTC, datetime
-
-    return DuplicateDetectionResult(
+    return LatestDuplicateDetection(
         clusters=[],
         threshold=0.85,
-        checked_at=datetime.now(UTC).isoformat(),
+        checked_at=None,
+        last_run=unfinished or "none",
     )
 
 

@@ -634,6 +634,7 @@ class TestCreateReviewNotification:
         mock_db.execute.side_effect = [
             _project_result(project),
             _pr_result(pr),
+            MagicMock(),  # branch lock
         ]
         mock_db.refresh.side_effect = _populate
 

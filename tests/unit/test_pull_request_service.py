@@ -1131,7 +1131,8 @@ class TestCreateReview:
             project_result.scalar_one_or_none.return_value = project
             pr_result = MagicMock()
             pr_result.scalar_one_or_none.return_value = pr
-            mock_db.execute.side_effect = [project_result, pr_result]
+            branch_lock = MagicMock()
+            mock_db.execute.side_effect = [project_result, pr_result, branch_lock]
             await service.create_review(
                 PROJECT_ID, 1, ReviewCreate(status=review_status, body="Objection"), user
             )
@@ -1494,7 +1495,8 @@ class TestCreateComment:
         project_result.scalar_one_or_none.return_value = project
         pr_result = MagicMock()
         pr_result.scalar_one_or_none.return_value = pr
-        mock_db.execute.side_effect = [project_result, pr_result]
+        branch_lock = MagicMock()
+        mock_db.execute.side_effect = [project_result, pr_result, branch_lock]
         halt = AsyncMock()
         service._halt_linked_suggestion_auto_accept = halt  # type: ignore[attr-defined,method-assign]
 

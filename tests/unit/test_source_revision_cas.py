@@ -106,6 +106,9 @@ class GitBackedOntology:
         self.graphs[(project_id, branch)] = graph
         return graph
 
+    def cache_graph(self, project_id: UUID, branch: str, graph: Graph, _revision: str) -> None:
+        self.graphs[(project_id, branch)] = graph
+
     async def _get_graph(self, project_id: UUID, branch: str) -> Graph:
         return self.graphs[(project_id, branch)]
 
@@ -682,6 +685,7 @@ async def test_source_save_serializes_with_normalization_writer(tmp_path: Path) 
         source_file_path="ontology.ttl",
         git_ontology_path=None,
         github_integration=None,
+        git_file_path=None,
     )
     storage = InterleavingStorage()
     source_db = _db_session()

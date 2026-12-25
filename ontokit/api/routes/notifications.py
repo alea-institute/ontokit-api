@@ -6,6 +6,7 @@ from uuid import UUID
 from fastapi import APIRouter, Depends, HTTPException, Query, status
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from ontokit.api.utils.numbers import MAX_INT64
 from ontokit.core.auth import RequiredUser
 from ontokit.core.database import get_db
 from ontokit.schemas.notification import NotificationListResponse
@@ -24,9 +25,16 @@ async def list_notifications(
     service: Annotated[NotificationService, Depends(get_service)],
     user: RequiredUser,
     unread_only: bool = Query(default=False),
+    skip: int = Query(default=0, ge=0, le=MAX_INT64),
+    limit: int = Query(default=100, ge=1, le=100),
 ) -> NotificationListResponse:
-    """List notifications for the current user."""
-    return await service.list_notifications(user.id, unread_only=unread_only)
+    """List one page of the current user's notifications, newest first.
+
+    `total` counts every match, so a client can page until it holds that many.
+    """
+    return await service.list_notifications(
+        user.id, unread_only=unread_only, skip=skip, limit=limit
+    )
 
 
 @router.post("/{notification_id}/read", status_code=status.HTTP_204_NO_CONTENT)

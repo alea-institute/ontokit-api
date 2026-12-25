@@ -679,18 +679,23 @@ async def check_all_projects_normalization(ctx: dict[str, Any]) -> dict[str, Any
     try:
         # Get all projects with ontology files
         result = await db.execute(select(Project).where(Project.source_file_path.isnot(None)))
-        projects = result.scalars().all()
+        # A rollback expires every loaded project, so keep the ids apart.
+        projects = [(project.id, project) for project in result.scalars().all()]
 
         storage = get_storage_service()
         norm_service = NormalizationService(db, storage)
 
         projects_needing_normalization = []
 
-        for project in projects:
+        for project_id, project in projects:
             try:
+                # The check only reads. A clean transaction for each project keeps one
+                # database error, which the check may have swallowed, from failing the rest.
+                await db.rollback()
+                await db.refresh(project)
                 status = await norm_service.check_normalization_status(project)
                 if status["needs_normalization"]:
-                    projects_needing_normalization.append(str(project.id))
+                    projects_needing_normalization.append(str(project_id))
 
                     # Publish status update
                     await redis.publish(
@@ -698,13 +703,13 @@ async def check_all_projects_normalization(ctx: dict[str, Any]) -> dict[str, Any
                         json.dumps(
                             {
                                 "type": "normalization_status",
-                                "project_id": str(project.id),
+                                "project_id": str(project_id),
                                 "needs_normalization": True,
                             }
                         ),
                     )
             except Exception as e:
-                logger.warning(f"Failed to check normalization for project {project.id}: {e}")
+                logger.warning(f"Failed to check normalization for project {project_id}: {e}")
 
         logger.info(
             f"Normalization check complete: {len(projects_needing_normalization)} of "
@@ -818,7 +823,11 @@ async def run_consistency_check_task(
         git_service = BareGitRepositoryService()
         filename = get_git_ontology_path(project)
 
+        checked_commit = None
         if git_service.repository_exists(project_uuid):
+            # Read before the content: if the branch moves in between, the result names
+            # the older commit and reads as outdated, never as current.
+            checked_commit = git_service.get_repository(project_uuid).get_branch_commit_hash(branch)
             content_bytes = git_service.get_file_from_branch(project_uuid, branch, filename)
             content_str = content_bytes.decode("utf-8")
         elif project.source_file_path:
@@ -852,13 +861,16 @@ async def run_consistency_check_task(
                 raise
 
         # Cache result in Redis and clear the pending status key
+        check_result.commit_hash = checked_commit
         result_json = check_result.model_dump_json()
         cache_key = f"quality:{project_id}:{branch}"
         if job_id:
             job_key = f"quality_job:{project_id}:{job_id}"
             await redis.set(job_key, result_json, ex=600)
-            await redis.delete(f"quality_job_status:{project_id}:{job_id}")
+        # Before the status goes, so that a reader always finds one of the two.
         await redis.set(cache_key, result_json, ex=600)
+        if job_id:
+            await redis.delete(f"quality_job_status:{project_id}:{job_id}")
 
         logger.info(
             "Consistency check completed for project %s branch %s: %d issues",
@@ -969,13 +981,16 @@ async def run_duplicate_detection_task(
         detection_result = await find_duplicates_sql(db, project_uuid, branch, threshold)
 
         # Cache result in Redis and clear the pending status key
+        detection_result.commit_hash = index_status.commit_hash
         result_json = detection_result.model_dump_json()
         cache_key = f"duplicates:{project_id}:{branch}"
         if job_id:
             job_key = f"duplicates_job:{project_id}:{job_id}"
             await redis.set(job_key, result_json, ex=600)
-            await redis.delete(f"duplicates_job_status:{project_id}:{job_id}")
+        # Before the status goes, so that a reader always finds one of the two.
         await redis.set(cache_key, result_json, ex=600)
+        if job_id:
+            await redis.delete(f"duplicates_job_status:{project_id}:{job_id}")
 
         logger.info(
             "Duplicate detection completed for project %s branch %s: %d clusters",
@@ -1293,6 +1308,15 @@ async def sync_github_integration(
         )
     else:
         logger.info("GitHub sync for project %s branch %s: %s", project_id, branch, sync_result)
+
+    from ontokit.services.suggestion_service import SuggestionService
+
+    try:
+        # Also when nothing moved: the merge's webhook may have arrived after its commits.
+        await SuggestionService(db, git_service).finish_landed_suggestions(project_id, branch)
+    except Exception:
+        logger.exception("Failed to resolve suggestions merged on GitHub for %s", project_id)
+        await db.rollback()
     return GITHUB_SYNC_SYNCED
 
 
@@ -1527,7 +1551,11 @@ async def run_remote_check_task(
             return {"status": "failed", "error": "Remote sync not configured"}
 
         # Get project
-        project_result = await db.execute(select(Project).where(Project.id == project_uuid))
+        project_result = await db.execute(
+            select(Project)
+            .options(selectinload(Project.github_integration))
+            .where(Project.id == project_uuid)
+        )
         project = project_result.scalar_one_or_none()
 
         if not project:
@@ -1574,10 +1602,21 @@ async def run_remote_check_task(
             ref=config.branch,
         )
 
-        # Load current project ontology content for comparison
+        # Compare with git, which holds every edit and merge. The stored copy
+        # dates from the import and counts only without a repository.
         storage = get_storage_service()
+        git_service = BareGitRepositoryService()
         current_content: bytes | None = None
-        if project.source_file_path:
+        if git_service.repository_exists(project_uuid):
+            try:
+                current_content = git_service.get_file_from_branch(
+                    project_uuid,
+                    git_service.get_default_branch(project_uuid),
+                    get_git_ontology_path(project),
+                )
+            except Exception:
+                logger.warning(f"Could not read current ontology for project {project_id}")
+        elif project.source_file_path:
             try:
                 # Strip bucket prefix if present
                 parts = project.source_file_path.split("/", 1)
@@ -1772,6 +1811,8 @@ async def startup(ctx: dict[str, Any]) -> None:
     # Store in context
     ctx["engine"] = engine
     ctx["session_factory"] = session_factory
+
+    get_ontology_service().keeps_graphs = False
 
     # PR Party ready notifications (U9, R22). The sweep's brewing timeout and the
     # brief worker both fire the intake hook seam from *this* process, so the

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock, patch
 from uuid import UUID, uuid4
 
@@ -12,6 +13,7 @@ from sqlalchemy import delete, func, select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from ontokit.core.auth import CurrentUser
+from ontokit.git.bare_repository import BareGitRepositoryService
 from ontokit.models.project import Project, ProjectMember
 from ontokit.models.pull_request import GitHubIntegration, PRStatus, PullRequest
 from ontokit.models.suggestion_session import SuggestionSession
@@ -310,7 +312,7 @@ async def test_expected_pr_conflict_preserves_shared_session_state(
 
 @pytest.mark.asyncio
 async def test_application_reopen_rejects_open_successor_before_github(
-    real_db_session: AsyncSession,
+    real_db_session: AsyncSession, tmp_path: Path
 ) -> None:
     """A closed predecessor cannot reopen over its open branch successor."""
     project_id = uuid4()
@@ -339,7 +341,10 @@ async def test_application_reopen_rejects_open_successor_before_github(
 
     github = MagicMock()
     github.reopen_pull_request = AsyncMock()
-    service = PullRequestService(real_db_session, github_service=github)
+    git = BareGitRepositoryService(str(tmp_path))
+    git.initialize_repository(project_id, b"# start\n", "ontology.ttl")
+    git.create_branch(project_id, "feature", "main")
+    service = PullRequestService(real_db_session, git, github_service=github)
     try:
         with pytest.raises(HTTPException) as error:
             await service.reopen_pull_request(
@@ -348,6 +353,7 @@ async def test_application_reopen_rejects_open_successor_before_github(
                 CurrentUser(id="owner", name="Owner"),
             )
         assert error.value.status_code == 409
+        assert "Another open pull request already exists" in error.value.detail
         github.reopen_pull_request.assert_not_awaited()
         await real_db_session.refresh(predecessor)
         assert predecessor.status == PRStatus.CLOSED.value

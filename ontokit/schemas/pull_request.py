@@ -313,6 +313,7 @@ class PRSettingsUpdate(BaseModel):
     pr_approval_required: int = Field(
         ...,
         ge=0,
+        le=2**31 - 1,  # The column's limit.
         description="Minimum approvals required before merge (0 = no approval needed)",
     )
 
@@ -435,8 +436,8 @@ class ProjectCreateFromGitHub(BaseModel):
     turtle_file_path: str | None = Field(default=None, max_length=500)
     is_public: bool = False
     name: str | None = Field(default=None, max_length=255)
-    description: str | None = None
-    default_branch: str | None = None
+    description: str | None = Field(default=None, max_length=5000)
+    default_branch: str | None = Field(default=None, max_length=255)
 
 
 class GitHubRepoFileInfo(BaseModel):

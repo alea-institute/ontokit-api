@@ -35,7 +35,7 @@ class TestProjectsDIFactories:
         from ontokit.services.indexed_ontology import IndexedOntologyService
 
         mock_db = AsyncMock()
-        result = get_indexed_ontology(mock_db)
+        result = get_indexed_ontology(mock_db, MagicMock())
         assert isinstance(result, IndexedOntologyService)
 
 
