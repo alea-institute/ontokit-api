@@ -14,7 +14,12 @@ from fastapi.responses import JSONResponse
 from sqlalchemy.ext.asyncio import AsyncSession
 from starlette.responses import Response
 
-from ontokit.api.dependencies import load_project_graph, resolve_branch, verify_project_access
+from ontokit.api.dependencies import (
+    branch_head,
+    load_project_graph,
+    resolve_branch,
+    verify_project_access,
+)
 from ontokit.api.utils.redis import get_arq_pool
 from ontokit.core.auth import OptionalUser, RequiredUser
 from ontokit.core.constants import QUALITY_JOB_STATUS_TTL_SECONDS, QUALITY_UPDATES_CHANNEL
@@ -41,6 +46,16 @@ def _get_redis() -> aioredis.Redis:
     if redis_pool is None:
         raise RuntimeError("Redis pool is not available")
     return redis_pool
+
+
+def _is_current(project_id: UUID, branch: str, checked_commit: str | None) -> bool | None:
+    """Tell whether a branch still points at the commit a check read."""
+    from ontokit.git.bare_repository import get_bare_git_service
+
+    git = get_bare_git_service()
+    if checked_commit is None or not git.repository_exists(project_id):
+        return None
+    return branch_head(git, project_id, branch) == checked_commit
 
 
 def _quality_job_status_response(job_status: bytes | str, job_id: str) -> JSONResponse:
@@ -195,7 +210,9 @@ async def get_consistency_issues(
     cached = await redis.get(f"quality:{project_id}:{resolved_branch}")
     if cached is not None:
         try:
-            return ConsistencyCheckResult.model_validate_json(cached)
+            result = ConsistencyCheckResult.model_validate_json(cached)
+            result.is_current = _is_current(project_id, resolved_branch, result.commit_hash)
+            return result
         except pydantic.ValidationError as e:
             logger.error("Corrupt cached consistency result: %s", e)
             raise HTTPException(
@@ -325,7 +342,9 @@ async def get_latest_duplicates(
     cached = await redis.get(f"duplicates:{project_id}:{resolved_branch}")
     if cached is not None:
         try:
-            return DuplicateDetectionResult.model_validate_json(cached)
+            result = DuplicateDetectionResult.model_validate_json(cached)
+            result.is_current = _is_current(project_id, resolved_branch, result.commit_hash)
+            return result
         except pydantic.ValidationError as e:
             logger.error("Corrupt cached duplicates result: %s", e)
             raise HTTPException(
