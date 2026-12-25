@@ -409,3 +409,32 @@ async def test_approval_never_reopens_a_suggestion_rejected_meanwhile(
     assert refused.value.status_code == 400
     assert await case.state() == ("rejected", "merged")
     assert case.ontology() == BASE
+
+
+@pytest.mark.asyncio
+async def test_approval_closes_what_another_approval_reopened(case: Case) -> None:
+    """One approval reopens the pull request just before the sync brings the work in."""
+    await case.webhook(case.merge_on_github())
+    with patch.object(SuggestionService, "finish_landed_suggestions", AsyncMock()):
+        await case.sync()
+    look = SuggestionService._reopen_unlanded_merge
+    sessions = async_sessionmaker(case.db.bind, expire_on_commit=False)
+
+    async def reopened_by_another(
+        service: SuggestionService, session: SuggestionSession, pr: PullRequest
+    ) -> bool:
+        reopened = await look(service, session, pr)
+        async with sessions() as other:
+            await other.execute(
+                update(PullRequest)
+                .where(PullRequest.id == pr.id)
+                .values(status="open", merged_at=None, merged_by=None, merge_commit_hash=None)
+            )
+            await other.commit()
+        return reopened
+
+    with patch.object(SuggestionService, "_reopen_unlanded_merge", reopened_by_another):
+        await case.approve()
+
+    assert await case.state() == ("merged", "merged")
+    assert await case.outcomes() == [("accepted", "owner")]

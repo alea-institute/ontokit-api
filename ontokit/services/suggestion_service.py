@@ -1945,6 +1945,7 @@ class SuggestionService:
         # here without attempting a second external/local merge.
         pr_already_merged = False
         merge_commit_hash: str | None = None
+        linked_pr: PullRequest | None = None
         if session.pr_id is not None:
             pr_result = await self.db.execute(
                 select(PullRequest).where(PullRequest.id == session.pr_id)
@@ -2003,8 +2004,15 @@ class SuggestionService:
         # The sync, GitHub's webhook, or another approval may record the same merge now.
         async with branch_write_lock(self.db, project_id, session.branch):
             await self.db.refresh(session)
-            if pr_already_merged:
+            if pr_already_merged and linked_pr is not None:
                 self._require_awaiting_decision(session, "approve")
+                await self.db.refresh(linked_pr)
+                if linked_pr.status == PRStatus.OPEN.value:
+                    # Another approval reopened it just before the work arrived.
+                    linked_pr.status = PRStatus.MERGED.value
+                    linked_pr.merged_at = datetime.now(UTC)
+                    linked_pr.merged_by = user.id
+                    linked_pr.merge_commit_hash = merge_commit_hash
             if session.status != SuggestionSessionStatus.MERGED.value:
                 await self._mark_merged(project, session, user, decided_by)
             await self.db.commit()
