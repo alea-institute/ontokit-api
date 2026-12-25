@@ -2,25 +2,30 @@
 
 The Redis counter covers queued plus running per-entity jobs for one project. Reservation is
 atomic, rejected reservations are rolled back, enqueue failures release unqueued slots, and each
-worker releases its slot in ``finally``. ``mode=batch`` is preserved in every payload as the U7
-provider-batch seam; until that adapter lands, execution uses the existing standard service path.
+worker releases its slot in ``finally``, on failure as well as success. ``mode=batch`` is
+preserved in every payload as the U7 provider-batch seam; until that adapter lands, execution
+uses the existing standard service path.
 """
 
 from __future__ import annotations
 
+import asyncio
 import logging
+from collections import Counter
 from dataclasses import dataclass
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from typing import Any, cast
 from uuid import UUID
 
 import pygit2
 from rdflib import Graph, Literal, URIRef
 from rdflib.namespace import RDFS, SKOS
-from sqlalchemy import select
+from sqlalchemy import and_, func, or_, select, update
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
+from ontokit.core.config import settings
 from ontokit.git import GitRepositoryService, get_git_service
 from ontokit.models.llm_config import ProjectLLMConfig
 from ontokit.models.project import Project, get_git_ontology_path
@@ -34,19 +39,36 @@ from ontokit.services.llm import check_llm_access, consume_rate_limit_units
 from ontokit.services.ontology import rdf_format_for_filename
 from ontokit.services.translation_annotations import read_annotation, translation_record_digest
 from ontokit.services.translation_backfill import BackfillLiteral, select_backfill_literals
-from ontokit.services.translation_service import TranslationService
+from ontokit.services.translation_service import TranslationErrorCode, TranslationService
 
 logger = logging.getLogger(__name__)
 
 AUTO_PREDICATES = frozenset((RDFS.label, SKOS.prefLabel, SKOS.altLabel))
 SCOPED_PREDICATES = {SKOS.definition: "translate_definitions", SKOS.example: "translate_examples"}
 MAX_PENDING_TRANSLATIONS_PER_PROJECT = 100
+# Outlives every ARQ job: a queued payload expires after a day. Each accepted
+# reservation renews it, so it only fires on a counter with no job left behind it.
+PENDING_COUNTER_TTL_SECONDS = 25 * 60 * 60
 # Five default ARQ attempts can each consume the worker's five-minute timeout.
 # Keep the release receipt beyond that retry window, but below the worker's
 # one-hour result retention so a later legitimate reuse of the deterministic
 # job ID starts after its old exactly-once receipt has expired.
 RELEASE_RECEIPT_TTL_SECONDS = 45 * 60
 TRANSLATION_ENTITY_MAX_TRIES = 5
+
+ACTIVE_BACKFILL_STATUSES = ("pending", "running")
+# Slack past the timeout before an active row is presumed dead: the worker's own
+# cleanup should have run by then, so only a lost worker remains.
+STALE_BACKFILL_GRACE = timedelta(minutes=15)
+# These refuse every later literal too, so the backfill stops at the first one.
+_TERMINAL_BACKFILL_ERRORS = {
+    TranslationErrorCode.budget_exhausted: "the project's LLM budget is exhausted",
+    TranslationErrorCode.metering_error: "no price is available for the configured model",
+    TranslationErrorCode.configuration_error: "the translation configuration is invalid",
+}
+# A failed provider call still counts against the budget, so a dead provider or a
+# revoked key must not be retried once per literal.
+MAX_CONSECUTIVE_BACKFILL_FAILURES = 5
 
 
 @dataclass(frozen=True, slots=True)
@@ -172,12 +194,16 @@ async def enqueue_translation_tasks(
     pending = int(await redis.incrby(_pending_key(project_id), reserved))
     if pending > MAX_PENDING_TRANSLATIONS_PER_PROJECT:
         await redis.decrby(_pending_key(project_id), reserved)
+        # Never renew here: a counter stuck at the cap has to age out. NX still
+        # gives one to a counter written before the expiry existed.
+        await redis.expire(_pending_key(project_id), PENDING_COUNTER_TTL_SECONDS, nx=True)
         raise TranslationEnqueueError("project translation fan-out cap reached")
     job_ids: list[str] = []
     newly_queued_job_ids: list[str] = []
     newly_queued = 0
     owned_slots = reserved
     try:
+        await redis.expire(_pending_key(project_id), PENDING_COUNTER_TTL_SECONDS)
         for task in tasks:
             requested_job_id = translation_entity_job_id(
                 project_id, branch, task, commit_hash=commit_hash
@@ -339,7 +365,6 @@ async def run_translation_entity_job(
 ) -> dict[str, Any]:
     db: AsyncSession = ctx["db"]
     project_uuid = UUID(project_id)
-    completed = False
     try:
         config = await db.scalar(
             select(ProjectTranslationConfig).where(
@@ -385,11 +410,24 @@ async def run_translation_entity_job(
             results=results,
             model_version=config.primary_model or "unknown",
         )
-        completed = True
-        return {"mode": mode, "commit_hash": outcome.commit.hash if outcome.commit else None}
+        failed = {
+            language: str(result.error_code)
+            for language, result in results.items()
+            if not result.succeeded
+        }
+        if failed:
+            logger.warning("Translation failed for project %s: %s", project_id, failed)
+        return {
+            "mode": mode,
+            "commit_hash": outcome.commit.hash if outcome.commit else None,
+            "failed": failed,
+        }
     finally:
-        attempt = int(ctx.get("job_try", TRANSLATION_ENTITY_MAX_TRIES))
-        if release_slot and (completed or attempt >= TRANSLATION_ENTITY_MAX_TRIES):
+        # ARQ ends a job on its first exception or timeout; it reruns only a job
+        # that a worker shutdown cancelled. Holding the slot for a later attempt
+        # would leak it. A rerun counts as one job too few, and the receipt keeps
+        # it from releasing twice.
+        if release_slot:
             arq_job_id = str(ctx.get("job_id", ""))
             release_key = f"translation:released:{project_uuid}:{arq_job_id}"
             if arq_job_id:
@@ -403,14 +441,63 @@ async def run_translation_entity_job(
                     await ctx["redis"].decrby(_pending_key(project_uuid), 1)
 
 
+class TranslationBackfillStopped(RuntimeError):
+    """The backfill cannot make further progress; the message is shown to the user."""
+
+
+def _backfill_timeout_message() -> str:
+    return (
+        "Translation backfill was cancelled or exceeded TRANSLATION_BACKFILL_TIMEOUT_SECONDS "
+        f"({settings.translation_backfill_timeout_seconds}s); launch it again to continue"
+    )
+
+
+def _stale_backfill_cutoff() -> datetime:
+    return (
+        datetime.now(UTC)
+        - timedelta(seconds=settings.translation_backfill_timeout_seconds)
+        - STALE_BACKFILL_GRACE
+    )
+
+
+def backfill_status(job: TranslationJob) -> tuple[str, str | None]:
+    """Return a job's status and error, reporting an active row no worker owns as failed."""
+    if job.status in ACTIVE_BACKFILL_STATUSES:
+        since = job.started_at if job.status == "running" else job.created_at
+        if since is not None and since < _stale_backfill_cutoff():
+            return "failed", _backfill_timeout_message()
+    return job.status, job.error_message
+
+
+async def fail_stale_backfill_jobs(db: AsyncSession, project_id: UUID) -> None:
+    """Free the project's one active-backfill slot from a job whose worker died.
+
+    The caller owns the transaction.
+    """
+    cutoff = _stale_backfill_cutoff()
+    await db.execute(
+        update(TranslationJob)
+        .where(
+            TranslationJob.project_id == project_id,
+            or_(
+                and_(TranslationJob.status == "running", TranslationJob.started_at < cutoff),
+                and_(TranslationJob.status == "pending", TranslationJob.created_at < cutoff),
+            ),
+        )
+        .values(status="failed", error_message=_backfill_timeout_message(), completed_at=func.now())
+        .execution_options(synchronize_session=False)
+    )
+
+
 async def _run_backfill_literal(
     ctx: dict[str, Any],
     project_id: str,
     branch: str,
     actor_id: str,
     literal: BackfillLiteral,
-) -> None:
-    await run_translation_entity_job(
+) -> str | None:
+    """Translate one literal; return the error code when the provider stage failed."""
+    result = await run_translation_entity_job(
         ctx,
         project_id,
         branch,
@@ -423,6 +510,8 @@ async def _run_backfill_literal(
         "batch",
         release_slot=False,
     )
+    failed: dict[str, str] = result["failed"]
+    return next(iter(failed.values()), None)
 
 
 async def run_translation_backfill_job(
@@ -437,8 +526,9 @@ async def run_translation_backfill_job(
     """Run a durable backfill serially, committing progress after each literal.
 
     Each literal reuses entity translation execution and the gated translation commit path.
-    A failed job keeps completed progress; a relaunch reselects branch gaps so hash-covered
-    work is skipped.
+    Only literals that reached that commit path count as completed; a job with any failed
+    literal ends as failed. A failed job keeps completed progress; a relaunch reselects
+    branch gaps so hash-covered work is skipped.
     """
     db: AsyncSession = ctx["db"]
     project_uuid, job_uuid = UUID(project_id), UUID(job_id)
@@ -449,7 +539,17 @@ async def run_translation_backfill_job(
         return {"job_id": job_id, "completed": job.completed_literals}
     first_attempt = job.started_at is None
     job.status = "running"
-    job.started_at = job.started_at or datetime.now(UTC)
+    job.error_message = None
+    job.completed_at = None
+    # The timeout and the stale cutoff both count from this attempt's start.
+    job.started_at = datetime.now(UTC)
+    try:
+        await db.commit()
+    except IntegrityError:
+        # Failed by a shutdown or as stale, then superseded before ARQ reran it.
+        await db.rollback()
+        logger.warning("Translation backfill %s superseded by a newer job", job_id)
+        return {"job_id": job_id, "status": "skipped"}
     try:
         git = get_git_service()
         literals = await select_backfill_literals(
@@ -464,33 +564,70 @@ async def run_translation_backfill_job(
         if first_attempt:
             job.total_literals = len(literals)
         await db.commit()
+        failures: Counter[str] = Counter()
+        consecutive = 0
         for literal in literals:
-            await task_runner(ctx, project_id, branch, actor_id, literal)
-            job.completed_literals = min(job.total_literals, (job.completed_literals or 0) + 1)
+            error_code = await task_runner(ctx, project_id, branch, actor_id, literal)
+            if error_code is None:
+                consecutive = 0
+                job.completed_literals = min(job.total_literals, (job.completed_literals or 0) + 1)
+                await db.commit()
+                continue
+            if error_code in _TERMINAL_BACKFILL_ERRORS:
+                raise TranslationBackfillStopped(
+                    f"Backfill stopped: {_TERMINAL_BACKFILL_ERRORS[error_code]}"
+                )
+            failures[error_code] += 1
+            consecutive += 1
+            if consecutive >= MAX_CONSECUTIVE_BACKFILL_FAILURES:
+                raise TranslationBackfillStopped(
+                    f"Backfill stopped after {consecutive} failures in a row ({error_code})"
+                )
+        if failures:
+            summary = ", ".join(f"{code}: {count}" for code, count in sorted(failures.items()))
+            raise TranslationBackfillStopped(
+                f"{failures.total()} of {len(literals)} literals failed ({summary}); "
+                "launch the backfill again to retry them"
+            )
+    except BaseException as exc:
+        # BaseException: ARQ's timeout arrives as CancelledError, and a row left
+        # "running" would refuse every later backfill for the project.
+        message = (
+            _backfill_timeout_message()
+            if isinstance(exc, asyncio.CancelledError)
+            else str(exc) or type(exc).__name__
+        )
+        try:
+            # A database error leaves the transaction unusable until rolled back.
+            await db.rollback()
+            job.status = "failed"
+            job.error_message = message
+            job.completed_at = datetime.now(UTC)
             await db.commit()
-    except Exception as exc:
-        job.status = "failed"
-        job.error_message = str(exc)
-        job.completed_at = datetime.now(UTC)
-        await db.commit()
+        except Exception:
+            logger.exception("Could not record failure for translation backfill %s", job_id)
         raise
     job.status = "completed"
-    job.error_message = None
     job.completed_at = datetime.now(UTC)
     await db.commit()
     return {"job_id": job_id, "completed": job.completed_literals}
 
 
 __all__ = [
+    "ACTIVE_BACKFILL_STATUSES",
+    "MAX_CONSECUTIVE_BACKFILL_FAILURES",
     "MAX_PENDING_TRANSLATIONS_PER_PROJECT",
     "RELEASE_RECEIPT_TTL_SECONDS",
     "TRANSLATION_ENTITY_MAX_TRIES",
+    "TranslationBackfillStopped",
     "TranslationEnqueueResult",
     "TranslationTask",
     "TranslationEnqueueError",
+    "backfill_status",
     "discover_translation_tasks",
     "enqueue_translation_tasks",
     "enqueue_label_diff_after_commit",
+    "fail_stale_backfill_jobs",
     "run_label_diff_job",
     "run_translation_backfill_job",
     "run_translation_entity_job",

@@ -60,9 +60,12 @@ from ontokit.services.project_access_policy import (
 from ontokit.services.translation_backfill import preview_backfill_cost, select_backfill_literals
 from ontokit.services.translation_coverage import TranslationCoverageService
 from ontokit.services.translation_jobs import (
+    ACTIVE_BACKFILL_STATUSES,
     TranslationEnqueueError,
     TranslationTask,
+    backfill_status,
     enqueue_translation_tasks,
+    fail_stale_backfill_jobs,
     translation_entity_job_id,
 )
 from ontokit.services.translation_review import TranslationReviewConflict, TranslationReviewService
@@ -293,10 +296,11 @@ async def launch_translation_backfill(
 ) -> TranslationJobAccepted:
     """Claim a durable project job before enqueueing asynchronous backfill work."""
     await _require_owner_or_admin(db, project_id, user.id, user.is_superadmin)
+    await fail_stale_backfill_jobs(db, project_id)
     active = await db.execute(
         select(TranslationJob).where(
             TranslationJob.project_id == project_id,
-            TranslationJob.status.in_(("pending", "running")),
+            TranslationJob.status.in_(ACTIVE_BACKFILL_STATUSES),
         )
     )
     if active.scalar_one_or_none() is not None:
@@ -364,12 +368,13 @@ async def get_translation_backfill_status(
     job = result.scalar_one_or_none()
     if job is None:
         return None
+    job_status, error = backfill_status(job)
     return TranslationBackfillStatus(
         job_id=str(job.id),
-        status=cast(Literal["pending", "running", "completed", "failed"], job.status),
+        status=cast(Literal["pending", "running", "completed", "failed"], job_status),
         total=job.total_literals,
         completed=job.completed_literals,
-        error=job.error_message,
+        error=error,
     )
 
 

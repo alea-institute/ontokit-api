@@ -165,7 +165,10 @@ class GitHubService:
         """
         if query:
             # Use search API to find repos matching query
-            endpoint = f"/search/repositories?q={query}+fork:true&sort=updated&per_page={per_page}&page={page}"
+            endpoint = (
+                f"/search/repositories?q={_enc(query)}+fork:true"
+                f"&sort=updated&per_page={per_page}&page={page}"
+            )
             result = await self._request("GET", endpoint, token)
             return result.get("items", []) if isinstance(result, dict) else []
         else:
@@ -625,7 +628,8 @@ class GitHubService:
             created_at=datetime.fromisoformat(data["created_at"].replace("Z", "+00:00")),
             updated_at=datetime.fromisoformat(data["updated_at"].replace("Z", "+00:00")),
             merged_at=merged_at,
-            merged=data.get("merged", False),
+            # The list endpoint omits "merged" and sends only "merged_at".
+            merged=bool(data.get("merged") or merged_at),
         )
 
     def _parse_review(self, data: dict[str, Any] | list[dict[str, Any]]) -> GitHubReview:

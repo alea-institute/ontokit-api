@@ -16,7 +16,13 @@ from ontokit.core.auth import CurrentUser, OptionalUser, RequiredUser
 from ontokit.core.constants import LINT_UPDATES_CHANNEL
 from ontokit.core.database import get_db
 from ontokit.git.bare_repository import BareGitRepositoryService
-from ontokit.models.lint import LintIssue, LintRun, LintRunStatus
+from ontokit.models.lint import (
+    LINT_RUN_TIMEOUT_MESSAGE,
+    LintIssue,
+    LintRun,
+    LintRunStatus,
+    stale_lint_run_cutoff,
+)
 from ontokit.models.lint_config import ProjectLintConfig
 from ontokit.models.project import Project
 from ontokit.schemas.lint import (
@@ -99,6 +105,23 @@ async def verify_project_access(
     return project
 
 
+def _run_response(run: LintRun) -> LintRunResponse:
+    """Serialize a run, reporting one whose worker died as failed, not in progress."""
+    stale = (
+        run.status in (LintRunStatus.PENDING.value, LintRunStatus.RUNNING.value)
+        and run.started_at < stale_lint_run_cutoff()
+    )
+    return LintRunResponse(
+        id=run.id,
+        project_id=run.project_id,
+        status=cast("LintRunStatusValue", "failed" if stale else run.status),
+        started_at=run.started_at,
+        completed_at=run.completed_at,
+        issues_found=run.issues_found,
+        error_message=LINT_RUN_TIMEOUT_MESSAGE if stale else run.error_message,
+    )
+
+
 @router.post(
     "/{project_id}/lint/run",
     response_model=LintTriggerResponse,
@@ -130,11 +153,14 @@ async def trigger_lint(
             detail="Project has no ontology file to lint",
         )
 
-    # Check for already running lint
+    # Check for already running lint. A run whose worker died does not count, and
+    # two triggers that raced past this check can leave more than one.
     result = await db.execute(
         select(LintRun)
         .where(LintRun.project_id == project_id)
         .where(LintRun.status.in_([LintRunStatus.PENDING.value, LintRunStatus.RUNNING.value]))
+        .where(LintRun.started_at >= stale_lint_run_cutoff())
+        .limit(1)
     )
     existing_run = result.scalar_one_or_none()
 
@@ -211,15 +237,7 @@ async def get_lint_status(
 
     last_run_response = None
     if last_run:
-        last_run_response = LintRunResponse(
-            id=last_run.id,
-            project_id=last_run.project_id,
-            status=cast("LintRunStatusValue", last_run.status),
-            started_at=last_run.started_at,
-            completed_at=last_run.completed_at,
-            issues_found=last_run.issues_found,
-            error_message=last_run.error_message,
-        )
+        last_run_response = _run_response(last_run)
 
     return LintSummaryResponse(
         project_id=project_id,
@@ -267,18 +285,7 @@ async def list_lint_runs(
     runs = result.scalars().all()
 
     return LintRunListResponse(
-        items=[
-            LintRunResponse(
-                id=run.id,
-                project_id=run.project_id,
-                status=cast("LintRunStatusValue", run.status),
-                started_at=run.started_at,
-                completed_at=run.completed_at,
-                issues_found=run.issues_found,
-                error_message=run.error_message,
-            )
-            for run in runs
-        ],
+        items=[_run_response(run) for run in runs],
         total=total,
         skip=skip,
         limit=limit,
@@ -326,13 +333,7 @@ async def get_lint_run(
     issues = issues_result.scalars().all()
 
     return LintRunDetailResponse(
-        id=run.id,
-        project_id=run.project_id,
-        status=cast("LintRunStatusValue", run.status),
-        started_at=run.started_at,
-        completed_at=run.completed_at,
-        issues_found=run.issues_found,
-        error_message=run.error_message,
+        **_run_response(run).model_dump(),
         issues=[
             LintIssueResponse(
                 id=issue.id,

@@ -12,7 +12,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from ontokit.core.auth import CurrentUser
 from ontokit.git import GitRepositoryService, get_git_service
 from ontokit.models.normalization import NormalizationRun
-from ontokit.models.project import Project
+from ontokit.models.project import Project, get_git_ontology_path
 from ontokit.services.branch_lock import branch_write_lock
 from ontokit.services.change_history_reconciler import enqueue_change_history
 from ontokit.services.commit_identity import resolve_commit_author
@@ -143,10 +143,7 @@ class NormalizationService:
         last_run = result.scalar_one_or_none()
 
         try:
-            # Download current content
-            object_name = self._get_object_name(project.source_file_path)
-            content = await self.storage.download_file(object_name)
-            filename = Path(object_name).name
+            content, filename, _ = await self._read_current(project, project.source_file_path)
 
             # Check if normalization is needed
             needs_normalization, report = self.extractor.check_normalization_needed(
@@ -238,10 +235,10 @@ class NormalizationService:
         if not project.source_file_path:
             raise ValueError("Project has no ontology file")
 
-        # Download current content
         object_name = self._get_object_name(project.source_file_path)
-        content = await self.storage.download_file(object_name)
-        filename = Path(object_name).name
+        content, filename, git_path = await self._read_current(
+            project, project.source_file_path, expected_head
+        )
 
         # Normalize
         normalized_content, report = self.extractor.normalize_to_turtle(content, filename)
@@ -250,11 +247,9 @@ class NormalizationService:
         content_changed = normalized_content != content
 
         if not dry_run and content_changed:
-            # Upload normalized content
-            await self.storage.upload_file(object_name, normalized_content, "text/turtle")
-
-            # Commit to git
-            if self.git_service.repository_exists(project.id):
+            if git_path is None:
+                await self.storage.upload_file(object_name, normalized_content, "text/turtle")
+            else:
                 commit_message = (
                     "Normalize ontology to canonical Turtle format\n\n"
                     f"Trigger: {trigger_type}\n"
@@ -270,7 +265,7 @@ class NormalizationService:
                 commit_info = self.git_service.commit_changes(
                     project_id=project.id,
                     ontology_content=normalized_content,
-                    filename=filename,
+                    filename=git_path,
                     message=commit_message,
                     author_name=author_name,
                     author_email=author_email,
@@ -278,6 +273,15 @@ class NormalizationService:
                     expected_head=expected_head,
                 )
                 commit_hash = commit_info.hash
+                # Git holds the result now, so a failed copy must not hide it.
+                try:
+                    await self.storage.upload_file(object_name, normalized_content, "text/turtle")
+                except StorageError as e:
+                    logger.warning(
+                        "Normalized project %s in git, but its stored copy is out of date: %s",
+                        project.id,
+                        e,
+                    )
 
         # Create the run record
         run = NormalizationRun(
@@ -312,6 +316,33 @@ class NormalizationService:
             return run, content.decode("utf-8"), normalized_content.decode("utf-8")
 
         return run, None, None
+
+    async def _read_current(
+        self, project: Project, source_file_path: str, revision: str | None = None
+    ) -> tuple[bytes, str, str | None]:
+        """Read the ontology as it is now.
+
+        Git holds every edit and merge. The stored copy dates from the import,
+        so it counts only for a project that has no repository.
+
+        Returns:
+            The content, the filename that names its format, and its path in
+            git (None without a repository). OntoKit keeps Turtle in git, so
+            the format comes from the stored name even if the git path does not.
+        """
+        object_name = self._get_object_name(source_file_path)
+        filename = Path(object_name).name
+        if not self.git_service.repository_exists(project.id):
+            return await self.storage.download_file(object_name), filename, None
+
+        await self.db.refresh(project, ["github_integration"])
+        git_path = get_git_ontology_path(project)
+        version = revision or self.git_service.get_default_branch(project.id)
+        try:
+            content = self.git_service.get_file_from_branch(project.id, version, git_path)
+        except (KeyError, ValueError) as e:
+            raise ValueError(f"Could not read '{git_path}' from the default branch") from e
+        return content, filename, git_path
 
     async def get_normalization_history(
         self, project_id: UUID, limit: int = 10, include_dry_runs: bool = False

@@ -119,6 +119,8 @@ async def test_retroactive_sync_shares_project_pr_number_lock(
         )
         git = MagicMock()
         git.get_history.return_value = [commit]
+        git.get_default_branch.return_value = "main"
+        git.get_first_parent_hashes.return_value = {commit.hash}
         async with session_factory() as db:
             await PullRequestService(db, git_service=git)._sync_merge_commits_to_prs(project_id)
 
