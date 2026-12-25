@@ -710,7 +710,7 @@ class ProjectService:
         Sync project metadata changes to the ontology RDF source.
 
         This method:
-        1. Downloads the ontology content from storage
+        1. Reads the ontology from git, or from storage without a repository
         2. Updates the appropriate metadata properties (dc:title, dcterms:title, etc.)
         3. Serializes back to Turtle
         4. Uploads to storage and commits to git
@@ -802,20 +802,14 @@ class ProjectService:
             # projects, e.g. "source/ontology-semantic-canon.ttl" vs "ontology.ttl")
             git_filename = self._get_git_ontology_path(project)
 
-            # For GitHub-cloned projects, git is the source of truth — the editor
-            # loads from git, so MinIO content may be stale.  Read from git when
-            # a repository exists to ensure we update the correct content.
-            content: bytes | None = None
+            # Git holds the current ontology once a repository exists. The storage copy
+            # dates from the import, so committing it would undo every later edit: when
+            # git cannot supply the file, leave the repository alone.
             if branch is not None:
-                try:
-                    content = self.git_service.get_file_at_version(
-                        project.id, git_filename, branch
-                    ).encode("utf-8")
-                except Exception:
-                    # Fall back to MinIO below
-                    content = None
-
-            if content is None:
+                content = self.git_service.get_file_at_version(
+                    project.id, git_filename, branch
+                ).encode("utf-8")
+            else:
                 content = await storage.download_file(object_name)
 
             # Update metadata in the RDF

@@ -1598,10 +1598,10 @@ class TestSyncMetadataToRdf:
         assert result is None
 
     @pytest.mark.asyncio
-    async def test_sync_falls_back_to_minio_when_git_fails(
+    async def test_sync_never_commits_the_import_copy_when_git_fails(
         self, service: ProjectService, mock_git_service: MagicMock
     ) -> None:
-        """Falls back to MinIO download when git read fails."""
+        """The storage copy predates every edit, so a failed git read must commit nothing."""
         project = _make_project()
         project.source_file_path = "ontologies/projects/abc/ontology.ttl"
         project.github_integration = None
@@ -1623,8 +1623,9 @@ class TestSyncMetadataToRdf:
             project=project, new_name="Updated", new_description=None, user=user, storage=storage
         )
 
-        storage.download_file.assert_awaited_once()
-        assert result == "def456"
+        assert result is None
+        mock_git_service.commit_changes.assert_not_called()
+        storage.upload_file.assert_not_awaited()
 
 
 # ---------------------------------------------------------------------------
