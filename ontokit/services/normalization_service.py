@@ -1,5 +1,6 @@
 """Normalization service for managing ontology normalization runs."""
 
+import asyncio
 import json
 import logging
 from pathlib import Path
@@ -146,8 +147,9 @@ class NormalizationService:
             content, filename, _ = await self._read_current(project, project.source_file_path)
 
             # Check if normalization is needed
-            needs_normalization, report = self.extractor.check_normalization_needed(
-                content, filename
+            # Parsing takes seconds on a large ontology; keep the worker's other jobs moving.
+            needs_normalization, report = await asyncio.to_thread(
+                self.extractor.check_normalization_needed, content, filename
             )
 
             return {
@@ -240,8 +242,10 @@ class NormalizationService:
             project, project.source_file_path, expected_head
         )
 
-        # Normalize
-        normalized_content, report = self.extractor.normalize_to_turtle(content, filename)
+        # Off the event loop: a blocked worker times out its other jobs' Redis connections.
+        normalized_content, report = await asyncio.to_thread(
+            self.extractor.normalize_to_turtle, content, filename
+        )
 
         commit_hash = None
         content_changed = normalized_content != content
