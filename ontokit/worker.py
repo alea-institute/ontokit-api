@@ -1428,7 +1428,11 @@ async def run_remote_check_task(
             return {"status": "failed", "error": "Remote sync not configured"}
 
         # Get project
-        project_result = await db.execute(select(Project).where(Project.id == project_uuid))
+        project_result = await db.execute(
+            select(Project)
+            .options(selectinload(Project.github_integration))
+            .where(Project.id == project_uuid)
+        )
         project = project_result.scalar_one_or_none()
 
         if not project:
@@ -1475,10 +1479,21 @@ async def run_remote_check_task(
             ref=config.branch,
         )
 
-        # Load current project ontology content for comparison
+        # Compare with git, which holds every edit and merge. The stored copy
+        # dates from the import and counts only without a repository.
         storage = get_storage_service()
+        git_service = BareGitRepositoryService()
         current_content: bytes | None = None
-        if project.source_file_path:
+        if git_service.repository_exists(project_uuid):
+            try:
+                current_content = git_service.get_file_from_branch(
+                    project_uuid,
+                    git_service.get_default_branch(project_uuid),
+                    get_git_ontology_path(project),
+                )
+            except Exception:
+                logger.warning(f"Could not read current ontology for project {project_id}")
+        elif project.source_file_path:
             try:
                 # Strip bucket prefix if present
                 parts = project.source_file_path.split("/", 1)
