@@ -176,6 +176,7 @@ def mock_db() -> AsyncMock:
     session.execute = AsyncMock()
     session.refresh = AsyncMock()
     session.add = Mock()
+    session.merge = AsyncMock(side_effect=lambda instance: instance)
     session.delete = AsyncMock()
     session.scalar = AsyncMock()
     return session
@@ -1297,6 +1298,7 @@ class TestHandleGitHubReviewWebhook:
         mock_db.execute.side_effect = [
             _scalar_result(integration),
             _scalar_result(pr),
+            MagicMock(),  # source branch lock
             _scalar_result(None),  # no existing review
         ]
 
@@ -1345,6 +1347,7 @@ class TestHandleGitHubReviewWebhook:
         mock_db.execute.side_effect = [
             _scalar_result(integration),
             _scalar_result(pr),
+            MagicMock(),  # source branch lock
             _scalar_result(existing_review),  # already exists
         ]
 
@@ -1405,6 +1408,7 @@ class TestHandleGitHubReviewWebhook:
         mock_db.execute.side_effect = [
             _scalar_result(integration),
             _scalar_result(pr),
+            MagicMock(),  # source branch lock
             _scalar_result(None),
         ]
         halt = AsyncMock()
@@ -1433,6 +1437,7 @@ class TestHandleGitHubReviewWebhook:
         mock_db.execute.side_effect = [
             _scalar_result(integration),
             _scalar_result(pr),
+            MagicMock(),  # source branch lock
             _scalar_result(None),
         ]
         halt = AsyncMock()
@@ -2056,6 +2061,7 @@ class TestCreateReviewGitHubSync:
             _pr_result(pr),
             _scalar_result(integration),  # _get_github_integration
             _scalar_result(token_row),  # UserGitHubToken
+            MagicMock(),  # source branch lock
         ]
         mock_db.refresh.side_effect = _populate
 

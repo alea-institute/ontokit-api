@@ -91,6 +91,24 @@ from ontokit.services.user_service import UserService, get_user_service
 
 logger = logging.getLogger(__name__)
 
+_MAX_STORED_GITHUB_ID = 2**31 - 1
+
+
+def _storable_github_id(github_id: int | None) -> int | None:
+    """Drop a GitHub ID that its 32-bit column cannot hold.
+
+    GitHub passed that range, and writing such an ID fails the whole
+    transaction after the comment or review already exists on GitHub.
+    """
+    if github_id is None or github_id > _MAX_STORED_GITHUB_ID:
+        return None
+    return github_id
+
+
+def _github_review_key(pull_request_id: UUID, github_review_id: int) -> UUID:
+    """Name a mirrored review so its webhook echo and redeliveries find the same row."""
+    return uuid.uuid5(pull_request_id, f"github-review:{github_review_id}")
+
 
 class PullRequestService:
     """Service for pull request CRUD operations, reviews, and comments."""
@@ -1252,7 +1270,6 @@ class PullRequestService:
             status=review_create.status,
             body=review_create.body,
         )
-        self.db.add(db_review)
 
         is_reviewer = user.is_superadmin or user_role in ("owner", "admin", "editor")
         is_objection = review_create.status == ReviewStatus.CHANGES_REQUESTED.value or (
@@ -1264,6 +1281,7 @@ class PullRequestService:
             await self._halt_linked_suggestion_auto_accept(pr.id)
 
         # Sync with GitHub if integration exists
+        mirrored = False
         if pr.github_pr_number:
             gh_result = await self._get_github_token(project_id)
             if gh_result:
@@ -1286,11 +1304,21 @@ class PullRequestService:
                         event=event_map.get(review_create.status, "COMMENT"),
                         body=review_create.body,
                     )
-                    db_review.github_review_id = gh_review.id
+                    db_review.id = _github_review_key(pr.id, gh_review.id)
+                    db_review.github_review_id = _storable_github_id(gh_review.id)
+                    mirrored = True
                 except Exception as e:
                     logger.warning(f"Failed to create GitHub review: {e}")
 
-        await self.db.commit()
+        if mirrored:
+            # The webhook echo takes this lock too. If it landed first, this
+            # review replaces the placeholder it recorded.
+            async with branch_write_lock(self.db, project_id, pr.source_branch):
+                db_review = await self.db.merge(db_review)
+                await self.db.commit()
+        else:
+            self.db.add(db_review)
+            await self.db.commit()
         await self.db.refresh(db_review)
 
         # Notify PR author about the review
@@ -1405,7 +1433,7 @@ class PullRequestService:
                         pr_number=mirror.number,
                         body=comment_create.body,
                     )
-                    db_comment.github_comment_id = gh_comment.id
+                    db_comment.github_comment_id = _storable_github_id(gh_comment.id)
                 except Exception as e:
                     logger.warning(f"Failed to create GitHub comment: {e}")
 
@@ -2000,7 +2028,7 @@ class PullRequestService:
                 )
                 if existing:
                     hook_id = existing.get("id")
-                    integration.github_hook_id = hook_id
+                    integration.github_hook_id = _storable_github_id(hook_id)
                     await self.db.commit()
                     return {
                         "status": "configured",
@@ -2034,7 +2062,7 @@ class PullRequestService:
                         integration.webhook_secret,
                     )
                     hook_id = created.get("id")
-                    integration.github_hook_id = hook_id
+                    integration.github_hook_id = _storable_github_id(hook_id)
                     await self.db.commit()
                     return {
                         "status": "created",
@@ -2200,7 +2228,6 @@ class PullRequestService:
             return
 
         github_pr_number = pr_data["number"]
-        github_review_id = review_data["id"]
 
         # Find local PR
         result = await self.db.execute(
@@ -2213,11 +2240,28 @@ class PullRequestService:
         if not pr:
             return
 
-        # Check if review already exists
+        # Hold the lock that a local review takes before it records its GitHub
+        # counterpart, so the two cannot both insert this review.
+        async with branch_write_lock(self.db, project_id, pr.source_branch):
+            await self._record_github_review(pr, review_data)
+
+    async def _record_github_review(self, pr: PullRequest, review_data: dict[str, Any]) -> None:
+        """Record one GitHub review unless this pull request already has it."""
+        github_review_id = review_data["id"]
+        review_key = _github_review_key(pr.id, github_review_id)
+        stored_id = _storable_github_id(github_review_id)
+        same_review = PullRequestReview.id == review_key
+        if stored_id is not None:
+            # Reviews recorded before the key existed carry only the GitHub ID.
+            same_review = or_(same_review, PullRequestReview.github_review_id == stored_id)
         existing = await self.db.execute(
-            select(PullRequestReview).where(PullRequestReview.github_review_id == github_review_id)
+            select(PullRequestReview.id)
+            .where(PullRequestReview.pull_request_id == pr.id, same_review)
+            .limit(1)
         )
         if existing.scalar_one_or_none():
+            # Release the transaction-scoped branch lock.
+            await self.db.commit()
             return
 
         # Map GitHub state to our status
@@ -2230,11 +2274,12 @@ class PullRequestService:
 
         # Create review (we don't have the user ID from GitHub, use login as placeholder)
         db_review = PullRequestReview(
+            id=review_key,
             pull_request_id=pr.id,
             reviewer_id=f"github:{review_data['user']['login']}",
             status=status_value,
             body=review_data.get("body"),
-            github_review_id=github_review_id,
+            github_review_id=stored_id,
         )
         self.db.add(db_review)
         if status_value in (
