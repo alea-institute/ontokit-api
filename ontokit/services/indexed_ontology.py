@@ -6,6 +6,7 @@ stale, it falls back to the RDFLib graph path and enqueues a re-index.
 """
 
 import logging
+from typing import TYPE_CHECKING
 from uuid import UUID
 
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -21,6 +22,10 @@ from ontokit.schemas.owl_class import (
 )
 from ontokit.services.ontology import OntologyService
 from ontokit.services.ontology_index import OntologyIndexService
+from ontokit.services.translation_index import request_ontology_index
+
+if TYPE_CHECKING:
+    from ontokit.git.bare_repository import BareGitRepositoryService
 
 logger = logging.getLogger(__name__)
 
@@ -35,18 +40,39 @@ class IndexedOntologyService:
         self,
         ontology_service: OntologyService,
         db: AsyncSession,
+        git: "BareGitRepositoryService | None" = None,
     ) -> None:
         self.ontology = ontology_service
+        self.git = git
         self.index = OntologyIndexService(db)
         self.db = db
 
     async def _should_use_index(self, project_id: UUID, branch: str) -> bool:
-        """Check if the index is ready and should be used."""
+        """Check if the index is ready and shows the branch head.
+
+        Several writers move a branch without queueing a rebuild, and a queued one can be
+        lost, so a ready index may describe an old commit. Queue a rebuild for it here.
+        """
         try:
-            return await self.index.is_index_ready(project_id, branch)
+            if not await self.index.is_index_ready(project_id, branch):
+                return False
+            head = self._branch_head(project_id, branch)
+            if head is None or not await self.index.is_index_stale(project_id, branch, head):
+                return True
         except Exception:
             # Table may not exist if migration hasn't run yet
             return False
+        await request_ontology_index(project_id, branch, head)
+        return False
+
+    def _branch_head(self, project_id: UUID, branch: str) -> str | None:
+        """Return the branch's commit, or None when the project has no repository."""
+        if self.git is None or not self.git.repository_exists(project_id):
+            return None
+        try:
+            return self.git.get_repository(project_id).get_branch_commit_hash(branch)
+        except ValueError:
+            return None
 
     async def _enqueue_reindex_if_stale(
         self,

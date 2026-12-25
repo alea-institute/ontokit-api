@@ -149,11 +149,12 @@ def get_embeddings(db: Annotated[AsyncSession, Depends(get_db)]) -> EmbeddingSer
 
 def get_indexed_ontology(
     db: Annotated[AsyncSession, Depends(get_db)],
+    git: Annotated[GitRepositoryService, Depends(get_git)],
 ) -> IndexedOntologyService:
     """Dependency to get indexed ontology service (SQL index + RDFLib fallback)."""
     storage = get_storage_service()
     ontology = get_ontology_service(storage)
-    return IndexedOntologyService(ontology, db)
+    return IndexedOntologyService(ontology, db, git)
 
 
 @router.get("", response_model=ProjectListResponse)
