@@ -568,6 +568,19 @@ class PullRequestService:
             pr.status = PRStatus.CLOSED.value
         return pr
 
+    def _require_pull_request_branches(self, project_id: UUID, pr: PullRequest) -> None:
+        """Refuse to reopen a pull request that could not be shown or merged."""
+        for branch in (pr.source_branch, pr.target_branch):
+            try:
+                self.git_service.get_repository(project_id).resolve_review_ref(
+                    branch, branch_only=True
+                )
+            except ValueError as exc:
+                raise HTTPException(
+                    status_code=status.HTTP_409_CONFLICT,
+                    detail=f"Cannot reopen: branch '{branch}' no longer exists",
+                ) from exc
+
     async def reopen_pull_request(
         self, project_id: UUID, pr_number: int, user: CurrentUser
     ) -> PRResponse:
@@ -597,6 +610,7 @@ class PullRequestService:
                     status_code=status.HTTP_400_BAD_REQUEST,
                     detail="Only closed pull requests can be reopened",
                 )
+            self._require_pull_request_branches(project_id, pr)
             await self._mark_pull_request_open_already_locked(project_id, pr)
 
             # Make the validated local transition durable while the branch is
