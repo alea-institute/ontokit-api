@@ -1,5 +1,6 @@
 """Project management endpoints."""
 
+import asyncio
 import contextlib
 import logging
 from datetime import datetime
@@ -887,11 +888,13 @@ async def get_revision_history(
     git: Annotated[GitRepositoryService, Depends(get_git)],
     user: OptionalUser,
     limit: int = Query(default=50, ge=1, le=200),
+    skip: int = Query(default=0, ge=0, description="Number of newer commits to pass over"),
 ) -> RevisionHistoryResponse:
     """
     Get the revision history for a project.
 
-    Returns a list of commits showing changes to the ontology over time.
+    Returns a page of commits, newest first, from every branch. `total` counts all of
+    them. `refs` maps each branch's newest commit to the branch, on every page.
     Each commit includes the author, timestamp, and commit message. Readers
     who are not project members receive `author_name` and `author_email` as
     null, and messages without email-bearing trailers.
@@ -909,7 +912,9 @@ async def get_revision_history(
         )
 
     # Get commit history
-    commits = git.get_history(project_id, limit=limit)
+    # Walking a long history takes time; keep other requests moving.
+    commits = await asyncio.to_thread(git.get_history, project_id, limit=limit, skip=skip)
+    total = await asyncio.to_thread(git.count_history, project_id)
 
     # Build refs map: commit hash → branch names pointing at it
     refs: dict[str, list[str]] = {}
@@ -937,7 +942,7 @@ async def get_revision_history(
             )
             for c in commits
         ],
-        total=len(commits),
+        total=total,
         refs=refs,
     )
     return history if sees_identity else redact_revisions(history)
