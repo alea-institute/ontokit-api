@@ -1183,7 +1183,6 @@ async def save_branch_preference(
     branch: str = Query(
         ...,
         max_length=MAX_BRANCH_NAME_LENGTH,
-        pattern=r"^[^\x00]*$",
         description="Branch name to save as preference",
     ),
 ) -> None:
