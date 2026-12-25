@@ -1,7 +1,8 @@
-"""HTTP proofs, with real PostgreSQL and git, that deleting a project removes all of it."""
+"""HTTP proofs, with real PostgreSQL and git, that deleting a project removes all of it, once."""
 
 from __future__ import annotations
 
+import asyncio
 from collections.abc import AsyncIterator
 from pathlib import Path
 from types import SimpleNamespace
@@ -13,7 +14,7 @@ import httpx
 import pytest
 import pytest_asyncio
 from fastapi import Depends, FastAPI
-from sqlalchemy import delete
+from sqlalchemy import delete, select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from ontokit.api.routes import projects
@@ -121,3 +122,25 @@ async def test_deletion_removes_the_stored_ontology(api: Api) -> None:
 
     assert response.status_code == 204
     assert api.objects == {kept}
+
+
+@pytest.mark.asyncio
+async def test_project_with_demos_answers_conflict_and_stays(api: Api) -> None:
+    source_id = await api.add()
+    await api.add(is_demo=True, demo_source_project_id=source_id)
+
+    response = await api.client.delete(f"/projects/{source_id}")
+
+    assert response.status_code == 409
+    assert "demo" in response.json()["detail"].lower()
+    assert await api.db.scalar(select(Project.id).where(Project.id == source_id)) == source_id
+
+
+@pytest.mark.asyncio
+async def test_simultaneous_deletions_succeed_once(api: Api) -> None:
+    for _ in range(5):
+        project_id = await api.add()
+        responses = await asyncio.gather(
+            *(api.client.delete(f"/projects/{project_id}") for _ in range(4))
+        )
+        assert sorted(r.status_code for r in responses) == [204, 404, 404, 404]
