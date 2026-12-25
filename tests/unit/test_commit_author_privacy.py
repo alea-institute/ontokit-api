@@ -211,6 +211,7 @@ def _normalization(tmp_path: Path) -> tuple[NormalizationService, Any, BareGitRe
         source_file_path="ontology.ttl",
         git_ontology_path=None,
         github_integration=None,
+        git_file_path=None,
     )
     service = NormalizationService(_db(), _Storage(), git)
     report = SimpleNamespace(

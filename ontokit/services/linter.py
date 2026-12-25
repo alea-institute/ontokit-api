@@ -1,13 +1,16 @@
 """Ontology linting service for checking ontology health."""
 
+import asyncio
 import contextlib
+import re
+import threading
 from collections import defaultdict
 from collections.abc import Set as AbstractSet
 from dataclasses import dataclass, field
 from typing import Any, NamedTuple
 from uuid import UUID
 
-from rdflib import Graph, Namespace, URIRef
+from rdflib import BNode, Graph, Namespace, URIRef
 from rdflib import Literal as RDFLiteral
 from rdflib.namespace import OWL, RDF, RDFS, SKOS, XSD
 
@@ -15,6 +18,38 @@ from ontokit.models.lint import LintIssueType
 
 DC = Namespace("http://purl.org/dc/elements/1.1/")
 DCTERMS = Namespace("http://purl.org/dc/terms/")
+
+# URI schemes that ontologies cite without "//", each with the form that its IRIs take.
+# `geo:37.8,-122.4` is a complete IRI, but `geo:Feature` is a prefixed name whose prefix is
+# missing. Several of these schemes are also popular prefixes, so the name alone is no proof.
+_URI_FORMS = {
+    scheme: re.compile(form, re.IGNORECASE)
+    for scheme, form in {
+        "about": r"(blank|srcdoc)\b",
+        "ark": r"/?[0-9b-df-hj-np-tv-xz]{5,}/",
+        "cid": r"[^@]+@.",
+        "data": r"[^,]*,",
+        "did": r"[a-z0-9]+:.",
+        "doi": r"10\.\d",
+        "geo": r"-?\d",
+        "info": r"[a-z0-9.+-]+/.",
+        "mailto": r"[^@]+@.",
+        "mid": r"[^@]+@.",
+        "news": r"[^@]+@.|[a-z0-9+_-]+\.[a-z0-9+_-]",
+        "oid": r"[0-2]\.\d",
+        "sms": r"[+(]?\d",
+        "tag": r"[^,:]+,\d{4}(-\d\d){0,2}:",
+        "tel": r"[+(]?\d",
+        "urn": r"[a-z0-9][a-z0-9-]*:.",
+        "xmpp": r"[^@]+@.",
+    }.items()
+}
+
+
+def _is_absolute_iri(scheme: str, rest: str) -> bool:
+    """Tell a complete IRI from a prefixed name, given the parts around its first colon."""
+    form = _URI_FORMS.get(scheme.lower())
+    return rest.startswith("//") or (form is not None and form.match(rest) is not None)
 
 
 @dataclass
@@ -42,6 +77,10 @@ class LintRuleInfo:
 
 # Scope constants for rule applicability
 _ALL = ["class", "property", "individual"]
+
+# Every resource belongs to these, whether or not the ontology says so. As a domain or
+# range they restrict nothing, and they lift no restriction that another class sets.
+_UNIVERSAL_CLASSES = frozenset({str(OWL.Thing), str(RDFS.Resource)})
 
 # Available lint rules with their metadata
 LINT_RULES: list[LintRuleInfo] = [
@@ -287,6 +326,16 @@ class OntologyLinter:
         Returns:
             List of lint results (issues found)
         """
+        cancelled = threading.Event()
+        try:
+            # Rules are CPU-bound and take minutes on a large ontology. On the event
+            # loop they would stop every other job of the worker, and its timeouts.
+            return await asyncio.to_thread(self._run_rules, graph, cancelled)
+        finally:
+            # A thread cannot be killed; this ends it before its next rule.
+            cancelled.set()
+
+    def _run_rules(self, graph: Graph, cancelled: threading.Event) -> list[LintResult]:
         issues: list[LintResult] = []
 
         # Pre-compute subjects once for all checkers
@@ -296,15 +345,17 @@ class OntologyLinter:
 
         # Run each enabled rule
         for rule_id in self.enabled_rules:
+            if cancelled.is_set():
+                break
             checker_name = f"_check_{rule_id.replace('-', '_')}"
             checker = getattr(self, checker_name, None)
             if checker:
-                rule_issues = await checker(graph)
+                rule_issues = checker(graph)
                 issues.extend(rule_issues)
 
         return issues
 
-    async def _check_missing_label(self, graph: Graph) -> list[LintResult]:
+    def _check_missing_label(self, graph: Graph) -> list[LintResult]:
         """Find resources without rdfs:label."""
         issues = []
 
@@ -325,7 +376,7 @@ class OntologyLinter:
 
         return issues
 
-    async def _check_missing_comment(self, graph: Graph) -> list[LintResult]:
+    def _check_missing_comment(self, graph: Graph) -> list[LintResult]:
         """Find resources without rdfs:comment."""
         issues = []
 
@@ -351,7 +402,7 @@ class OntologyLinter:
 
         return issues
 
-    async def _check_orphan_class(self, graph: Graph) -> list[LintResult]:
+    def _check_orphan_class(self, graph: Graph) -> list[LintResult]:
         """Find classes with no parent (other than owl:Thing) and no children."""
         issues = []
 
@@ -392,16 +443,18 @@ class OntologyLinter:
 
         return issues
 
-    async def _check_undefined_parent(self, graph: Graph) -> list[LintResult]:
+    def _check_undefined_parent(self, graph: Graph) -> list[LintResult]:
         """Find classes that reference undefined parent classes."""
         issues = []
 
         # Build set of all defined classes
         defined_classes = {
-            str(c) for c in graph.subjects(RDF.type, OWL.Class) if isinstance(c, URIRef)
+            str(c)
+            for class_type in (OWL.Class, RDFS.Class)
+            for c in graph.subjects(RDF.type, class_type)
+            if isinstance(c, URIRef)
         }
-        # Add owl:Thing as it's always implicitly defined
-        defined_classes.add(str(OWL.Thing))
+        defined_classes |= _UNIVERSAL_CLASSES
 
         for class_uri in graph.subjects(RDF.type, OWL.Class):
             if not isinstance(class_uri, URIRef):
@@ -433,7 +486,7 @@ class OntologyLinter:
 
         return issues
 
-    async def _check_circular_hierarchy(self, graph: Graph) -> list[LintResult]:
+    def _check_circular_hierarchy(self, graph: Graph) -> list[LintResult]:
         """Find circular inheritance in class hierarchy."""
         issues = []
         reported_cycles: set[frozenset[str]] = set()
@@ -495,7 +548,7 @@ class OntologyLinter:
 
         return issues
 
-    async def _check_empty_label(self, graph: Graph) -> list[LintResult]:
+    def _check_empty_label(self, graph: Graph) -> list[LintResult]:
         """Find resources with empty string labels."""
         issues = []
 
@@ -521,29 +574,28 @@ class OntologyLinter:
 
         return issues
 
-    async def _check_duplicate_label(self, graph: Graph) -> list[LintResult]:
+    def _check_duplicate_label(self, graph: Graph) -> list[LintResult]:
         """Find resources that share the same label."""
         issues = []
 
-        # Build map of label → list of resource IRIs
-        label_to_resources: dict[str, list[str]] = defaultdict(list)
+        # Build map of label → resource IRI → the label as written there. One resource
+        # often repeats a label in several languages, which is no duplicate.
+        label_to_resources: dict[str, dict[str, str]] = defaultdict(dict)
 
         for subject in self._uri_subjects:
             for label in graph.objects(subject, RDFS.label):
                 if isinstance(label, RDFLiteral):
                     label_str = str(label).strip().lower()
                     if label_str:  # Skip empty labels
-                        label_to_resources[label_str].append(str(subject))
+                        label_to_resources[label_str].setdefault(str(subject), str(label))
 
         # Report duplicates
         reported_iris: set[str] = set()
-        for _label_str, resource_iris in label_to_resources.items():
+        for resource_iris in label_to_resources.values():
             if len(resource_iris) > 1:
-                for resource_iri in resource_iris:
+                for resource_iri, original_label in resource_iris.items():
                     if resource_iri not in reported_iris:
                         reported_iris.add(resource_iri)
-                        # Get original (non-lowercased) label
-                        original_label = self._get_label(graph, URIRef(resource_iri))
                         other_resources = [c for c in resource_iris if c != resource_iri]
                         issues.append(
                             LintResult(
@@ -565,7 +617,7 @@ class OntologyLinter:
 
         return issues
 
-    async def _check_label_per_language(self, graph: Graph) -> list[LintResult]:
+    def _check_label_per_language(self, graph: Graph) -> list[LintResult]:
         """
         Find resources with multiple different labels for the same predicate and language.
 
@@ -622,7 +674,7 @@ class OntologyLinter:
 
         return issues
 
-    async def _check_undefined_prefix(self, graph: Graph) -> list[LintResult]:
+    def _check_undefined_prefix(self, graph: Graph) -> list[LintResult]:
         """
         Find IRIs that use undefined prefixes.
 
@@ -649,8 +701,8 @@ class OntologyLinter:
                     has_known_prefix = any(iri.startswith(ns) for ns in defined_namespaces)
 
                     # If it looks like a prefixed name but doesn't resolve
-                    if not has_known_prefix and ":" in iri and not iri.startswith("http"):
-                        prefix = iri.split(":")[0]
+                    prefix, colon, rest = iri.partition(":")
+                    if not has_known_prefix and colon and not _is_absolute_iri(prefix, rest):
                         issues.append(
                             LintResult(
                                 issue_type=LintIssueType.ERROR.value,
@@ -667,7 +719,7 @@ class OntologyLinter:
 
         return issues
 
-    async def _check_duplicate_triple(self, graph: Graph) -> list[LintResult]:
+    def _check_duplicate_triple(self, graph: Graph) -> list[LintResult]:
         """
         Find duplicate predicate-object pairs for the same subject.
 
@@ -709,7 +761,7 @@ class OntologyLinter:
 
         return issues
 
-    async def _check_domain_violation(self, graph: Graph) -> list[LintResult]:
+    def _check_domain_violation(self, graph: Graph) -> list[LintResult]:
         """Find property usages where subject is not in the declared domain."""
         issues = []
 
@@ -718,13 +770,13 @@ class OntologyLinter:
         for prop in graph.subjects(RDF.type, OWL.ObjectProperty):
             if isinstance(prop, URIRef):
                 for domain in graph.objects(prop, RDFS.domain):
-                    if isinstance(domain, URIRef):
+                    if isinstance(domain, URIRef) and str(domain) not in _UNIVERSAL_CLASSES:
                         property_domains[str(prop)].add(str(domain))
 
         for prop in graph.subjects(RDF.type, OWL.DatatypeProperty):
             if isinstance(prop, URIRef):
                 for domain in graph.objects(prop, RDFS.domain):
-                    if isinstance(domain, URIRef):
+                    if isinstance(domain, URIRef) and str(domain) not in _UNIVERSAL_CLASSES:
                         property_domains[str(prop)].add(str(domain))
 
         # Check property usage
@@ -772,7 +824,7 @@ class OntologyLinter:
 
         return issues
 
-    async def _check_range_violation(self, graph: Graph) -> list[LintResult]:
+    def _check_range_violation(self, graph: Graph) -> list[LintResult]:
         """Find property usages where object is not in the declared range."""
         issues = []
 
@@ -781,7 +833,10 @@ class OntologyLinter:
         for prop in graph.subjects(RDF.type, OWL.ObjectProperty):
             if isinstance(prop, URIRef):
                 for range_class in graph.objects(prop, RDFS.range):
-                    if isinstance(range_class, URIRef):
+                    if (
+                        isinstance(range_class, URIRef)
+                        and str(range_class) not in _UNIVERSAL_CLASSES
+                    ):
                         property_ranges[str(prop)].add(str(range_class))
 
         # Check property usage
@@ -828,7 +883,7 @@ class OntologyLinter:
 
         return issues
 
-    async def _check_cardinality_violation(self, graph: Graph) -> list[LintResult]:
+    def _check_cardinality_violation(self, graph: Graph) -> list[LintResult]:
         """Find cardinality constraint violations."""
         issues = []
 
@@ -855,6 +910,12 @@ class OntologyLinter:
                 with contextlib.suppress(ValueError, TypeError):
                     exact_cardinality = int(str(val))
 
+            # A restriction on [owl:inverseOf p] counts who points at the instance with p.
+            inverse_of = None
+            if isinstance(on_property, BNode):
+                inverse_of = graph.value(on_property, OWL.inverseOf)
+                on_property = inverse_of
+
             if on_property is None:
                 continue
 
@@ -869,7 +930,12 @@ class OntologyLinter:
                         continue
 
                     # Count property values
-                    value_count = sum(1 for _ in graph.objects(instance, on_property))
+                    values = (
+                        graph.objects(instance, on_property)
+                        if inverse_of is None
+                        else graph.subjects(inverse_of, instance)
+                    )
+                    value_count = sum(1 for _ in values)
 
                     # Check constraints
                     if exact_cardinality is not None and value_count != exact_cardinality:
@@ -923,7 +989,7 @@ class OntologyLinter:
 
         return issues
 
-    async def _check_disjoint_violation(self, graph: Graph) -> list[LintResult]:
+    def _check_disjoint_violation(self, graph: Graph) -> list[LintResult]:
         """Find resources typed with classes declared as disjoint."""
         issues = []
         reported: set[str] = set()
@@ -983,7 +1049,7 @@ class OntologyLinter:
 
         return issues
 
-    async def _check_inverse_property_inconsistency(self, graph: Graph) -> list[LintResult]:
+    def _check_inverse_property_inconsistency(self, graph: Graph) -> list[LintResult]:
         """Find inverse property relationships that are not symmetric."""
         issues = []
         reported: set[str] = set()
@@ -1030,7 +1096,7 @@ class OntologyLinter:
 
         return issues
 
-    async def _check_missing_english_label(self, graph: Graph) -> list[LintResult]:
+    def _check_missing_english_label(self, graph: Graph) -> list[LintResult]:
         """
         Find resources with labels but none in English.
 
@@ -1074,7 +1140,7 @@ class OntologyLinter:
 
         return issues
 
-    async def _check_missing_language_tag(self, graph: Graph) -> list[LintResult]:
+    def _check_missing_language_tag(self, graph: Graph) -> list[LintResult]:
         """
         Find label/annotation predicates with plain literals or xsd:string
         instead of language-tagged literals.
@@ -1128,7 +1194,7 @@ class OntologyLinter:
 
         return issues
 
-    async def _check_redundant_regional_label(self, graph: Graph) -> list[LintResult]:
+    def _check_redundant_regional_label(self, graph: Graph) -> list[LintResult]:
         """
         Find annotations where regional language variants have identical values.
 
@@ -1203,7 +1269,7 @@ class OntologyLinter:
 
         return issues
 
-    async def _check_missing_type_declaration(self, graph: Graph) -> list[LintResult]:
+    def _check_missing_type_declaration(self, graph: Graph) -> list[LintResult]:
         """
         Find resources that appear as subjects but have no rdf:type declaration.
 
@@ -1212,25 +1278,13 @@ class OntologyLinter:
         """
         issues: list[LintResult] = []
 
-        # Determine the ontology's base namespace from the graph
-        base_ns_candidates: set[str] = set()
+        # An ontology IRI without a trailing separator may own names of both forms.
+        namespaces: tuple[str, ...] = ()
         for s in graph.subjects(RDF.type, OWL.Ontology):
             if isinstance(s, URIRef):
                 stripped = str(s).rstrip("/#")
-                base_ns_candidates.add(stripped + "#")
-                base_ns_candidates.add(stripped + "/")
+                namespaces = (stripped + "#", stripped + "/")
                 break
-
-        base_ns = None
-        if base_ns_candidates:
-            # Pick the candidate that actually contains subjects
-            for candidate in base_ns_candidates:
-                if any(str(subj).startswith(candidate) for subj in self._uri_subjects):
-                    base_ns = candidate
-                    break
-            # Fallback to first candidate if neither matches
-            if not base_ns:
-                base_ns = next(iter(base_ns_candidates))
 
         # Well-known vocabulary namespaces to skip
         skip_prefixes = {
@@ -1247,7 +1301,7 @@ class OntologyLinter:
         }
 
         # If no owl:Ontology found, infer from most common namespace
-        if not base_ns:
+        if not namespaces:
             from collections import Counter
 
             ns_counts: Counter[str] = Counter()
@@ -1260,16 +1314,16 @@ class OntologyLinter:
                 elif "/" in iri:
                     ns_counts[iri[: iri.rindex("/") + 1]] += 1
             if ns_counts:
-                base_ns = ns_counts.most_common(1)[0][0]
+                namespaces = (ns_counts.most_common(1)[0][0],)
 
-        if not base_ns:
+        if not namespaces:
             return issues
 
         for subject in self._uri_subjects:
             iri = str(subject)
 
             # Only check IRIs in the ontology's own namespace
-            if not iri.startswith(base_ns):
+            if not iri.startswith(namespaces):
                 continue
 
             # Skip if it's a well-known vocabulary term

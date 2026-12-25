@@ -4,7 +4,6 @@ import json
 import logging
 import uuid
 from typing import Annotated, Literal
-from urllib.parse import unquote
 from uuid import UUID
 
 import pydantic
@@ -15,6 +14,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from starlette.responses import Response
 
 from ontokit.api.dependencies import load_project_graph, resolve_branch, verify_project_access
+from ontokit.api.utils.iri import iri_from_path
 from ontokit.api.utils.redis import get_arq_pool
 from ontokit.core.auth import OptionalUser, RequiredUser
 from ontokit.core.constants import QUALITY_JOB_STATUS_TTL_SECONDS, QUALITY_UPDATES_CHANNEL
@@ -100,7 +100,7 @@ async def get_entity_references(
 ) -> CrossReferencesResponse:
     """Get all cross-references to a specific entity."""
     await verify_project_access(project_id, db, user)
-    decoded_iri = unquote(iri)
+    decoded_iri = iri_from_path(iri)
     graph, _ = await load_project_graph(project_id, branch, db)
     return get_cross_references(graph, decoded_iri)
 

@@ -679,18 +679,23 @@ async def check_all_projects_normalization(ctx: dict[str, Any]) -> dict[str, Any
     try:
         # Get all projects with ontology files
         result = await db.execute(select(Project).where(Project.source_file_path.isnot(None)))
-        projects = result.scalars().all()
+        # A rollback expires every loaded project, so keep the ids apart.
+        projects = [(project.id, project) for project in result.scalars().all()]
 
         storage = get_storage_service()
         norm_service = NormalizationService(db, storage)
 
         projects_needing_normalization = []
 
-        for project in projects:
+        for project_id, project in projects:
             try:
+                # The check only reads. A clean transaction for each project keeps one
+                # database error, which the check may have swallowed, from failing the rest.
+                await db.rollback()
+                await db.refresh(project)
                 status = await norm_service.check_normalization_status(project)
                 if status["needs_normalization"]:
-                    projects_needing_normalization.append(str(project.id))
+                    projects_needing_normalization.append(str(project_id))
 
                     # Publish status update
                     await redis.publish(
@@ -698,13 +703,13 @@ async def check_all_projects_normalization(ctx: dict[str, Any]) -> dict[str, Any
                         json.dumps(
                             {
                                 "type": "normalization_status",
-                                "project_id": str(project.id),
+                                "project_id": str(project_id),
                                 "needs_normalization": True,
                             }
                         ),
                     )
             except Exception as e:
-                logger.warning(f"Failed to check normalization for project {project.id}: {e}")
+                logger.warning(f"Failed to check normalization for project {project_id}: {e}")
 
         logger.info(
             f"Normalization check complete: {len(projects_needing_normalization)} of "
