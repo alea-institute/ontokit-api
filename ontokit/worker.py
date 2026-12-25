@@ -1846,7 +1846,10 @@ class WorkerSettings:
         run_single_entity_embed_task,
         run_batch_entity_embed_task,
         run_translation_label_diff_task,
-        run_translation_backfill_task,
+        func(
+            run_translation_backfill_task,
+            timeout=settings.translation_backfill_timeout_seconds,
+        ),
         func(run_translation_entity_task, max_tries=TRANSLATION_ENTITY_MAX_TRIES),
         run_remote_check_task,
         # KTD14: bounded under both the 300s worker default and the 5-minute

@@ -447,9 +447,9 @@ async def test_backfill_launch_queue_failure_removes_job_and_returns_503(
 
     assert exc.value.status_code == 503
     assert exc.value.detail == "Background job queue unavailable"
-    # active-job lookup, then the compensating DELETE of the claimed row
-    assert mock_db_session.execute.await_count == 2
-    delete_stmt = str(mock_db_session.execute.await_args_list[1].args[0])
+    # stale-job sweep, active-job lookup, then the compensating DELETE of the claimed row
+    assert mock_db_session.execute.await_count == 3
+    delete_stmt = str(mock_db_session.execute.await_args_list[2].args[0])
     assert delete_stmt.startswith("DELETE FROM translation_jobs")
     assert mock_db_session.commit.await_count == 2
 

@@ -154,6 +154,10 @@ class Settings(BaseSettings):
     # that default. Jobs still marked active well past this are failed as stale.
     embedding_job_timeout_seconds: int = Field(default=7200, ge=60)
 
+    # arq timeout for one translation backfill. It makes two to four provider
+    # calls per literal, one literal at a time, so 300 s covers only a few dozen.
+    translation_backfill_timeout_seconds: int = Field(default=7200, ge=60)
+
     # --- GitHub mirror (R3, R16) ---
     # System-owned machine identity that pushes the mirror. When empty, sync
     # falls back to the connecting user's stored PAT with a deprecation
