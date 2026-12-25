@@ -114,6 +114,10 @@ def _github_review_key(pull_request_id: UUID, github_review_id: int) -> UUID:
     return uuid.uuid5(pull_request_id, f"github-review:{github_review_id}")
 
 
+# Names GitHub as the actor when no OntoKit account did the work.
+GITHUB_ACTOR = "github"
+
+
 class PullRequestService:
     """Service for pull request CRUD operations, reviews, and comments."""
 
@@ -2405,8 +2409,7 @@ class PullRequestService:
                     # made. A recorded merge is final and keeps its own time.
                     if pr.status != PRStatus.MERGED.value:
                         if pr_data.get("merged"):
-                            pr.status = PRStatus.MERGED.value
-                            pr.merged_at = datetime.now(UTC)
+                            await self._record_github_merge(project_id, pr, pr_data)
                         else:
                             pr.status = PRStatus.CLOSED.value
                     await self.db.commit()
@@ -2432,6 +2435,22 @@ class PullRequestService:
             pr.title = pr_data["title"]
             pr.description = pr_data.get("body")
             await self.db.commit()
+
+    async def _record_github_merge(
+        self, project_id: UUID, pr: PullRequest, pr_data: dict[str, Any]
+    ) -> None:
+        """Record a merge that GitHub made, and resolve its suggestion if the work is here."""
+        from ontokit.services.suggestion_service import SuggestionService
+
+        login = (pr_data.get("merged_by") or {}).get("login")
+        pr.status = PRStatus.MERGED.value
+        pr.merged_at = datetime.now(UTC)
+        pr.merged_by = f"{GITHUB_ACTOR}:{login}" if login else GITHUB_ACTOR
+        # The sync usually brings the commits later, and finds them by these.
+        pr.merge_commit_hash = pr_data.get("merge_commit_sha")
+        pr.head_commit_hash = (pr_data.get("head") or {}).get("sha")
+        if self.git_service.repository_exists(project_id):
+            await SuggestionService(self.db, self.git_service).finish_github_merge(project_id, pr)
 
     async def handle_github_review_webhook(
         self, project_id: UUID, action: str, review_data: dict[str, Any], pr_data: dict[str, Any]
