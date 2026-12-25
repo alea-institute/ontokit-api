@@ -70,6 +70,7 @@ from ontokit.schemas.pull_request import (
 from ontokit.services.branch_lock import (
     acquire_pull_request_allocation_db_lock,
     branch_write_lock,
+    branch_write_locks,
     pull_request_write_locks,
 )
 from ontokit.services.change_history_reconciler import enqueue_change_history
@@ -512,16 +513,19 @@ class PullRequestService:
                 detail="Only the author or admins can close this pull request",
             )
 
-        if pr.status != PRStatus.OPEN.value:
-            raise HTTPException(
-                status_code=status.HTTP_400_BAD_REQUEST,
-                detail="Pull request is already closed or merged",
-            )
+        async with branch_write_lock(self.db, project_id, pr.source_branch):
+            # A merge may have settled this pull request while we waited.
+            await self.db.refresh(pr)
+            if pr.status != PRStatus.OPEN.value:
+                raise HTTPException(
+                    status_code=status.HTTP_400_BAD_REQUEST,
+                    detail="Pull request is already closed or merged",
+                )
 
-        pr.status = PRStatus.CLOSED.value
+            pr.status = PRStatus.CLOSED.value
 
-        # The local transition is authoritative and commits before network I/O.
-        await self.db.commit()
+            # The local transition is authoritative and commits before network I/O.
+            await self.db.commit()
         await self.db.refresh(pr)
         await self._sync_pull_request_to_github(project_id, pr)
 
@@ -1096,11 +1100,7 @@ class PullRequestService:
         """Apply the shared merge checks and effects after caller authorization."""
         project_id = project.id
         pr_number = pr.pr_number
-        if pr.status != PRStatus.OPEN.value:
-            raise HTTPException(
-                status_code=status.HTTP_400_BAD_REQUEST,
-                detail="Pull request is not open",
-            )
+        self._require_open_for_merge(pr)
 
         # Check approval requirements
         approval_count = sum(1 for r in pr.reviews if r.status == ReviewStatus.APPROVED.value)
@@ -1115,8 +1115,14 @@ class PullRequestService:
 
         # Hold the target branch from the ref move through the commit that
         # records the merge. Change-history reconciliation takes the same lock,
-        # so it attributes the merge commit to this pull request's author.
-        async with branch_write_lock(self.db, project_id, pr.target_branch):
+        # so it attributes the merge commit to this pull request's author. The
+        # source branch lock serializes this merge with close, reopen, and saves.
+        source_branch, target_branch = pr.source_branch, pr.target_branch
+        async with branch_write_locks(self.db, project_id, {source_branch, target_branch}):
+            # The object fetched before waiting for the locks may be stale.
+            await self.db.refresh(pr)
+            self._require_open_for_merge(pr)
+
             # Capture commit hashes before merge
             branches = self.git_service.list_branches(project_id)
             branch_map = {b.name: b for b in branches}
@@ -1133,14 +1139,24 @@ class PullRequestService:
                 merge_request.merge_message or f"Merge pull request #{pr_number}: {pr.title}"
             )
             author_name, author_email = await resolve_commit_author(self.db, user)
-            merge_result = self.git_service.merge_branch(
-                project_id=project_id,
-                source=pr.source_branch,
-                target=pr.target_branch,
-                message=merge_message,
-                author_name=author_name,
-                author_email=author_email,
-            )
+            try:
+                merge_result = self.git_service.merge_branch(
+                    project_id=project_id,
+                    source=source_branch,
+                    target=target_branch,
+                    message=merge_message,
+                    author_name=author_name,
+                    author_email=author_email,
+                )
+            except ValueError as e:
+                await self.db.rollback()
+                raise GuidedHTTPException(
+                    status_code=status.HTTP_409_CONFLICT,
+                    detail=f"Merge failed: {e}",
+                    code="merge_failed",
+                    message="The pull request could not be merged.",
+                    recovery="Check that the source and target branches still exist, then try again or close the pull request.",
+                ) from e
 
             if not merge_result.success:
                 # Release the transaction-scoped branch lock with the refusal.
@@ -1162,26 +1178,21 @@ class PullRequestService:
             pr.base_commit_hash = base_commit_hash
             pr.head_commit_hash = head_commit_hash
 
-            # Delete source branch if requested
-            if merge_request.delete_source_branch:
-                try:
-                    self.git_service.delete_branch(project_id, pr.source_branch)
-                    # Clean up branch metadata
-                    await self.db.execute(
-                        sa_delete(BranchMetadata).where(
-                            BranchMetadata.project_id == project_id,
-                            BranchMetadata.branch_name == pr.source_branch,
-                        )
-                    )
-                except Exception as e:
-                    logger.warning(f"Failed to delete source branch: {e}")
-
             # Persist the authoritative local merge and its replayable GitHub title
             # before the best-effort remote operation.
             pr.github_sync_merge_title = merge_message
-            await self.db.commit()
+            try:
+                await self.db.commit()
+            except Exception:
+                self._undo_unrecorded_merge(
+                    project_id, target_branch, base_commit_hash, merge_result.merge_commit_hash
+                )
+                raise
+        # Only a recorded merge may cost the source branch.
+        if merge_request.delete_source_branch:
+            await self._delete_merged_source_branch(project_id, source_branch, head_commit_hash)
         if merge_result.merge_commit_hash != base_commit_hash:
-            await enqueue_change_history(project_id, pr.target_branch)
+            await enqueue_change_history(project_id, target_branch)
         await self.db.refresh(pr)
         await self._sync_pull_request_to_github(
             project_id,
@@ -1208,6 +1219,65 @@ class PullRequestService:
             merged_at=merged_at,
             merge_commit_hash=merge_result.merge_commit_hash,
         )
+
+    @staticmethod
+    def _require_open_for_merge(pr: PullRequest) -> None:
+        if pr.status != PRStatus.OPEN.value:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="Pull request is not open",
+            )
+
+    def _undo_unrecorded_merge(
+        self,
+        project_id: UUID,
+        target_branch: str,
+        base_commit_hash: str | None,
+        merge_commit_hash: str | None,
+    ) -> None:
+        """Move the target branch back after the database refused the merge record."""
+        if not base_commit_hash or not merge_commit_hash or base_commit_hash == merge_commit_hash:
+            return
+        restored = False
+        try:
+            restored = self.git_service.restore_branch_head(
+                project_id,
+                target_branch,
+                expected_head=merge_commit_hash,
+                target_head=base_commit_hash,
+            )
+        except Exception:
+            logger.exception("Git compensation raised for project %s", project_id)
+        if not restored:
+            logger.critical(
+                "Merge commit %s on project %s branch %s has no database record and could not "
+                "be undone; operator reconciliation is required",
+                merge_commit_hash,
+                project_id,
+                target_branch,
+            )
+
+    async def _delete_merged_source_branch(
+        self, project_id: UUID, source_branch: str, merged_head: str | None
+    ) -> None:
+        """Delete a merged source branch unless someone committed to it since the merge."""
+        async with branch_write_lock(self.db, project_id, source_branch):
+            try:
+                heads = {b.name: b.commit_hash for b in self.git_service.list_branches(project_id)}
+                if heads.get(source_branch) != merged_head:
+                    logger.warning("Kept a source branch that moved after its merge")
+                else:
+                    self.git_service.delete_branch(project_id, source_branch)
+                    await self.db.execute(
+                        sa_delete(BranchMetadata).where(
+                            BranchMetadata.project_id == project_id,
+                            BranchMetadata.branch_name == source_branch,
+                        )
+                    )
+            except Exception as e:
+                logger.warning(f"Failed to delete source branch: {e}")
+            # Release the transaction-scoped branch lock.
+            await self.db.commit()
 
     # Reviews
 

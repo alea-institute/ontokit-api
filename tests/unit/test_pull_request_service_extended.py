@@ -439,6 +439,7 @@ class TestClosePullRequestGitHubSync:
         mock_db.execute.side_effect = [
             _project_result(project),
             _pr_result(pr),
+            _scalar_result(None),  # source branch lock
             _project_result(project),
         ]
         service._sync_pull_request_to_github = AsyncMock()  # type: ignore[method-assign]
@@ -527,12 +528,15 @@ class TestMergePullRequestExtended:
         merge_result.merge_commit_hash = "ccc"
         mock_git_service.merge_branch.return_value = merge_result
 
-        # DB calls: _get_project, _get_pr, target branch lock, sa_delete(BranchMetadata),
+        # DB calls: _get_project, _get_pr, both branch locks, then the source lock and
+        # sa_delete(BranchMetadata) once the merge is durable,
         # _get_github_integration
         mock_db.execute.side_effect = [
             _project_result(project),
             _pr_result(pr),
-            MagicMock(),  # advisory lock result (ignored)
+            MagicMock(),  # source branch lock
+            MagicMock(),  # target branch lock
+            MagicMock(),  # source branch lock for the deletion
             MagicMock(),  # sa_delete result (ignored)
             _scalar_result(None),  # _get_github_integration (no GitHub)
         ]
@@ -577,7 +581,8 @@ class TestMergePullRequestExtended:
         mock_db.execute.side_effect = [
             _project_result(project),
             _pr_result(pr),
-            MagicMock(),  # advisory lock result (ignored)
+            MagicMock(),  # source branch lock
+            MagicMock(),  # target branch lock
             _scalar_result(None),  # _get_github_integration
         ]
 
@@ -2187,7 +2192,8 @@ class TestMergePullRequestGitHubSync:
         mock_db.execute.side_effect = [
             _project_result(project),
             _pr_result(pr),
-            MagicMock(),  # advisory lock result (ignored)
+            MagicMock(),  # source branch lock
+            MagicMock(),  # target branch lock
         ]
         service._sync_pull_request_to_github = AsyncMock()  # type: ignore[method-assign]
 
@@ -2228,6 +2234,7 @@ class TestCloseReopenExceptionHandling:
         mock_db.execute.side_effect = [
             _project_result(project),
             _pr_result(pr),
+            _scalar_result(None),  # source branch lock
             _project_result(project),  # _to_pr_response
         ]
         mock_db.refresh = AsyncMock()
