@@ -55,6 +55,7 @@ def _make_project(
     project.is_public = is_public
     project.owner_id = owner_id
     project.source_file_path = f"projects/{project_id}/ontology.ttl"
+    project.git_file_path = None
     project.ontology_iri = "http://example.org/ontology"
     project.label_preferences = None
     project.normalization_report = None
@@ -2317,6 +2318,7 @@ async def test_repeated_renames_edit_the_same_language_title(
     project.name = "Bravo"
     project.description = "Bleu"
     project.source_file_path = "ontologies/projects/abc/ontology.ttl"
+    project.git_file_path = None
     project.github_integration = None
     mock_result = MagicMock()
     mock_result.scalar_one_or_none.return_value = project
