@@ -9,6 +9,7 @@ from collections.abc import Generator
 from datetime import UTC, datetime
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock, patch
+from urllib.parse import urlencode
 from uuid import UUID
 
 import pytest
@@ -32,6 +33,7 @@ from ontokit.schemas.pull_request import (
     ReviewListResponse,
     ReviewResponse,
 )
+from ontokit.services.pull_request_service import PullRequestService
 
 PROJECT_ID = "12345678-1234-5678-1234-567812345678"
 PROJECT_UUID = UUID(PROJECT_ID)
@@ -508,6 +510,85 @@ class TestGitHubWebhook:
         mock_result = MagicMock()
         mock_result.scalar_one_or_none.return_value = integration
         svc.db.execute.return_value = mock_result
+
+    @pytest.mark.asyncio
+    async def test_advertised_url_reaches_this_endpoint(
+        self, svc_client: tuple[TestClient, AsyncMock]
+    ) -> None:
+        """Owners paste this address into GitHub, so it must be the real route."""
+        client, svc = svc_client
+        self._setup_integration(svc)
+        service = PullRequestService(AsyncMock(), git_service=MagicMock())
+        owner = MagicMock(id="owner")
+        with (
+            patch.object(
+                service, "_get_project", AsyncMock(return_value=MagicMock(owner_id="owner"))
+            ),
+            patch.object(
+                service, "_get_github_integration", AsyncMock(return_value=_make_integration())
+            ),
+        ):
+            url = (await service.get_webhook_secret(PROJECT_UUID, owner))["webhook_url"]
+        assert url is not None
+        body = b"{}"
+
+        resp = client.post(
+            url,
+            content=body,
+            headers={
+                "x-hub-signature-256": _sign("test-secret", body),
+                "x-github-event": "ping",
+                "content-type": "application/json",
+            },
+        )
+
+        assert resp.status_code == 200
+
+    # --- Payload encoding ---
+
+    def _post_raw(self, client: TestClient, body: bytes, content_type: str) -> Any:
+        return client.post(
+            self.WEBHOOK_URL,
+            content=body,
+            headers={
+                "x-hub-signature-256": _sign("test-secret", body),
+                "x-github-event": "pull_request",
+                "content-type": content_type,
+            },
+        )
+
+    def test_form_encoded_payload_is_accepted(
+        self, svc_client: tuple[TestClient, AsyncMock]
+    ) -> None:
+        """GitHub's default content type for a webhook added by hand."""
+        client, svc = svc_client
+        self._setup_integration(svc)
+        pull = {"number": 42, "title": "A & B = 100% \u00e9"}
+        body = urlencode({"payload": json.dumps({"action": "edited", "pull_request": pull})})
+
+        resp = self._post_raw(client, body.encode(), "application/x-www-form-urlencoded")
+
+        assert resp.status_code == 200
+        svc.handle_github_pr_webhook.assert_awaited_once_with(PROJECT_UUID, "edited", pull)
+
+    @pytest.mark.parametrize(
+        ("body", "content_type"),
+        [
+            (b"not json", "application/json"),
+            (b"[]", "application/json"),
+            (b"\xff", "application/json"),
+            (b"other=1", "application/x-www-form-urlencoded"),
+            (b"", "application/x-www-form-urlencoded"),
+        ],
+    )
+    def test_undecodable_payload_returns_400(
+        self, svc_client: tuple[TestClient, AsyncMock], body: bytes, content_type: str
+    ) -> None:
+        client, svc = svc_client
+        self._setup_integration(svc)
+
+        assert self._post_raw(client, body, content_type).status_code == 400
+        svc.handle_github_pr_webhook.assert_not_awaited()
 
     # --- Error cases ---
 
