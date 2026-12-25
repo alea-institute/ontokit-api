@@ -472,7 +472,11 @@ class PullRequestService:
         total = await self.db.scalar(count_query) or 0
 
         # Apply pagination and ordering
-        query = query.order_by(PullRequest.created_at.desc()).offset(skip).limit(limit)
+        query = (
+            query.order_by(PullRequest.created_at.desc(), PullRequest.pr_number.desc())
+            .offset(skip)
+            .limit(limit)
+        )
 
         result = await self.db.execute(query)
         prs = result.scalars().all()
