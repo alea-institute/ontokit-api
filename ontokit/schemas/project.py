@@ -232,12 +232,15 @@ class RevisionCommit(BaseModel):
 
     hash: str
     short_hash: str
-    message: str = Field(..., max_length=5000)
+    # Commit text is unbounded here: merges accept messages far longer than any
+    # display limit, and cloned history can hold anything. A bound would fail the
+    # whole listing over one commit.
+    message: str
     author_name: str | None = Field(
-        ..., max_length=255, description="Null for readers who are not project members."
+        ..., description="Null for readers who are not project members."
     )
     author_email: str | None = Field(
-        ..., max_length=320, description="Null for readers who are not project members."
+        ..., description="Null for readers who are not project members."
     )
     timestamp: str
     is_merge: bool = False
@@ -301,7 +304,8 @@ class BranchInfo(BaseModel):
     is_current: bool = False
     is_default: bool = False
     commit_hash: str | None = None
-    commit_message: str | None = Field(default=None, max_length=5000)
+    # Unbounded for the same reason as RevisionCommit.message.
+    commit_message: str | None = None
     commit_date: datetime | None = None
     commits_ahead: int = 0
     commits_behind: int = 0

@@ -26,6 +26,8 @@ cleanup() {
         [[ -f $root/compose.yaml ]] &&
             docker compose --project-directory "$root" down -v --remove-orphans >/dev/null 2>&1
     done
+    docker volume rm "ontokit-rehearsal-src-$$_git_repos" \
+        "ontokit-rehearsal-src-$$_postgres_data" >/dev/null 2>&1 || true
     rm -rf -- "$TMP_ROOT"
 }
 trap cleanup EXIT
@@ -95,6 +97,10 @@ write_stack "$TARGET_ROOT" "ontokit-rehearsal-dst-$$"
 install_script backup-dev.sh "$SOURCE_ROOT"
 install_script restore-dev.sh "$TARGET_ROOT"
 
+# Like the EU host: some volumes predate Compose and carry no labels.
+for unlabelled in git_repos postgres_data; do
+    docker volume create "ontokit-rehearsal-src-$$_$unlabelled" >/dev/null
+done
 dc "$SOURCE_ROOT" up -d --quiet-pull >/dev/null 2>&1 || fail 'source stack did not start'
 wait_ready "$SOURCE_ROOT"
 psql_in "$SOURCE_ROOT" -c "CREATE ROLE ontokit LOGIN PASSWORD 'x'" \
@@ -120,6 +126,8 @@ bash "$TMP_ROOT/backup-dev.sh" "$BACKUP_DIR" --stop-writers >/dev/null ||
 (cd "$BACKUP_DIR" && sha256sum --check --quiet SHA256SUMS) || fail 'SHA256SUMS does not verify'
 grep -qx "alembic_revision=$ALEMBIC_REVISION" "$BACKUP_DIR/MANIFEST" ||
     fail 'MANIFEST lacks the alembic revision'
+grep -qx "volumes_identified_by_name=ontokit-rehearsal-src-$$_git_repos,ontokit-rehearsal-src-$$_postgres_data" \
+    "$BACKUP_DIR/MANIFEST" || fail 'MANIFEST does not name the unlabelled volumes'
 grep -qx 'mode=writers-stopped' "$BACKUP_DIR/MANIFEST" || fail 'MANIFEST lacks the backup mode'
 [[ $(stat -c %a "$BACKUP_DIR") == 700 ]] || fail 'backup directory is not private'
 if bash "$TMP_ROOT/backup-dev.sh" "$BACKUP_DIR" >/dev/null 2>&1; then

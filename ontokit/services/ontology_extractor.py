@@ -432,6 +432,14 @@ class DetectedMetadataProperty:
     language: str | None = None
 
 
+def _current_value_first(
+    graph: Graph, subject: URIRef, predicate: URIRef, current_value: str | None
+) -> list[Node]:
+    """List a property's values, starting with those whose text is ``current_value``."""
+    # sorted() is stable, so graph order decides between equal candidates.
+    return sorted(graph.objects(subject, predicate), key=lambda obj: str(obj) != current_value)
+
+
 class OntologyMetadataUpdater:
     """Service for updating metadata properties in ontology files."""
 
@@ -459,7 +467,7 @@ class OntologyMetadataUpdater:
     }
 
     def detect_title_property(
-        self, graph: Graph, ontology_iri: URIRef | None
+        self, graph: Graph, ontology_iri: URIRef | None, current_value: str | None = None
     ) -> DetectedMetadataProperty | None:
         """
         Detect which property is used for the ontology title.
@@ -469,6 +477,8 @@ class OntologyMetadataUpdater:
         Args:
             graph: The RDF graph to search
             ontology_iri: The ontology IRI (subject to check)
+            current_value: The text the project shows now; when the property has
+                several values, the one that equals it wins over graph order
 
         Returns:
             DetectedMetadataProperty if found, None otherwise
@@ -477,7 +487,7 @@ class OntologyMetadataUpdater:
             return None
 
         for prop_uri, prop_curie in self.TITLE_PROPERTIES:
-            for obj in graph.objects(ontology_iri, prop_uri):
+            for obj in _current_value_first(graph, ontology_iri, prop_uri, current_value):
                 value = str(obj)
                 language = None
                 if isinstance(obj, Literal) and obj.language:
@@ -493,7 +503,7 @@ class OntologyMetadataUpdater:
         return None
 
     def detect_description_property(
-        self, graph: Graph, ontology_iri: URIRef | None
+        self, graph: Graph, ontology_iri: URIRef | None, current_value: str | None = None
     ) -> DetectedMetadataProperty | None:
         """
         Detect which property is used for the ontology description.
@@ -503,6 +513,8 @@ class OntologyMetadataUpdater:
         Args:
             graph: The RDF graph to search
             ontology_iri: The ontology IRI (subject to check)
+            current_value: The text the project shows now; when the property has
+                several values, the one that equals it wins over graph order
 
         Returns:
             DetectedMetadataProperty if found, None otherwise
@@ -511,7 +523,7 @@ class OntologyMetadataUpdater:
             return None
 
         for prop_uri, prop_curie in self.DESCRIPTION_PROPERTIES:
-            for obj in graph.objects(ontology_iri, prop_uri):
+            for obj in _current_value_first(graph, ontology_iri, prop_uri, current_value):
                 value = str(obj)
                 language = None
                 if isinstance(obj, Literal) and obj.language:
@@ -547,6 +559,9 @@ class OntologyMetadataUpdater:
         filename: str,
         new_title: str | None = None,
         new_description: str | None = None,
+        *,
+        current_title: str | None = None,
+        current_description: str | None = None,
     ) -> tuple[bytes, list[str]]:
         """
         Update metadata properties in an ontology file.
@@ -562,6 +577,8 @@ class OntologyMetadataUpdater:
             filename: The original filename (used to determine input format)
             new_title: New title value (None to skip updating)
             new_description: New description value (None to skip updating)
+            current_title: Title being replaced; picks among several titles
+            current_description: Description being replaced; picks among several
 
         Returns:
             Tuple of (updated_content_bytes, list_of_changes_made)
@@ -591,7 +608,7 @@ class OntologyMetadataUpdater:
 
         # Update title if provided
         if new_title is not None:
-            title_prop = self.detect_title_property(graph, ontology_iri)
+            title_prop = self.detect_title_property(graph, ontology_iri, current_title)
             if title_prop:
                 graph.remove((ontology_iri, title_prop.property_uri, title_prop.current_term))
                 graph.add(
@@ -611,7 +628,7 @@ class OntologyMetadataUpdater:
 
         # Update description if provided
         if new_description is not None:
-            desc_prop = self.detect_description_property(graph, ontology_iri)
+            desc_prop = self.detect_description_property(graph, ontology_iri, current_description)
             if desc_prop:
                 graph.remove((ontology_iri, desc_prop.property_uri, desc_prop.current_term))
                 graph.add(

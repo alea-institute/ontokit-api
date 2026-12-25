@@ -245,7 +245,8 @@ async def sync_github_project(
     except Exception as e:
         logger.exception(f"Sync failed for project {project_id}: {e}")
         integration.sync_status = "error"
-        integration.sync_error = str(e)[:500]
+        # The project's owners and admins read this; the log keeps the details.
+        integration.sync_error = "Synchronization failed unexpectedly"
         await db.commit()
         return {"status": "error", "reason": str(e)}
 

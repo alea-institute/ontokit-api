@@ -29,6 +29,7 @@ class GitHubPRSyncIntent:
     stored_number: int | None
     stored_repo_owner: str | None
     stored_repo_name: str | None
+    claimed_numbers: frozenset[int] = frozenset()
 
 
 class GitHubPullRequestReconciler:
@@ -123,7 +124,12 @@ class GitHubPullRequestReconciler:
         repo: str,
         intent: GitHubPRSyncIntent,
     ) -> GitHubPR | None:
-        """Resolve a mirror only after checking repository, head, and base."""
+        """Resolve a mirror only after checking repository, head, and base.
+
+        A branch name can be reused, so an exact match may still belong to an
+        earlier pull request: one another local record mirrors, or one GitHub
+        has already merged and will not reopen.
+        """
         stored_repo_matches = intent.stored_repo_owner in (
             None,
             owner,
@@ -147,7 +153,11 @@ class GitHubPullRequestReconciler:
             base=intent.base,
         )
         exact_matches = [
-            candidate for candidate in candidates if self._is_exact_match(candidate, intent)
+            candidate
+            for candidate in candidates
+            if self._is_exact_match(candidate, intent)
+            and candidate.number not in intent.claimed_numbers
+            and (intent.state == "merged" or not candidate.merged)
         ]
         if not exact_matches:
             return None

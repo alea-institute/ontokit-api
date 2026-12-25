@@ -1,6 +1,7 @@
 """Business logic for remote sync configuration and event management."""
 
 import logging
+from datetime import UTC, datetime, timedelta
 from uuid import UUID
 
 from arq.jobs import Job, JobStatus
@@ -23,6 +24,10 @@ from ontokit.schemas.remote_sync import (
 from ontokit.services.project_service import get_project_service
 
 logger = logging.getLogger(__name__)
+
+# A check runs under the worker's five-minute job timeout. One that has not
+# reported back by now lost its worker, which could not record the failure.
+STALE_CHECK_AFTER = timedelta(minutes=30)
 
 
 class RemoteSyncService:
@@ -134,9 +139,11 @@ class RemoteSyncService:
         """Trigger a manual remote sync check via background job."""
         await self._verify_access(project_id, user, require_admin=True)
 
-        # Verify config exists
+        # Verify config exists; the row lock admits one concurrent trigger.
         result = await self.db.execute(
-            select(RemoteSyncConfig).where(RemoteSyncConfig.project_id == project_id)
+            select(RemoteSyncConfig)
+            .where(RemoteSyncConfig.project_id == project_id)
+            .with_for_update()
         )
         config = result.scalar_one_or_none()
 
@@ -146,7 +153,9 @@ class RemoteSyncService:
                 detail="Remote sync not configured for this project",
             )
 
-        if config.status == "checking":
+        now = datetime.now(UTC)
+        checking_since = config.updated_at or config.created_at
+        if config.status == "checking" and now - checking_since < STALE_CHECK_AFTER:
             raise HTTPException(
                 status_code=status.HTTP_409_CONFLICT,
                 detail="A remote check is already in progress",
@@ -154,11 +163,16 @@ class RemoteSyncService:
 
         # Update status to checking
         config.status = "checking"
+        config.updated_at = now
         await self.db.commit()
 
         # Enqueue background job
-        pool = await get_arq_pool()
-        job = await pool.enqueue_job("run_remote_check_task", str(project_id))
+        try:
+            pool = await get_arq_pool()
+            job = await pool.enqueue_job("run_remote_check_task", str(project_id))
+        except Exception:
+            logger.exception("Failed to queue remote check for project %s", project_id)
+            job = None
 
         if job is None:
             config.status = "error"

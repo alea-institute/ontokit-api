@@ -27,13 +27,18 @@ from ontokit.core.constants import (
     PR_PARTY_CREDENTIAL_REWRAP_CONFIRMATION,
     PR_PARTY_CREDENTIAL_REWRAP_DRY_RUN_JOB_ID,
     PR_PARTY_CREDENTIAL_REWRAP_TASK,
+    QUALITY_JOB_INTERRUPTED_MESSAGE,
+    QUALITY_JOB_STATUS_TTL_SECONDS,
+    QUALITY_JOB_TIMEOUT_SECONDS,
     QUALITY_UPDATES_CHANNEL,
     REMOTE_SYNC_UPDATES_CHANNEL,
+    WORKER_JOB_TIMEOUT_SECONDS,
 )
 from ontokit.core.redis import get_redis_settings
 from ontokit.git.bare_repository import BareGitRepositoryService
-from ontokit.models.lint import LintIssue, LintRun, LintRunStatus
+from ontokit.models.lint import LINT_RUN_TIMEOUT_MESSAGE, LintIssue, LintRun, LintRunStatus
 from ontokit.models.lint_config import ProjectLintConfig
+from ontokit.models.ontology_index import IndexingStatus
 from ontokit.models.project import Project, get_git_ontology_path
 from ontokit.models.pull_request import GitHubIntegration
 from ontokit.services.ai_origin_service import AIOriginService
@@ -99,6 +104,12 @@ def _parse_and_run_consistency_check(
     return run_consistency_check(graph, project_id, branch)
 
 
+# Waits grow by 15 s a try and total 11 minutes, longer than the 10 minutes after
+# which a dead run's hold on the index expires.
+ONTOLOGY_INDEX_RETRY_SECONDS = 15
+ONTOLOGY_INDEX_MAX_TRIES = 10
+
+
 async def run_ontology_index_task(
     ctx: dict[str, Any],
     project_id: str,
@@ -112,15 +123,25 @@ async def run_ontology_index_task(
         ctx: ARQ context with db session and services
         project_id: The project UUID to index
         branch: The branch to index
-        commit_hash: The commit hash to record (if None, determined from git)
+        commit_hash: The commit that prompted the job. The index records the
+            branch head it actually loaded; this is only a fallback.
 
     Returns:
         Dict with entity_count and status
+
+    Raises:
+        Retry: another run held the index, or the branch moved while this one
+            loaded it. Either way the index does not yet show the branch head.
     """
     db: AsyncSession = ctx["db"]
     redis: ArqRedis = ctx["redis"]
 
     project_uuid = UUID(project_id)
+    job_try: int = ctx.get("job_try", 1)
+
+    from ontokit.services.ontology_index import IndexingInProgressError, OntologyIndexService
+
+    index_service = OntologyIndexService(db)
 
     try:
         # Verify project exists (eagerly load github_integration for file path)
@@ -139,6 +160,33 @@ async def run_ontology_index_task(
         if not project.source_file_path and not project.github_integration:
             raise ValueError(f"Project {project_id} has no ontology file")
 
+        git_service = BareGitRepositoryService()
+        in_git = git_service.repository_exists(project_uuid)
+
+        def branch_head() -> str | None:
+            try:
+                return git_service.get_repository(project_uuid).get_branch_commit_hash(branch)
+            except Exception:
+                return None
+
+        # Read before loading: if the branch moves in between, the recorded hash is
+        # too old (and gets corrected below), never too new.
+        head = branch_head() if in_git else None
+
+        if job_try > 1 and head is not None:
+            index_status = await index_service.get_index_status(project_uuid, branch)
+            if (
+                index_status is not None
+                and index_status.status == IndexingStatus.READY.value
+                and index_status.commit_hash == head
+            ):
+                # The run this one waited for has already indexed the head.
+                return {
+                    "entity_count": index_status.entity_count,
+                    "status": "completed",
+                    "commit_hash": head,
+                }
+
         logger.info("Starting ontology index for project %s branch %s", project_id, branch)
 
         # Notify start
@@ -151,18 +199,11 @@ async def run_ontology_index_task(
         storage = get_storage_service()
         ontology_service = get_ontology_service(storage)
 
-        git_service = BareGitRepositoryService()
-        if git_service.repository_exists(project_uuid):
+        if in_git:
             graph = await ontology_service.load_from_git(
                 project_uuid, branch, filename, git_service
             )
-            # Determine commit hash from git if not provided
-            if commit_hash is None:
-                try:
-                    repo = git_service.get_repository(project_uuid)
-                    commit_hash = repo.get_branch_commit_hash(branch)
-                except Exception:
-                    commit_hash = "unknown"
+            commit_hash = head or commit_hash or "unknown"
         elif project.source_file_path:
             graph = await ontology_service.load_from_storage(
                 project_uuid, project.source_file_path, branch
@@ -173,10 +214,22 @@ async def run_ontology_index_task(
             raise ValueError(f"Project {project_id} has no git repository and no storage file")
 
         # Run indexing
-        from ontokit.services.ontology_index import OntologyIndexService
+        try:
+            entity_count = await index_service.full_reindex(
+                project_uuid, branch, graph, commit_hash
+            )
+        except IndexingInProgressError:
+            if job_try >= ONTOLOGY_INDEX_MAX_TRIES:
+                raise
+            raise Retry(defer=ONTOLOGY_INDEX_RETRY_SECONDS * job_try) from None
 
-        index_service = OntologyIndexService(db)
-        entity_count = await index_service.full_reindex(project_uuid, branch, graph, commit_hash)
+        # A slow load can finish after a newer commit's own run and overwrite it.
+        if (
+            head is not None
+            and branch_head() not in (None, head)
+            and job_try < ONTOLOGY_INDEX_MAX_TRIES
+        ):
+            raise Retry(defer=1)
 
         # Notify completion
         await redis.publish(
@@ -197,12 +250,17 @@ async def run_ontology_index_task(
             "commit_hash": commit_hash,
         }
 
-    except Exception as e:
+    except Retry:
+        raise
+
+    except BaseException as e:
+        # BaseException: ARQ's timeout arrives as CancelledError.
+        error = str(e) or "Indexing was interrupted before it finished"
         logger.exception(
             "Ontology index failed for project %s branch %s: %s",
             project_id,
             branch,
-            e,
+            error,
         )
 
         # Notify failure
@@ -213,7 +271,7 @@ async def run_ontology_index_task(
                     "type": "index_failed",
                     "project_id": project_id,
                     "branch": branch,
-                    "error": str(e),
+                    "error": error,
                 }
             ),
         )
@@ -242,6 +300,7 @@ async def run_lint_task(
 
     project_uuid = UUID(project_id)
     run: LintRun | None = None
+    run_id: UUID | None = None
 
     try:
         # Verify project exists (eagerly load github_integration for file path)
@@ -371,15 +430,27 @@ async def run_lint_task(
             "status": "completed",
         }
 
-    except Exception as e:
-        logger.exception(f"Lint run failed for project {project_id}: {e}")
+    except BaseException as e:
+        # BaseException: arq's job timeout arrives as asyncio.CancelledError, and
+        # a run left "running" would refuse every later lint of the project.
+        error = (
+            LINT_RUN_TIMEOUT_MESSAGE
+            if isinstance(e, asyncio.CancelledError)
+            else str(e) or type(e).__name__
+        )
+        logger.exception(f"Lint run failed for project {project_id}: {error}")
 
         # Update run status to failed
-        if run:
-            run.status = LintRunStatus.FAILED.value
-            run.completed_at = datetime.now(UTC)
-            run.error_message = str(e)
-            await db.commit()
+        if run is not None and run_id is not None:
+            try:
+                # A database error leaves the transaction unusable until rolled back.
+                await db.rollback()
+                run.status = LintRunStatus.FAILED.value
+                run.completed_at = datetime.now(UTC)
+                run.error_message = error
+                await db.commit()
+            except Exception:
+                logger.exception("Could not record failure for lint run %s", run_id)
 
             # Notify via pubsub that lint failed
             await redis.publish(
@@ -388,8 +459,8 @@ async def run_lint_task(
                     {
                         "type": "lint_failed",
                         "project_id": project_id,
-                        "run_id": str(run.id),
-                        "error": str(e),
+                        "run_id": str(run_id),
+                        "error": error,
                     }
                 ),
             )
@@ -568,8 +639,10 @@ async def run_normalization_task(
             "status": "completed",
         }
 
-    except Exception as e:
-        logger.exception(f"Normalization failed for project {project_id}: {e}")
+    except BaseException as e:
+        # BaseException: ARQ's timeout arrives as CancelledError.
+        error = str(e) or "Normalization was cancelled or ran out of time"
+        logger.exception(f"Normalization failed for project {project_id}: {error}")
 
         # Notify failure
         await redis.publish(
@@ -578,14 +651,17 @@ async def run_normalization_task(
                 {
                     "type": "normalization_failed",
                     "project_id": project_id,
-                    "error": str(e),
+                    "error": error,
                 }
             ),
         )
 
+        if not isinstance(e, Exception):
+            raise
+
         return {
             "project_id": project_id,
-            "error": str(e),
+            "error": error,
             "status": "failed",
         }
 
@@ -759,14 +835,21 @@ async def run_consistency_check_task(
         # (avoids double-pickling the Graph object across process boundaries)
         loop = asyncio.get_running_loop()
         with ProcessPoolExecutor(max_workers=1) as pool:
-            check_result = await loop.run_in_executor(
-                pool,
-                _parse_and_run_consistency_check,
-                content_str,
-                rdf_format,
-                project_id,
-                branch,
-            )
+            try:
+                check_result = await loop.run_in_executor(
+                    pool,
+                    _parse_and_run_consistency_check,
+                    content_str,
+                    rdf_format,
+                    project_id,
+                    branch,
+                )
+            except asyncio.CancelledError:
+                # Leaving the block waits for the process, and that wait stops the
+                # whole event loop. End the process first.
+                for process in list((getattr(pool, "_processes", None) or {}).values()):
+                    process.kill()
+                raise
 
         # Cache result in Redis and clear the pending status key
         result_json = check_result.model_dump_json()
@@ -804,19 +887,21 @@ async def run_consistency_check_task(
             "status": "completed",
         }
 
-    except Exception as e:
+    except BaseException as e:
+        # BaseException: ARQ's timeout arrives as CancelledError.
+        error = str(e) or QUALITY_JOB_INTERRUPTED_MESSAGE
         logger.exception(
             "Consistency check failed for project %s branch %s: %s",
             project_id,
             branch,
-            e,
+            error,
         )
         if job_id:
             # Write a short-lived failed status so polling clients can surface the error
             await redis.set(
                 f"quality_job_status:{project_id}:{job_id}",
-                json.dumps({"state": "failed", "error": str(e)}),
-                ex=600,
+                json.dumps({"state": "failed", "error": error}),
+                ex=QUALITY_JOB_STATUS_TTL_SECONDS,
             )
         await redis.publish(
             QUALITY_UPDATES_CHANNEL,
@@ -826,7 +911,7 @@ async def run_consistency_check_task(
                     "project_id": project_id,
                     "branch": branch,
                     "job_id": job_id,
-                    "error": str(e),
+                    "error": error,
                 }
             ),
         )
@@ -867,6 +952,19 @@ async def run_duplicate_detection_task(
 
         # Run duplicate detection via PostgreSQL trigram similarity
         from ontokit.services.duplicate_detection_service import find_duplicates_sql
+        from ontokit.services.ontology_index import OntologyIndexService
+
+        # Detection reads the index. Without one it would find nothing and report
+        # "no duplicates". An index that was ready once keeps its rows through a
+        # rebuild or a failed one, so it can still answer.
+        index_status = await OntologyIndexService(db).get_index_status(project_uuid, branch)
+        if index_status is None or index_status.indexed_at is None:
+            if index_status is None or index_status.status == IndexingStatus.FAILED.value:
+                await redis.enqueue_job("run_ontology_index_task", project_id, branch)
+            raise ValueError(
+                f"The index of branch {branch} is not ready yet; "
+                "run duplicate detection again once indexing finishes"
+            )
 
         detection_result = await find_duplicates_sql(db, project_uuid, branch, threshold)
 
@@ -906,19 +1004,21 @@ async def run_duplicate_detection_task(
             "status": "completed",
         }
 
-    except Exception as e:
+    except BaseException as e:
+        # BaseException: ARQ's timeout arrives as CancelledError.
+        error = str(e) or QUALITY_JOB_INTERRUPTED_MESSAGE
         logger.exception(
             "Duplicate detection failed for project %s branch %s: %s",
             project_id,
             branch,
-            e,
+            error,
         )
         if job_id:
             # Write a short-lived failed status so polling clients can surface the error
             await redis.set(
                 f"duplicates_job_status:{project_id}:{job_id}",
-                json.dumps({"state": "failed", "error": str(e)}),
-                ex=600,
+                json.dumps({"state": "failed", "error": error}),
+                ex=QUALITY_JOB_STATUS_TTL_SECONDS,
             )
         await redis.publish(
             QUALITY_UPDATES_CHANNEL,
@@ -928,7 +1028,7 @@ async def run_duplicate_detection_task(
                     "project_id": project_id,
                     "branch": branch,
                     "job_id": job_id,
-                    "error": str(e),
+                    "error": error,
                 }
             ),
         )
@@ -1045,8 +1145,7 @@ async def run_batch_entity_embed_task(
         from ontokit.services.embedding_service import EmbeddingService
 
         service = EmbeddingService(db)
-        for entity_iri in entity_iris:
-            await service.embed_single_entity(UUID(project_id), branch, entity_iri)
+        await service.embed_entities(UUID(project_id), branch, entity_iris)
 
         logger.info(f"Re-embedded {len(entity_iris)} entities for project {project_id}")
         return {
@@ -1543,6 +1642,8 @@ async def run_remote_check_task(
 
         # Record error event
         try:
+            # A database error leaves the transaction unusable until it ends.
+            await db.rollback()
             err_result = await db.execute(
                 select(RemoteSyncConfig).where(RemoteSyncConfig.project_id == project_uuid)
             )
@@ -1719,10 +1820,10 @@ class WorkerSettings:
             keep_result=0,
             max_tries=RECONCILE_CHANGE_HISTORY_MAX_JOBS,
         ),
-        run_ontology_index_task,
+        func(run_ontology_index_task, max_tries=ONTOLOGY_INDEX_MAX_TRIES),
         run_lint_task,
-        func(run_consistency_check_task, timeout=900),  # 15 min for large ontologies
-        func(run_duplicate_detection_task, timeout=900),  # 15 min for large ontologies
+        func(run_consistency_check_task, timeout=QUALITY_JOB_TIMEOUT_SECONDS),
+        func(run_duplicate_detection_task, timeout=QUALITY_JOB_TIMEOUT_SECONDS),
         check_normalization_status_task,
         run_normalization_task,
         check_all_projects_normalization,
@@ -1821,7 +1922,7 @@ class WorkerSettings:
 
     # Job settings
     max_jobs = 10
-    job_timeout = 300  # 5 minutes
+    job_timeout = WORKER_JOB_TIMEOUT_SECONDS
     keep_result = 3600  # 1 hour
     poll_delay = 0.5
 

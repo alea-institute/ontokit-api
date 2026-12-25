@@ -6,12 +6,14 @@ without the limitations of working directory-based operations.
 """
 
 import hashlib
+import logging
 import re
 import shutil
 import subprocess
 from collections import deque
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
+from itertools import islice
 from pathlib import Path
 from typing import Any, cast
 from uuid import UUID
@@ -26,6 +28,8 @@ from ontokit.core.demo_targets import (
     is_demo_repository,
     repository_from_remote_url,
 )
+
+logger = logging.getLogger(__name__)
 
 
 @dataclass
@@ -93,6 +97,10 @@ class MergeResult:
     conflicts: list[str] = field(default_factory=list)
 
 
+class BranchNotFoundError(ValueError):
+    """Raised when an operation names a branch that does not exist."""
+
+
 class BranchHeadMismatchError(RuntimeError):
     """Raised when a guarded branch update observes a different head."""
 
@@ -108,6 +116,17 @@ class BranchHeadMismatchError(RuntimeError):
         super().__init__(
             f"Branch '{branch}' moved from {expected_head} to {actual_head or '<missing>'}"
         )
+
+
+class _PushCallbacks(pygit2.RemoteCallbacks):
+    """Record a refused ref update, which libgit2 reports here and never raises."""
+
+    rejection: str | None = None
+
+    def push_update_reference(self, refname: str, message: str | None) -> None:
+        del refname
+        if message is not None:
+            self.rejection = message
 
 
 class BareOntologyRepository:
@@ -156,7 +175,7 @@ class BareOntologyRepository:
         if ref == "HEAD":
             try:
                 return self.repo.head.peel(pygit2.Commit)
-            except (KeyError, ValueError):
+            except (KeyError, ValueError, pygit2.GitError):
                 # HEAD points to a non-existent branch; reset to default
                 default = self.get_default_branch()
                 branch_ref = f"refs/heads/{default}"
@@ -436,6 +455,12 @@ class BareOntologyRepository:
 
         raise FileNotFoundError(f"File not found: {filepath}")
 
+    def get_first_parent_hashes(self, branch: str, limit: int) -> set[str]:
+        """Return the newest commits made on a branch, without those merged into it."""
+        walker = self.repo.walk(self.repo.references[f"refs/heads/{branch}"].target)
+        walker.simplify_first_parent()
+        return {str(commit.id) for commit in islice(walker, limit)}
+
     def get_history(
         self, branch: str | None = None, limit: int = 50, all_branches: bool = True
     ) -> list[CommitInfo]:
@@ -500,6 +525,11 @@ class BareOntologyRepository:
     def get_file_at_version(self, filepath: str, version: str) -> str:
         """Get file content at a specific version as string."""
         return self.read_file(version, filepath).decode("utf-8")
+
+    def get_merge_base(self, first: str, second: str) -> str | None:
+        """Return the best common ancestor of two versions, or None without one."""
+        base = self.repo.merge_base(self._resolve_ref(first).id, self._resolve_ref(second).id)
+        return str(base) if base is not None else None
 
     def diff_versions(self, from_version: str, to_version: str = "HEAD") -> DiffInfo:
         """Get diff between two versions."""
@@ -790,7 +820,7 @@ class BareOntologyRepository:
 
         ref_name = f"refs/heads/{name}"
         if ref_name not in self.repo.references:
-            raise ValueError(f"Branch not found: {name}")
+            raise BranchNotFoundError(f"Branch not found: {name}")
 
         # Check if branch is merged (unless force)
         if not force:
@@ -984,11 +1014,14 @@ class BareOntologyRepository:
                 if force
                 else f"refs/heads/{branch}:refs/heads/{branch}"
             )
-            callbacks = None
-            if token:
-                credentials = pygit2.UserPass("x-access-token", token)
-                callbacks = pygit2.RemoteCallbacks(credentials=credentials)
+            credentials = pygit2.UserPass("x-access-token", token) if token else None
+            callbacks = _PushCallbacks(credentials=credentials)
             remote_obj.push([refspec], callbacks=callbacks)
+            if callbacks.rejection is not None:
+                logger.warning(
+                    "Remote %s refused branch %s: %s", remote, branch, callbacks.rejection
+                )
+                return False
             return True
         except Exception:
             return False
@@ -1144,6 +1177,10 @@ class BareGitRepositoryService:
             review_base=review_base,
         )
 
+    def get_first_parent_hashes(self, project_id: UUID, branch: str, limit: int) -> set[str]:
+        """Return the newest commits made on a branch, without those merged into it."""
+        return self.get_repository(project_id).get_first_parent_hashes(branch, limit)
+
     def get_history(
         self,
         project_id: UUID,
@@ -1195,6 +1232,10 @@ class BareGitRepositoryService:
         """
         repo = self.get_repository(project_id)
         return repo.read_file(branch, filename)
+
+    def get_merge_base(self, project_id: UUID, first: str, second: str) -> str | None:
+        """Return the best common ancestor of two versions, or None without one."""
+        return self.get_repository(project_id).get_merge_base(first, second)
 
     def diff_versions(
         self, project_id: UUID, from_version: str, to_version: str = "HEAD"

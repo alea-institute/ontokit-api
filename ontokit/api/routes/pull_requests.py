@@ -2,8 +2,10 @@
 
 import hashlib
 import hmac
+import json
 import logging
-from typing import Annotated
+from typing import Annotated, Any
+from urllib.parse import parse_qs
 from uuid import UUID
 
 from fastapi import APIRouter, Body, Depends, Header, HTTPException, Query, Request, status
@@ -566,6 +568,25 @@ async def update_pr_settings(
 # GitHub Webhook Endpoint
 
 
+def _parse_webhook_payload(body: bytes, content_type: str) -> dict[str, Any]:
+    """Decode either content type that GitHub offers for a webhook.
+
+    A webhook added by hand sends a form unless its owner picks JSON.
+    """
+    try:
+        if content_type.split(";")[0].strip().lower() == "application/x-www-form-urlencoded":
+            body = parse_qs(body.decode("utf-8"), strict_parsing=True)["payload"][0].encode()
+        payload = json.loads(body)
+    except (KeyError, ValueError):
+        payload = None
+    if not isinstance(payload, dict):
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Webhook payload is not a JSON object",
+        )
+    return payload
+
+
 @router.post("/webhooks/github/{project_id}")
 async def github_webhook(
     project_id: UUID,
@@ -627,10 +648,7 @@ async def github_webhook(
             detail="Invalid webhook signature",
         )
 
-    # Parse payload
-    import json
-
-    payload = json.loads(body)
+    payload = _parse_webhook_payload(body, request.headers.get("content-type", ""))
 
     # Handle events
     if x_github_event == "pull_request":

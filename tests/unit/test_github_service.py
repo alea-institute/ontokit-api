@@ -6,6 +6,7 @@ import hashlib
 import hmac
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock, patch
+from urllib.parse import parse_qs, urlsplit
 
 import httpx
 import pytest
@@ -124,6 +125,21 @@ class TestListUserRepos:
 
         assert len(repos) == 2
         assert repos[0]["full_name"] == "octocat/hello-world"
+
+    @pytest.mark.asyncio
+    async def test_search_sends_the_whole_query(self, github_service: GitHubService) -> None:
+        """Reserved characters belong to the search and not to the URL."""
+        request = AsyncMock(return_value={"items": []})
+        with patch.object(github_service, "_request", request):
+            await github_service.list_user_repos(TOKEN, query="law & order #1 c++", page=2)
+
+        endpoint = request.await_args.args[1]
+        assert parse_qs(urlsplit(endpoint).query, strict_parsing=True) == {
+            "q": ["law & order #1 c++ fork:true"],
+            "sort": ["updated"],
+            "per_page": ["30"],
+            "page": ["2"],
+        }
 
     @pytest.mark.asyncio
     async def test_search_with_query(self, github_service: GitHubService) -> None:

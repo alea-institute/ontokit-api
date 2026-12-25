@@ -74,6 +74,33 @@ class JoinRequestService:
                 detail="Only project owners and admins can manage join requests",
             )
 
+    async def _get_request_for_answer(self, project_id: UUID, request_id: UUID) -> JoinRequest:
+        """Lock a request so that only the first answer to it counts."""
+        result = await self.db.execute(
+            select(JoinRequest)
+            .where(
+                JoinRequest.id == request_id,
+                JoinRequest.project_id == project_id,
+            )
+            .with_for_update()
+            .execution_options(populate_existing=True)
+        )
+        jr = result.scalar_one_or_none()
+        if not jr:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail="Join request not found",
+            )
+        return jr
+
+    @staticmethod
+    def _require_pending(jr: JoinRequest) -> None:
+        if jr.status != JoinRequestStatus.PENDING:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail=f"Join request is already {jr.status}",
+            )
+
     def _to_response(
         self,
         jr: JoinRequest,
@@ -223,24 +250,8 @@ class JoinRequestService:
         """Approve a join request and add the user with the suggester role."""
         await self._check_admin_access(project_id, user)
 
-        result = await self.db.execute(
-            select(JoinRequest).where(
-                JoinRequest.id == request_id,
-                JoinRequest.project_id == project_id,
-            )
-        )
-        jr = result.scalar_one_or_none()
-        if not jr:
-            raise HTTPException(
-                status_code=status.HTTP_404_NOT_FOUND,
-                detail="Join request not found",
-            )
-
-        if jr.status != JoinRequestStatus.PENDING:
-            raise HTTPException(
-                status_code=status.HTTP_400_BAD_REQUEST,
-                detail=f"Join request is already {jr.status}",
-            )
+        jr = await self._get_request_for_answer(project_id, request_id)
+        self._require_pending(jr)
 
         # Update the join request
         jr.status = JoinRequestStatus.APPROVED
@@ -261,8 +272,10 @@ class JoinRequestService:
             await self.db.refresh(jr)
         except IntegrityError:
             await self.db.rollback()
-            # User was already added as a member (race condition)
-            # Still mark as approved
+            # The user already joined another way, so approve without adding.
+            # The rollback released the row, so confirm it is still pending.
+            jr = await self._get_request_for_answer(project_id, request_id)
+            self._require_pending(jr)
             jr.status = JoinRequestStatus.APPROVED
             jr.responded_by = user.id
             jr.responded_at = datetime.now(UTC)
@@ -296,24 +309,8 @@ class JoinRequestService:
         """Decline a join request."""
         await self._check_admin_access(project_id, user)
 
-        result = await self.db.execute(
-            select(JoinRequest).where(
-                JoinRequest.id == request_id,
-                JoinRequest.project_id == project_id,
-            )
-        )
-        jr = result.scalar_one_or_none()
-        if not jr:
-            raise HTTPException(
-                status_code=status.HTTP_404_NOT_FOUND,
-                detail="Join request not found",
-            )
-
-        if jr.status != JoinRequestStatus.PENDING:
-            raise HTTPException(
-                status_code=status.HTTP_400_BAD_REQUEST,
-                detail=f"Join request is already {jr.status}",
-            )
+        jr = await self._get_request_for_answer(project_id, request_id)
+        self._require_pending(jr)
 
         jr.status = JoinRequestStatus.DECLINED
         jr.responded_by = user.id
@@ -347,18 +344,7 @@ class JoinRequestService:
     ) -> None:
         """Withdraw a pending join request (requester only)."""
         await self._get_project(project_id)
-        result = await self.db.execute(
-            select(JoinRequest).where(
-                JoinRequest.id == request_id,
-                JoinRequest.project_id == project_id,
-            )
-        )
-        jr = result.scalar_one_or_none()
-        if not jr:
-            raise HTTPException(
-                status_code=status.HTTP_404_NOT_FOUND,
-                detail="Join request not found",
-            )
+        jr = await self._get_request_for_answer(project_id, request_id)
 
         if jr.user_id != user.id:
             raise HTTPException(
@@ -366,11 +352,7 @@ class JoinRequestService:
                 detail="You can only withdraw your own join requests",
             )
 
-        if jr.status != JoinRequestStatus.PENDING:
-            raise HTTPException(
-                status_code=status.HTTP_400_BAD_REQUEST,
-                detail=f"Join request is already {jr.status}",
-            )
+        self._require_pending(jr)
 
         jr.status = JoinRequestStatus.WITHDRAWN
 
