@@ -820,7 +820,8 @@ class ProjectService:
 
             # Update metadata in the RDF
             updater = OntologyMetadataUpdater()
-            updated_content, changes = updater.update_metadata(
+            updated_content, changes = await asyncio.to_thread(
+                updater.update_metadata,
                 content=content,
                 filename=git_filename,
                 new_title=new_name,
