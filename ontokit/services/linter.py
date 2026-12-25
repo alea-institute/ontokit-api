@@ -13,6 +13,7 @@ from uuid import UUID
 from rdflib import BNode, Graph, Namespace, URIRef
 from rdflib import Literal as RDFLiteral
 from rdflib.namespace import OWL, RDF, RDFS, SKOS, XSD
+from rdflib.term import Node
 
 from ontokit.models.lint import LintIssueType
 
@@ -1348,14 +1349,15 @@ class OntologyLinter:
         RDFLib's transitive_objects recurses once per level, so it fails on a
         hierarchy deeper than Python's recursion limit.
         """
-        found = {class_iri}
-        pending = [class_iri]
+        # Blank nodes count too: a class expression can link a class to a named one.
+        found: set[Node] = {URIRef(class_iri)}
+        pending = list(found)
         while pending:
-            for parent in graph.objects(URIRef(pending.pop()), RDFS.subClassOf):
-                if isinstance(parent, URIRef) and str(parent) not in found:
-                    found.add(str(parent))
-                    pending.append(str(parent))
-        return found
+            for parent in graph.objects(pending.pop(), RDFS.subClassOf):
+                if parent not in found:
+                    found.add(parent)
+                    pending.append(parent)
+        return {str(node) for node in found}
 
     @staticmethod
     def _determine_entity_type(graph: Graph, uri: URIRef) -> str:

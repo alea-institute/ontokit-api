@@ -54,3 +54,15 @@ async def test_cycle_behind_a_dead_end_keeps_only_the_path_of_the_cycle() -> Non
     details = issues[0].details
     assert details is not None
     assert set(details["cycle_iris"]) == {"http://example.org/o#A", "http://example.org/o#B"}
+
+
+async def test_domain_and_range_are_found_above_a_blank_node() -> None:
+    issues = await _lint(
+        """:A a owl:Class ; rdfs:subClassOf [ rdfs:subClassOf :D ] . :D a owl:Class .
+        :p a owl:ObjectProperty ; rdfs:domain :D ; rdfs:range :D .
+        :x a :A ; :p :x .""",
+        "domain-violation",
+        "range-violation",
+    )
+
+    assert issues == []
