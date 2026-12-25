@@ -40,33 +40,24 @@ fi
 cd "$API_DIR"
 
 echo
-echo -e "${BLUE}Step 1: Stopping containers...${NC}"
-docker compose down
+echo -e "${BLUE}Step 1: Stopping containers and removing their volumes...${NC}"
+# Compose knows this checkout's project name and volumes. Volumes of another
+# checkout, such as a second clone or a worktree, stay.
+docker compose down --volumes
 
 echo
-echo -e "${BLUE}Step 2: Removing Docker volumes...${NC}"
-# Get the compose project name (usually directory name)
-PROJECT_NAME=$(basename "$(pwd)" | tr '[:upper:]' '[:lower:]' | sed 's/[^a-z0-9]/-/g')
-
-# Remove volumes (try both naming conventions)
-for volume in postgres_data redis_data minio_data zitadel_data git_repos; do
-    docker volume rm "${PROJECT_NAME}_${volume}" 2>/dev/null && echo "  Removed ${PROJECT_NAME}_${volume}" || true
-    docker volume rm "ontokit-api_${volume}" 2>/dev/null && echo "  Removed ontokit-api_${volume}" || true
-done
-
-echo
-echo -e "${BLUE}Step 3: Cleaning local git repos directory...${NC}"
+echo -e "${BLUE}Step 2: Cleaning local git repos directory...${NC}"
 if [ -d "./data/repos" ]; then
     rm -rf ./data/repos
     echo "  Removed ./data/repos"
 fi
 
 echo
-echo -e "${BLUE}Step 4: Starting fresh containers...${NC}"
+echo -e "${BLUE}Step 3: Starting fresh containers...${NC}"
 docker compose up -d
 
 echo
-echo -e "${BLUE}Step 5: Waiting for services to be healthy...${NC}"
+echo -e "${BLUE}Step 4: Waiting for services to be healthy...${NC}"
 # Wait for postgres
 echo -n "  Waiting for PostgreSQL..."
 until docker compose exec -T postgres pg_isready -U postgres > /dev/null 2>&1; do
@@ -92,15 +83,15 @@ done
 echo -e " ${GREEN}ready${NC}"
 
 echo
-echo -e "${BLUE}Step 6: Running database migrations...${NC}"
+echo -e "${BLUE}Step 5: Running database migrations...${NC}"
 docker compose exec -T api alembic upgrade head
 
 echo
-echo -e "${BLUE}Step 7: Setting up Zitadel applications...${NC}"
+echo -e "${BLUE}Step 6: Setting up Zitadel applications...${NC}"
 "${SCRIPT_DIR}/setup-zitadel.sh" --update-env
 
 echo
-echo -e "${BLUE}Step 8: Recreating API containers with new credentials...${NC}"
+echo -e "${BLUE}Step 7: Recreating API containers with new credentials...${NC}"
 docker compose up -d --force-recreate api worker
 echo -e "${GREEN}API and worker containers recreated${NC}"
 
