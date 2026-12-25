@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from uuid import uuid4
 
+import pytest
 from rdflib import Graph
 
 from ontokit.services.linter import LintResult, OntologyLinter
@@ -34,3 +35,34 @@ async def test_a_missing_prefix_is_still_reported() -> None:
     issues = await _lint("undefined-prefix", "<foo:Contract> a owl:Class .")
 
     assert [i.message for i in issues] == ["Prefix 'foo' is not defined"]
+
+
+@pytest.mark.parametrize(
+    "iri",
+    [
+        "about:blank",
+        "ark:/12148/btv1b8449691v",
+        "cid:part1@example.org",
+        "data:text/plain,hello",
+        "did:web:example.org",
+        "geo:37.78,-122.39",
+        "info:lccn/2002022641",
+        "mid:960830.1639@example.org",
+        "news:comp.lang.python",
+        "oid:1.3.6.1",
+        "sms:+15550100",
+        "tag:example.org,2026:o",
+        "xmpp:editor@example.org",
+    ],
+)
+async def test_an_iri_in_its_scheme_form_is_complete(iri: str) -> None:
+    assert await _lint("undefined-prefix", f"<{iri}> a owl:Class .") == []
+
+
+@pytest.mark.parametrize(
+    "name", ["geo:Feature", "data:Lease1", "info:Record", "tag:Tagging", "news:Article", "doi:Work"]
+)
+async def test_a_missing_prefix_named_like_a_scheme_is_still_reported(name: str) -> None:
+    issues = await _lint("undefined-prefix", f"<{name}> a owl:Class .")
+
+    assert [i.message for i in issues] == [f"Prefix '{name.split(':')[0]}' is not defined"]
