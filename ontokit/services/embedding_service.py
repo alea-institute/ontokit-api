@@ -60,6 +60,9 @@ ACTIVE_EMBEDDING_JOB_STATUSES = ("pending", "running")
 STALE_EMBEDDING_JOB_GRACE = timedelta(minutes=15)
 
 
+EMBEDDINGS_CLEARED_MESSAGE = "The embeddings were cleared before this job finished"
+
+
 def embedding_job_timeout_message() -> str:
     return (
         "Embedding generation was cancelled or exceeded "
@@ -517,18 +520,45 @@ class EmbeddingService:
         )
 
     async def clear_embeddings(self, project_id: UUID) -> None:
+        """Delete the project's vectors and stop the job that would write new ones.
+
+        Locks settings, then jobs, then vectors, in the order embed_project publishes
+        its snapshot: the clear waits for a publication under way and removes it.
+        """
+        result = await self._db.execute(
+            select(ProjectEmbeddingConfig)
+            .where(ProjectEmbeddingConfig.project_id == project_id)
+            .with_for_update()
+        )
+        cfg = result.scalar_one_or_none()
+        # Fail active jobs instead of deleting their rows: a queued job whose row is
+        # gone makes a new one and runs.
+        await self._db.execute(
+            update(EmbeddingJob)
+            .where(
+                EmbeddingJob.project_id == project_id,
+                EmbeddingJob.status.in_(ACTIVE_EMBEDDING_JOB_STATUSES),
+            )
+            .values(
+                status="failed",
+                error_message=EMBEDDINGS_CLEARED_MESSAGE,
+                completed_at=datetime.now(UTC),
+            )
+        )
         await self._db.execute(
             delete(EntityEmbedding).where(EntityEmbedding.project_id == project_id)
         )
-        await self._db.execute(delete(EmbeddingJob).where(EmbeddingJob.project_id == project_id))
-        # Reset last_full_embed_at
-        result = await self._db.execute(
-            select(ProjectEmbeddingConfig).where(ProjectEmbeddingConfig.project_id == project_id)
-        )
-        cfg = result.scalar_one_or_none()
         if cfg:
             cfg.last_full_embed_at = None
         await self._db.commit()
+
+    async def _require_running(self, job: EmbeddingJob, *, lock: bool = False) -> None:
+        """Stop a job that someone else ended, with the reason they recorded."""
+        await self._db.refresh(
+            job, ["status", "error_message"], with_for_update=True if lock else None
+        )
+        if job.status != "running":
+            raise RuntimeError(job.error_message or f"The embedding job is already {job.status}")
 
     async def _get_provider(self, project_id: UUID) -> "EmbeddingProviderBase":
         """Get the embedding provider for a project."""
@@ -614,6 +644,7 @@ class EmbeddingService:
             # untouched until the complete snapshot is activated below.
             batch_size = 64
             for i in range(0, len(entities), batch_size):
+                await self._require_running(job)  # before paying for another batch
                 batch = entities[i : i + batch_size]
                 texts = [t[2] for t in batch]
                 embeddings = cast(
@@ -695,6 +726,7 @@ class EmbeddingService:
                         "The embedding provider or model changed during the refresh; "
                         "generate the embeddings again"
                     )
+                await self._require_running(job, lock=True)
 
                 await self._db.execute(
                     delete(EntityEmbedding).where(

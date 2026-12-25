@@ -233,15 +233,15 @@ class TestClearEmbeddings:
     """Tests for clear_embeddings()."""
 
     @pytest.mark.asyncio
-    async def test_deletes_embeddings_and_jobs(
+    async def test_deletes_embeddings_and_ends_jobs(
         self, service: EmbeddingService, mock_db: AsyncMock
     ) -> None:
-        """Deletes all embeddings and jobs, resets last_full_embed_at."""
+        """Deletes all embeddings, ends active jobs, resets last_full_embed_at."""
         cfg = _make_config_row(last_full_embed_at=datetime.now(UTC))
         result = MagicMock()
         result.scalar_one_or_none.return_value = cfg
-        # First two are delete calls, third is select config
-        mock_db.execute.side_effect = [MagicMock(), MagicMock(), result]
+        # Select config, end active jobs, delete embeddings
+        mock_db.execute.side_effect = [result, MagicMock(), MagicMock()]
 
         await service.clear_embeddings(PROJECT_ID)
         # Verify commit was called
@@ -253,10 +253,10 @@ class TestClearEmbeddings:
     async def test_handles_no_config_gracefully(
         self, service: EmbeddingService, mock_db: AsyncMock
     ) -> None:
-        """Handles case where no config exists (just deletes embeddings/jobs)."""
+        """Handles case where no config exists (just ends jobs, deletes embeddings)."""
         result = MagicMock()
         result.scalar_one_or_none.return_value = None
-        mock_db.execute.side_effect = [MagicMock(), MagicMock(), result]
+        mock_db.execute.side_effect = [result, MagicMock(), MagicMock()]
 
         await service.clear_embeddings(PROJECT_ID)
         mock_db.commit.assert_awaited_once()
