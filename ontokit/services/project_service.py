@@ -56,6 +56,8 @@ from ontokit.services.storage import StorageError, StorageService
 
 logger = logging.getLogger(__name__)
 
+_DEMO_SOURCE_CONSTRAINT = "fk_projects_demo_source_project_id"
+
 
 class ProjectService:
     """Service for project CRUD operations and member management."""
@@ -879,7 +881,8 @@ class ProjectService:
         self, project_id: UUID, user: CurrentUser, storage: StorageService | None = None
     ) -> None:
         """Delete a project, its repository, and its stored files (owner or superadmin only)."""
-        project = await self._get_project(project_id)
+        # Hold the row: of two simultaneous requests, the second waits and answers 404.
+        project = await self._get_project(project_id, for_member_change=True)
         require_user_managed_project(project)
 
         if project.owner_id != user.id and not user.is_superadmin:
@@ -889,8 +892,17 @@ class ProjectService:
             )
 
         source_path = project.source_file_path
-        await self.db.delete(project)
-        await self.db.commit()
+        try:
+            await self.db.delete(project)
+            await self.db.commit()
+        except IntegrityError as e:
+            await self.db.rollback()
+            if _DEMO_SOURCE_CONSTRAINT not in str(e.orig):
+                raise
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail="Demo projects still use this project as their source. Remove them first.",
+            ) from e
 
         # Clean up git repository
         try:

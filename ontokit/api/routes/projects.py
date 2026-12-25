@@ -491,7 +491,8 @@ async def delete_project(
     """
     Delete a project.
 
-    Only the owner can delete a project.
+    Only the owner can delete a project. Returns 409 while demo projects use it as
+    their source.
     """
     # Check if project was public before deleting
     project = await service.get(project_id, user)
