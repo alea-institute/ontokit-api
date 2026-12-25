@@ -10,13 +10,13 @@ from collections.abc import AsyncIterator
 from pathlib import Path
 from typing import Any
 from unittest.mock import AsyncMock, patch
-from uuid import UUID, uuid4
+from uuid import uuid4
 
 import pygit2
 import pytest
 import pytest_asyncio
 from fastapi import HTTPException
-from sqlalchemy import delete, select
+from sqlalchemy import delete, select, update
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from ontokit import worker
@@ -321,11 +321,13 @@ async def test_sync_that_overtakes_an_approval_leaves_one_outcome(case: Case) ->
     look = SuggestionService._reopen_unlanded_merge
     sessions = async_sessionmaker(case.db.bind, expire_on_commit=False)
 
-    async def overtaken(service: SuggestionService, project_id: UUID, pr: PullRequest) -> bool:
-        reopened = await look(service, project_id, pr)
+    async def overtaken(
+        service: SuggestionService, session: SuggestionSession, pr: PullRequest
+    ) -> bool:
+        reopened = await look(service, session, pr)
         async with sessions() as other:
             assert await SuggestionService(other, case.git).finish_landed_suggestions(
-                project_id, "main"
+                case.project_id, "main"
             )
         return reopened
 
@@ -366,3 +368,44 @@ async def test_approval_whose_merge_another_reviewer_recorded_still_succeeds(cas
     assert await case.state() == ("merged", "merged")
     assert await case.outcomes() == [("accepted", "second")]
     assert [kind for _, kind in await case.told()].count("suggestion_approved") == 1
+
+
+@pytest.mark.asyncio
+async def test_approval_never_reopens_a_suggestion_rejected_meanwhile(
+    case: Case, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(settings, "github_mirror_outbound_only", True)
+    await case.webhook(case.merge_on_github())
+    landed = SuggestionService._work_landed
+    sessions = async_sessionmaker(case.db.bind, expire_on_commit=False)
+    looks = 0
+
+    def rejected_after_the_first_look(*args: Any) -> bool:
+        nonlocal looks
+        looks += 1
+        return landed(*args)
+
+    refresh = AsyncSession.refresh
+
+    async def refresh_after_rejection(db: AsyncSession, row: object, **kwargs: Any) -> None:
+        # The first look at git happens before the approval waits for the branch.
+        if looks == 1:
+            async with sessions() as other:
+                await other.execute(
+                    update(SuggestionSession)
+                    .where(SuggestionSession.project_id == case.project_id)
+                    .values(status="rejected")
+                )
+                await other.commit()
+        await refresh(db, row, **kwargs)
+
+    with (
+        patch.object(SuggestionService, "_work_landed", rejected_after_the_first_look),
+        patch.object(AsyncSession, "refresh", refresh_after_rejection),
+        pytest.raises(HTTPException) as refused,
+    ):
+        await case.approve()
+
+    assert refused.value.status_code == 400
+    assert await case.state() == ("rejected", "merged")
+    assert case.ontology() == BASE

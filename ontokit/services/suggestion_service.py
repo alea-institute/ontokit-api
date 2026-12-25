@@ -1959,7 +1959,7 @@ class SuggestionService:
                 # and recorded the outcome. Only an unrecorded merge is left to finish.
                 await self.db.refresh(session)
                 self._require_awaiting_decision(session, "approve")
-                if await self._reopen_unlanded_merge(project_id, linked_pr):
+                if await self._reopen_unlanded_merge(session, linked_pr):
                     pr_already_merged = False
 
         # Merge the PR unless it has already crossed that boundary.
@@ -2121,13 +2121,16 @@ class SuggestionService:
                 await self.db.commit()
         return finished
 
-    async def _reopen_unlanded_merge(self, project_id: UUID, pull_request: PullRequest) -> bool:
+    async def _reopen_unlanded_merge(
+        self, session: SuggestionSession, pull_request: PullRequest
+    ) -> bool:
         """Reopen a pull request that only GitHub merged, so an approval can merge it here."""
+        project_id = session.project_id
         if not _is_github_actor(pull_request.merged_by) or self._work_landed(
             project_id, pull_request
         ):
             return False
-        async with branch_write_lock(self.db, project_id, pull_request.source_branch):
+        async with self._deciding(session, "approve"):
             await self.db.refresh(pull_request)
             unlanded = (
                 pull_request.status == PRStatus.MERGED.value
