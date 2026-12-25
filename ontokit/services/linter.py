@@ -446,29 +446,32 @@ class OntologyLinter:
                     if isinstance(parent, URIRef) and parent != OWL.Thing:
                         subclass_of[str(class_uri)].append(str(parent))
 
-        def find_cycle(
-            start: str, current: str, visited: set[str], path: list[str]
-        ) -> list[str] | None:
-            """DFS to find cycle starting from 'start'."""
-            if current in visited:
-                if current == start:
-                    return path
-                return None
+        def find_cycle(start: str) -> list[str] | None:
+            """Return the path from 'start' back to itself, or None.
 
-            visited.add(current)
-            path.append(current)
-
-            for parent in subclass_of.get(current, []):
-                cycle = find_cycle(start, parent, visited, path)
-                if cycle is not None:
-                    return cycle
-
-            path.pop()
+            Iterative: a hierarchy deeper than Python's recursion limit would
+            otherwise fail the whole lint run.
+            """
+            path = [start]
+            visited = {start}
+            pending = [iter(subclass_of.get(start, []))]
+            while pending:
+                for parent in pending[-1]:
+                    if parent == start:
+                        return path
+                    if parent not in visited:
+                        visited.add(parent)
+                        path.append(parent)
+                        pending.append(iter(subclass_of.get(parent, [])))
+                        break
+                else:
+                    pending.pop()
+                    path.pop()
             return None
 
         # Check each class for cycles
         for class_str in subclass_of:
-            cycle = find_cycle(class_str, class_str, set(), [])
+            cycle = find_cycle(class_str)
             if cycle:
                 # Create a frozenset to avoid reporting the same cycle multiple times
                 cycle_set = frozenset(cycle)
@@ -745,13 +748,8 @@ class OntologyLinter:
                         valid_domain = True
                         break
                     # Check superclasses
-                    for superclass in graph.transitive_objects(
-                        URIRef(subject_type), RDFS.subClassOf
-                    ):
-                        if str(superclass) in domains:
-                            valid_domain = True
-                            break
-                    if valid_domain:
+                    if not domains.isdisjoint(self._class_and_ancestors(graph, subject_type)):
+                        valid_domain = True
                         break
 
                 if not valid_domain and subject_types:
@@ -800,13 +798,8 @@ class OntologyLinter:
                         valid_range = True
                         break
                     # Check superclasses
-                    for superclass in graph.transitive_objects(
-                        URIRef(object_type), RDFS.subClassOf
-                    ):
-                        if str(superclass) in ranges:
-                            valid_range = True
-                            break
-                    if valid_range:
+                    if not ranges.isdisjoint(self._class_and_ancestors(graph, object_type)):
+                        valid_range = True
                         break
 
                 if not valid_range and object_types:
@@ -1293,6 +1286,22 @@ class OntologyLinter:
                 )
 
         return issues
+
+    @staticmethod
+    def _class_and_ancestors(graph: Graph, class_iri: str) -> set[str]:
+        """Return a class and everything above it.
+
+        RDFLib's transitive_objects recurses once per level, so it fails on a
+        hierarchy deeper than Python's recursion limit.
+        """
+        found = {class_iri}
+        pending = [class_iri]
+        while pending:
+            for parent in graph.objects(URIRef(pending.pop()), RDFS.subClassOf):
+                if isinstance(parent, URIRef) and str(parent) not in found:
+                    found.add(str(parent))
+                    pending.append(str(parent))
+        return found
 
     @staticmethod
     def _determine_entity_type(graph: Graph, uri: URIRef) -> str:
