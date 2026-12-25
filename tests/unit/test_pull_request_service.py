@@ -203,6 +203,7 @@ def mock_git_service() -> MagicMock:
     git.get_commits_between = MagicMock(return_value=[])
     git.merge_branch = MagicMock()
     git.delete_branch = MagicMock()
+    git.get_merge_base = MagicMock(return_value=None)
     git.diff_versions = MagicMock()
     git.get_history = MagicMock(return_value=[])
     return git

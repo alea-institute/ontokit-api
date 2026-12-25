@@ -501,6 +501,11 @@ class BareOntologyRepository:
         """Get file content at a specific version as string."""
         return self.read_file(version, filepath).decode("utf-8")
 
+    def get_merge_base(self, first: str, second: str) -> str | None:
+        """Return the best common ancestor of two versions, or None without one."""
+        base = self.repo.merge_base(self._resolve_ref(first).id, self._resolve_ref(second).id)
+        return str(base) if base is not None else None
+
     def diff_versions(self, from_version: str, to_version: str = "HEAD") -> DiffInfo:
         """Get diff between two versions."""
         from_commit = self._resolve_ref(from_version)
@@ -1195,6 +1200,10 @@ class BareGitRepositoryService:
         """
         repo = self.get_repository(project_id)
         return repo.read_file(branch, filename)
+
+    def get_merge_base(self, project_id: UUID, first: str, second: str) -> str | None:
+        """Return the best common ancestor of two versions, or None without one."""
+        return self.get_repository(project_id).get_merge_base(first, second)
 
     def diff_versions(
         self, project_id: UUID, from_version: str, to_version: str = "HEAD"
