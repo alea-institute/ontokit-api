@@ -71,7 +71,12 @@ async def api(real_db_session: AsyncSession, tmp_path: Path) -> AsyncIterator[Ap
     client = httpx.AsyncClient(
         transport=httpx.ASGITransport(app=app, raise_app_exceptions=False), base_url="http://test"
     )
-    with patch.object(projects, "get_arq_pool", AsyncMock(return_value=None)):
+    # The shared job pool would outlive this test's event loop.
+    no_pool = AsyncMock(return_value=None)
+    with (
+        patch.object(projects, "get_arq_pool", no_pool),
+        patch("ontokit.api.utils.redis.get_arq_pool", no_pool),
+    ):
         yield Api(client, real_db_session, owner)
     await client.aclose()
     await real_db_session.rollback()
