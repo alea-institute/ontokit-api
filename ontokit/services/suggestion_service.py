@@ -14,7 +14,7 @@ from fastapi import HTTPException, status
 from rdflib import BNode, Graph, Literal, URIRef
 from rdflib.namespace import OWL, RDF, RDFS
 from sqlalchemy import or_, select, update
-from sqlalchemy.exc import IntegrityError
+from sqlalchemy.exc import IntegrityError, InvalidRequestError
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
@@ -2648,6 +2648,19 @@ class SuggestionService:
         session.last_activity = datetime.now(UTC)
         await self.db.commit()
 
+    async def _reload_swept_session(self, session: SuggestionSession) -> bool:
+        """Reload one session before a sweep reads it; False when it no longer exists.
+
+        A failure on an earlier session rolls back, which expires every loaded
+        row. Reading an expired row outside an await raises and would end the
+        sweep, so one bad suggestion would starve all those behind it.
+        """
+        try:
+            await self.db.refresh(session)
+        except InvalidRequestError:
+            return False
+        return True
+
     async def auto_submit_stale_sessions(self) -> int:
         """Auto-create PRs for stale suggestion sessions.
 
@@ -2671,8 +2684,12 @@ class SuggestionService:
 
         count = 0
         for session in stale_sessions:
+            if not await self._reload_swept_session(session):
+                continue
+            session_id, project_id = session.session_id, session.project_id
+            user_id = session.user_id
             mock_user = CurrentUser(
-                id=session.user_id,
+                id=user_id,
                 email=session.user_email,
                 name=session.user_name,
             )
@@ -2691,8 +2708,8 @@ class SuggestionService:
                     continue
                 logger.warning(
                     "Discarded session %s: user %s lost project access",
-                    session.session_id,
-                    session.user_id,
+                    session_id,
+                    user_id,
                 )
                 continue
             if self.trust.resolve_tier(project, mock_user) is TrustTier.UNTRUSTED:
@@ -2762,20 +2779,19 @@ class SuggestionService:
                 )
                 count += 1
                 logger.info(
-                    f"Auto-submitted suggestion session {session.session_id} "
-                    f"for project {session.project_id}"
+                    f"Auto-submitted suggestion session {session_id} for project {project_id}"
                 )
             except Exception as e:
-                logger.error(f"Failed to auto-submit session {session.session_id}: {e}")
+                # A failed step may have rolled back and expired the session.
+                logger.error(f"Failed to auto-submit session {session_id}: {e}")
                 # Rollback any failed transaction state before reverting the claim
                 await self.db.rollback()
                 try:
                     session.status = SuggestionSessionStatus.ACTIVE.value
                     await self.db.commit()
                 except Exception as revert_err:
-                    logger.error(
-                        f"Failed to revert session {session.session_id} to ACTIVE: {revert_err}"
-                    )
+                    logger.error(f"Failed to revert session {session_id} to ACTIVE: {revert_err}")
+                    await self.db.rollback()
 
         return count
 
@@ -2821,6 +2837,9 @@ class SuggestionService:
 
         count = 0
         for session in ripe:
+            if not await self._reload_swept_session(session):
+                continue
+            session_id, project_id = session.session_id, session.project_id
             # Atomically claim with an expiring lease. Keeping the original
             # schedule makes the claim recoverable if this worker dies after
             # committing the claim but before finalization.
@@ -2885,11 +2904,12 @@ class SuggestionService:
                 count += 1
                 logger.info(
                     "Auto-accepted suggestion session %s for project %s after the quiet period",
-                    session.session_id,
-                    session.project_id,
+                    session_id,
+                    project_id,
                 )
             except Exception as e:
-                logger.error("Failed to auto-accept session %s: %s", session.session_id, e)
+                # A merge conflict rolls back before it raises, expiring the session.
+                logger.error("Failed to auto-accept session %s: %s", session_id, e)
                 await self.db.rollback()
                 # Revert the claim so the next sweep retries.
                 try:
@@ -2898,9 +2918,10 @@ class SuggestionService:
                 except Exception as revert_err:
                     logger.error(
                         "Failed to revert auto-accept claim for session %s: %s",
-                        session.session_id,
+                        session_id,
                         revert_err,
                     )
+                    await self.db.rollback()
 
         return count
 
