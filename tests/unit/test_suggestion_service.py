@@ -1616,6 +1616,7 @@ class TestApprove:
         linked_pr = MagicMock()
         linked_pr.status = PRStatus.MERGED.value
         linked_pr.merge_commit_hash = None
+        linked_pr.merged_by = "reviewer"  # OntoKit's own merges name their user.
         pr_result = MagicMock()
         pr_result.scalar_one_or_none.return_value = linked_pr
         mock_db.execute.side_effect = _padded(
@@ -3626,9 +3627,11 @@ async def test_bulk_self_approval_does_not_poison_following_item(
         nonlocal expired
         expired = True
 
-    async def refresh(project: object) -> None:
+    async def refresh(row: object) -> None:
         nonlocal expired
-        assert project is lifecycle.project
+        if row is other:  # The approval reads its session again under the branch lock.
+            return
+        assert row is lifecycle.project
         expired = False
 
     monkeypatch.setattr(
