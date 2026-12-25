@@ -10,6 +10,7 @@ from uuid import UUID
 
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from ontokit.models.ontology_index import IndexingStatus
 from ontokit.schemas.ontology import LocalizedString
 from ontokit.schemas.owl_class import (
     AnnotationProperty,
@@ -69,8 +70,11 @@ class IndexedOntologyService:
                 ):
                     return
             else:
-                # No commit hash — only enqueue if no index exists at all
-                if status is not None:
+                # No commit hash — only enqueue if no index exists, or its last run failed
+                if status is not None and (
+                    status.status == IndexingStatus.READY.value
+                    or not await self.index.claim_failed_rebuild(project_id, branch)
+                ):
                     return
 
             await pool.enqueue_job(

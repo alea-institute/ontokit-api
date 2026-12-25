@@ -1,5 +1,6 @@
 """Project management endpoints."""
 
+import asyncio
 import contextlib
 import logging
 from datetime import datetime
@@ -23,6 +24,7 @@ from sqlalchemy import func as sa_func
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from ontokit.api.dependencies import graph_is_current, graph_load_lock
 from ontokit.api.utils.redis import get_arq_pool
 from ontokit.core.auth import OptionalUser, RequiredUser, RequiredUserWithToken
 from ontokit.core.config import settings
@@ -221,8 +223,8 @@ async def import_project(
     storage: Annotated[StorageService, Depends(get_storage)],
     user: RequiredUser,
     background_tasks: BackgroundTasks,
-    name: Annotated[str | None, Form()] = None,
-    description: Annotated[str | None, Form()] = None,
+    name: Annotated[str | None, Form(max_length=255)] = None,
+    description: Annotated[str | None, Form(max_length=5000)] = None,
 ) -> ProjectImportResponse:
     """
     Create a project by importing an ontology file.
@@ -484,6 +486,7 @@ async def update_project(
 async def delete_project(
     project_id: UUID,
     service: Annotated[ProjectService, Depends(get_service)],
+    storage: Annotated[StorageService, Depends(get_storage)],
     user: RequiredUser,
     background_tasks: BackgroundTasks,
 ) -> None:
@@ -496,7 +499,7 @@ async def delete_project(
     project = await service.get(project_id, user)
     was_public = project.is_public
 
-    await service.delete(project_id, user)
+    await service.delete(project_id, user, storage)
 
     if was_public:
         background_tasks.add_task(notify_sitemap_remove, project_id)
@@ -630,40 +633,46 @@ async def _ensure_ontology_loaded(
             detail="Project does not have an ontology file",
         )
 
-    # Load if not already loaded for this branch
-    if not ontology.is_loaded(project_id, branch):
-        import os
+    # Load unless the cached graph already matches the branch head
+    async with graph_load_lock(project_id, branch):
+        current = (
+            ontology.is_loaded(project_id, branch)
+            if git is None
+            else graph_is_current(ontology, git, project_id, branch)
+        )
+        if not current:
+            import os
 
-        filename = project.git_ontology_path or os.path.basename(project.source_file_path)
+            filename = project.git_ontology_path or os.path.basename(project.source_file_path)
 
-        # Prefer loading from git if available
-        if git is not None and git.repository_exists(project_id):
-            try:
-                await ontology.load_from_git(project_id, branch, filename, git)
-            except ValueError as e:
-                raise HTTPException(
-                    status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
-                    detail=str(e),
-                ) from e
-            except Exception as e:
-                raise HTTPException(
-                    status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
-                    detail=f"Failed to load ontology from git branch '{branch}': {e}",
-                ) from e
-        else:
-            # Fall back to storage (e.g., for default branch when no git service)
-            try:
-                await ontology.load_from_storage(project_id, project.source_file_path, branch)
-            except StorageError as e:
-                raise HTTPException(
-                    status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
-                    detail=f"Failed to load ontology from storage: {e}",
-                ) from e
-            except ValueError as e:
-                raise HTTPException(
-                    status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
-                    detail=str(e),
-                ) from e
+            # Prefer loading from git if available
+            if git is not None and git.repository_exists(project_id):
+                try:
+                    await ontology.load_from_git(project_id, branch, filename, git)
+                except ValueError as e:
+                    raise HTTPException(
+                        status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+                        detail=str(e),
+                    ) from e
+                except Exception as e:
+                    raise HTTPException(
+                        status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                        detail=f"Failed to load ontology from git branch '{branch}': {e}",
+                    ) from e
+            else:
+                # Fall back to storage (e.g., for default branch when no git service)
+                try:
+                    await ontology.load_from_storage(project_id, project.source_file_path, branch)
+                except StorageError as e:
+                    raise HTTPException(
+                        status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                        detail=f"Failed to load ontology from storage: {e}",
+                    ) from e
+                except ValueError as e:
+                    raise HTTPException(
+                        status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+                        detail=str(e),
+                    ) from e
 
     return project
 
@@ -887,11 +896,13 @@ async def get_revision_history(
     git: Annotated[GitRepositoryService, Depends(get_git)],
     user: OptionalUser,
     limit: int = Query(default=50, ge=1, le=200),
+    skip: int = Query(default=0, ge=0, description="Number of newer commits to pass over"),
 ) -> RevisionHistoryResponse:
     """
     Get the revision history for a project.
 
-    Returns a list of commits showing changes to the ontology over time.
+    Returns a page of commits, newest first, from every branch. `total` counts all of
+    them. `refs` maps each branch's newest commit to the branch, on every page.
     Each commit includes the author, timestamp, and commit message. Readers
     who are not project members receive `author_name` and `author_email` as
     null, and messages without email-bearing trailers.
@@ -909,7 +920,9 @@ async def get_revision_history(
         )
 
     # Get commit history
-    commits = git.get_history(project_id, limit=limit)
+    # Walking a long history takes time; keep other requests moving.
+    commits = await asyncio.to_thread(git.get_history, project_id, limit=limit, skip=skip)
+    total = await asyncio.to_thread(git.count_history, project_id)
 
     # Build refs map: commit hash → branch names pointing at it
     refs: dict[str, list[str]] = {}
@@ -937,7 +950,7 @@ async def get_revision_history(
             )
             for c in commits
         ],
-        total=len(commits),
+        total=total,
         refs=refs,
     )
     return history if sees_identity else redact_revisions(history)
@@ -1612,9 +1625,11 @@ async def save_source_content(
             ) from e
 
         try:
-            ontology.unload(project_id, current_branch)
+            # Parsing yields to other requests. Leave the old graph in place until the new
+            # one replaces it, because a reader past its freshness check still needs one.
             await ontology.load_from_git(project_id, current_branch, filename, git)
         except Exception as e:
+            ontology.unload(project_id, current_branch)
             logger.warning("Failed to reload ontology after save: %s", e)
 
         change_events = []
