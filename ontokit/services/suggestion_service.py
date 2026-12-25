@@ -1939,6 +1939,32 @@ class SuggestionService:
                 logger.warning("PR merge failed for suggestion session %s", session_id)
                 raise
 
+        await self._mark_merged(project, session, user, decided_by)
+        await self.db.commit()
+        default_branch = self.git_service.get_default_branch(project_id)
+        if merge_commit_hash:
+            try:
+                from ontokit.services.translation_jobs import enqueue_label_diff_after_commit
+
+                await enqueue_label_diff_after_commit(
+                    project_id=project_id,
+                    branch=default_branch,
+                    commit_hash=merge_commit_hash,
+                    actor_id=user.id,
+                    role=self._get_user_role(project, user) or "viewer",
+                )
+            except Exception:
+                logger.warning("Failed to queue suggestion translation label diff", exc_info=True)
+        await self._enqueue_branch_refresh(project_id, default_branch, full_embedding=True)
+
+    async def _mark_merged(
+        self,
+        project: Project,
+        session: SuggestionSession,
+        user: CurrentUser,
+        decided_by: str | None = None,
+    ) -> None:
+        """Record that a session's work landed; the caller commits."""
         session.status = SuggestionSessionStatus.MERGED.value
         session.reviewer_id = user.id
         session.reviewer_name = user.name
@@ -1956,23 +1982,35 @@ class SuggestionService:
             outcome_actor,
             outcome_actor_name,
         )
-        await self._notify_decision(project, session, "approved", "Your suggestion was approved")
-        await self.db.commit()
-        default_branch = self.git_service.get_default_branch(project_id)
-        if merge_commit_hash:
-            try:
-                from ontokit.services.translation_jobs import enqueue_label_diff_after_commit
+        if session.user_id != user.id:
+            await self._notify_decision(
+                project, session, "approved", "Your suggestion was approved"
+            )
 
-                await enqueue_label_diff_after_commit(
-                    project_id=project_id,
-                    branch=default_branch,
-                    commit_hash=merge_commit_hash,
-                    actor_id=user.id,
-                    role=self._get_user_role(project, user) or "viewer",
-                )
-            except Exception:
-                logger.warning("Failed to queue suggestion translation label diff", exc_info=True)
-        await self._enqueue_branch_refresh(project_id, default_branch, full_embedding=True)
+    async def finish_merged_suggestion(
+        self, project: Project, pull_request_id: UUID, user: CurrentUser
+    ) -> None:
+        """Resolve the suggestion behind a pull request merged from its own page.
+
+        The caller holds the branch lock and commits this with the merge.
+        """
+        session = await self.db.scalar(
+            select(SuggestionSession)
+            .where(
+                SuggestionSession.pr_id == pull_request_id,
+                SuggestionSession.status.in_(
+                    [
+                        SuggestionSessionStatus.ACTIVE.value,
+                        SuggestionSessionStatus.SUBMITTED.value,
+                        SuggestionSessionStatus.AUTO_SUBMITTED.value,
+                        SuggestionSessionStatus.CHANGES_REQUESTED.value,
+                    ]
+                ),
+            )
+            .execution_options(populate_existing=True)
+        )
+        if session is not None:
+            await self._mark_merged(project, session, user)
 
     async def dismiss(
         self, project_id: UUID, session_id: str, user: CurrentUser, note: str | None = None
