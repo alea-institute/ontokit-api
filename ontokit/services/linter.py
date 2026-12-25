@@ -1267,25 +1267,13 @@ class OntologyLinter:
         """
         issues: list[LintResult] = []
 
-        # Determine the ontology's base namespace from the graph
-        base_ns_candidates: set[str] = set()
+        # An ontology IRI without a trailing separator may own names of both forms.
+        namespaces: tuple[str, ...] = ()
         for s in graph.subjects(RDF.type, OWL.Ontology):
             if isinstance(s, URIRef):
                 stripped = str(s).rstrip("/#")
-                base_ns_candidates.add(stripped + "#")
-                base_ns_candidates.add(stripped + "/")
+                namespaces = (stripped + "#", stripped + "/")
                 break
-
-        base_ns = None
-        if base_ns_candidates:
-            # Pick the candidate that actually contains subjects
-            for candidate in base_ns_candidates:
-                if any(str(subj).startswith(candidate) for subj in self._uri_subjects):
-                    base_ns = candidate
-                    break
-            # Fallback to first candidate if neither matches
-            if not base_ns:
-                base_ns = next(iter(base_ns_candidates))
 
         # Well-known vocabulary namespaces to skip
         skip_prefixes = {
@@ -1302,7 +1290,7 @@ class OntologyLinter:
         }
 
         # If no owl:Ontology found, infer from most common namespace
-        if not base_ns:
+        if not namespaces:
             from collections import Counter
 
             ns_counts: Counter[str] = Counter()
@@ -1315,16 +1303,16 @@ class OntologyLinter:
                 elif "/" in iri:
                     ns_counts[iri[: iri.rindex("/") + 1]] += 1
             if ns_counts:
-                base_ns = ns_counts.most_common(1)[0][0]
+                namespaces = (ns_counts.most_common(1)[0][0],)
 
-        if not base_ns:
+        if not namespaces:
             return issues
 
         for subject in self._uri_subjects:
             iri = str(subject)
 
             # Only check IRIs in the ontology's own namespace
-            if not iri.startswith(base_ns):
+            if not iri.startswith(namespaces):
                 continue
 
             # Skip if it's a well-known vocabulary term
