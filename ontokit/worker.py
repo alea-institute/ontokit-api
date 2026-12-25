@@ -29,10 +29,11 @@ from ontokit.core.constants import (
     PR_PARTY_CREDENTIAL_REWRAP_TASK,
     QUALITY_UPDATES_CHANNEL,
     REMOTE_SYNC_UPDATES_CHANNEL,
+    WORKER_JOB_TIMEOUT_SECONDS,
 )
 from ontokit.core.redis import get_redis_settings
 from ontokit.git.bare_repository import BareGitRepositoryService
-from ontokit.models.lint import LintIssue, LintRun, LintRunStatus
+from ontokit.models.lint import LINT_RUN_TIMEOUT_MESSAGE, LintIssue, LintRun, LintRunStatus
 from ontokit.models.lint_config import ProjectLintConfig
 from ontokit.models.project import Project, get_git_ontology_path
 from ontokit.models.pull_request import GitHubIntegration
@@ -242,6 +243,7 @@ async def run_lint_task(
 
     project_uuid = UUID(project_id)
     run: LintRun | None = None
+    run_id: UUID | None = None
 
     try:
         # Verify project exists (eagerly load github_integration for file path)
@@ -371,15 +373,27 @@ async def run_lint_task(
             "status": "completed",
         }
 
-    except Exception as e:
-        logger.exception(f"Lint run failed for project {project_id}: {e}")
+    except BaseException as e:
+        # BaseException: arq's job timeout arrives as asyncio.CancelledError, and
+        # a run left "running" would refuse every later lint of the project.
+        error = (
+            LINT_RUN_TIMEOUT_MESSAGE
+            if isinstance(e, asyncio.CancelledError)
+            else str(e) or type(e).__name__
+        )
+        logger.exception(f"Lint run failed for project {project_id}: {error}")
 
         # Update run status to failed
-        if run:
-            run.status = LintRunStatus.FAILED.value
-            run.completed_at = datetime.now(UTC)
-            run.error_message = str(e)
-            await db.commit()
+        if run is not None and run_id is not None:
+            try:
+                # A database error leaves the transaction unusable until rolled back.
+                await db.rollback()
+                run.status = LintRunStatus.FAILED.value
+                run.completed_at = datetime.now(UTC)
+                run.error_message = error
+                await db.commit()
+            except Exception:
+                logger.exception("Could not record failure for lint run %s", run_id)
 
             # Notify via pubsub that lint failed
             await redis.publish(
@@ -388,8 +402,8 @@ async def run_lint_task(
                     {
                         "type": "lint_failed",
                         "project_id": project_id,
-                        "run_id": str(run.id),
-                        "error": str(e),
+                        "run_id": str(run_id),
+                        "error": error,
                     }
                 ),
             )
@@ -1821,7 +1835,7 @@ class WorkerSettings:
 
     # Job settings
     max_jobs = 10
-    job_timeout = 300  # 5 minutes
+    job_timeout = WORKER_JOB_TIMEOUT_SECONDS
     keep_result = 3600  # 1 hour
     poll_delay = 0.5
 

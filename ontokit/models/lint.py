@@ -1,7 +1,7 @@
 """Lint run and lint issue database models."""
 
 import uuid
-from datetime import datetime
+from datetime import UTC, datetime, timedelta
 from enum import StrEnum
 from typing import TYPE_CHECKING, Any
 
@@ -11,7 +11,21 @@ from sqlalchemy.orm import Mapped, mapped_column, relationship
 if TYPE_CHECKING:
     from ontokit.models.project import Project
 
+from ontokit.core.constants import WORKER_JOB_TIMEOUT_SECONDS
 from ontokit.core.database import Base
+
+LINT_RUN_TIMEOUT_MESSAGE = (
+    f"Lint was cancelled or ran longer than {WORKER_JOB_TIMEOUT_SECONDS} seconds"
+)
+
+
+def stale_lint_run_cutoff() -> datetime:
+    """Unfinished runs started before this instant belong to a worker that died.
+
+    A live worker records its own failure at the job timeout; the slack covers
+    that cleanup.
+    """
+    return datetime.now(UTC) - timedelta(seconds=WORKER_JOB_TIMEOUT_SECONDS, minutes=15)
 
 
 class LintRunStatus(StrEnum):
