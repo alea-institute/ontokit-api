@@ -4,6 +4,7 @@ import logging
 import secrets
 import uuid
 from collections import defaultdict
+from collections.abc import Awaitable, Callable
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from typing import Any, cast
@@ -79,6 +80,7 @@ from ontokit.services.commit_identity import resolve_commit_author
 from ontokit.services.github_service import GitHubPR, GitHubService, get_github_service
 from ontokit.services.mirror_credential import resolve_mirror_credential
 from ontokit.services.notification_service import NotificationService
+from ontokit.services.ontology_path import keep_connection_path, repository_lacks_file
 from ontokit.services.project_access_policy import (
     require_user_managed_project,
     require_visible_project,
@@ -1100,8 +1102,12 @@ class PullRequestService:
         user: CurrentUser,
         *,
         system_auto_accept: bool = False,
+        require_mergeable: Callable[[], Awaitable[None]] | None = None,
     ) -> PRMergeResponse:
         """Merge a pull request.
+
+        ``require_mergeable`` runs once the branch locks are held and refuses the
+        merge by raising.
 
         ``system_auto_accept`` is an internal-only authorization seam for the
         quiet-period worker. It is fail-closed unless the caller also supplies
@@ -1123,7 +1129,12 @@ class PullRequestService:
                 )
 
         return await self._merge_authorized_pull_request(
-            project, pr, merge_request, user, system_auto_accept=system_auto_accept
+            project,
+            pr,
+            merge_request,
+            user,
+            system_auto_accept=system_auto_accept,
+            require_mergeable=require_mergeable,
         )
 
     async def _merge_pull_request_for_suggestion(
@@ -1132,6 +1143,8 @@ class PullRequestService:
         pr_number: int,
         merge_request: PRMergeRequest,
         user: CurrentUser,
+        *,
+        require_mergeable: Callable[[], Awaitable[None]] | None = None,
     ) -> PRMergeResponse:
         """Internal merge authorized by the suggestion reviewer policy.
 
@@ -1144,7 +1157,9 @@ class PullRequestService:
             project_id, user
         )
         pr = await self._get_pr(project_id, pr_number)
-        return await self._merge_authorized_pull_request(project, pr, merge_request, user)
+        return await self._merge_authorized_pull_request(
+            project, pr, merge_request, user, require_mergeable=require_mergeable
+        )
 
     async def _merge_authorized_pull_request(
         self,
@@ -1154,6 +1169,7 @@ class PullRequestService:
         user: CurrentUser,
         *,
         system_auto_accept: bool = False,
+        require_mergeable: Callable[[], Awaitable[None]] | None = None,
     ) -> PRMergeResponse:
         """Apply the shared merge checks and effects after caller authorization."""
         project_id = project.id
@@ -1180,6 +1196,13 @@ class PullRequestService:
             # The object fetched before waiting for the locks may be stale.
             await self.db.refresh(pr)
             self._require_open_for_merge(pr)
+            if require_mergeable is not None:
+                try:
+                    await require_mergeable()
+                except HTTPException:
+                    # Release the transaction-scoped branch lock with the refusal.
+                    await self.db.rollback()
+                    raise
 
             # Capture commit hashes before merge
             branches = self.git_service.list_branches(project_id)
@@ -1240,6 +1263,14 @@ class PullRequestService:
             # before the best-effort remote operation.
             pr.github_sync_merge_title = merge_message
             try:
+                if require_mergeable is None:
+                    # Merged from the pull request's own page, not by an approval,
+                    # which records its suggestion's outcome itself.
+                    from ontokit.services.suggestion_service import SuggestionService
+
+                    await SuggestionService(self.db, self.git_service).finish_merged_suggestion(
+                        project, pr.id, user
+                    )
                 await self.db.commit()
             except Exception:
                 self._undo_unrecorded_merge(
@@ -1959,6 +1990,14 @@ class PullRequestService:
             if sync_config is not None and sync_config.frequency == "webhook":
                 sync_config.frequency = "manual"
 
+    def _require_ontology_file(self, project_id: UUID, path: str | None) -> None:
+        """Refuse a path that would leave the project unable to read its ontology."""
+        if path and repository_lacks_file(self.git_service, project_id, path):
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+                detail=f"The project's repository has no ontology file at {path}.",
+            )
+
     async def create_github_integration(
         self,
         project_id: UUID,
@@ -1982,6 +2021,10 @@ class PullRequestService:
                 status_code=status.HTTP_400_BAD_REQUEST,
                 detail="GitHub integration already exists. Delete it first to reconfigure.",
             )
+
+        self._require_ontology_file(
+            project_id, integration_create.turtle_file_path or integration_create.ontology_file_path
+        )
 
         # Generate webhook secret only if webhooks are enabled
         webhook_secret = secrets.token_urlsafe(32) if integration_create.webhooks_enabled else None
@@ -2040,6 +2083,26 @@ class PullRequestService:
                 status_code=status.HTTP_404_NOT_FOUND,
                 detail="GitHub integration not found",
             )
+
+        ontology_path = integration_update.ontology_file_path or integration.ontology_file_path
+        turtle_path = integration_update.turtle_file_path or integration.turtle_file_path
+        if (ontology_path, turtle_path) != (
+            integration.ontology_file_path,
+            integration.turtle_file_path,
+        ):
+            self._require_ontology_file(project_id, turtle_path or ontology_path)
+            if ontology_path != integration.ontology_file_path:
+                # The webhook watches its own copy of the path.
+                await self.db.execute(
+                    update(RemoteSyncConfig)
+                    .where(
+                        RemoteSyncConfig.project_id == project_id,
+                        RemoteSyncConfig.file_path == (integration.ontology_file_path or ""),
+                    )
+                    .values(file_path=ontology_path)
+                )
+            integration.ontology_file_path = ontology_path
+            integration.turtle_file_path = turtle_path
 
         # The sync skips a conflicted integration until its owner acts. Turning
         # the sync on again, or pointing it at another branch, is that action.
@@ -2239,6 +2302,8 @@ class PullRequestService:
                 detail="GitHub integration not found",
             )
 
+        # The repository keeps its layout after the connection goes.
+        keep_connection_path(project, integration, self.git_service)
         await self.db.delete(integration)
         await self.db.commit()
 

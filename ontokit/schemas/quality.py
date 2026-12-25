@@ -19,6 +19,10 @@ ReferenceContext = Literal[
     "annotation_value",
     "see_also",
     "inverse_of",
+    "parent_property_iris",
+    "restriction",
+    "expression_member",
+    "property_value",
 ]
 
 CONTEXT_LABELS: dict[str, str] = {
@@ -32,6 +36,10 @@ CONTEXT_LABELS: dict[str, str] = {
     "annotation_value": "As annotation value",
     "see_also": "Referenced via seeAlso",
     "inverse_of": "As inverse property",
+    "parent_property_iris": "As parent property",
+    "restriction": "In another restriction",
+    "expression_member": "In a class or property expression",
+    "property_value": "As property value",
 }
 
 
