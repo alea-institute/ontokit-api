@@ -1045,8 +1045,7 @@ async def run_batch_entity_embed_task(
         from ontokit.services.embedding_service import EmbeddingService
 
         service = EmbeddingService(db)
-        for entity_iri in entity_iris:
-            await service.embed_single_entity(UUID(project_id), branch, entity_iri)
+        await service.embed_entities(UUID(project_id), branch, entity_iris)
 
         logger.info(f"Re-embedded {len(entity_iris)} entities for project {project_id}")
         return {
