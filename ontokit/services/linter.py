@@ -1,7 +1,9 @@
 """Ontology linting service for checking ontology health."""
 
+import asyncio
 import contextlib
 import re
+import threading
 from collections import defaultdict
 from collections.abc import Set as AbstractSet
 from dataclasses import dataclass, field
@@ -320,6 +322,16 @@ class OntologyLinter:
         Returns:
             List of lint results (issues found)
         """
+        cancelled = threading.Event()
+        try:
+            # Rules are CPU-bound and take minutes on a large ontology. On the event
+            # loop they would stop every other job of the worker, and its timeouts.
+            return await asyncio.to_thread(self._run_rules, graph, cancelled)
+        finally:
+            # A thread cannot be killed; this ends it before its next rule.
+            cancelled.set()
+
+    def _run_rules(self, graph: Graph, cancelled: threading.Event) -> list[LintResult]:
         issues: list[LintResult] = []
 
         # Pre-compute subjects once for all checkers
@@ -329,15 +341,17 @@ class OntologyLinter:
 
         # Run each enabled rule
         for rule_id in self.enabled_rules:
+            if cancelled.is_set():
+                break
             checker_name = f"_check_{rule_id.replace('-', '_')}"
             checker = getattr(self, checker_name, None)
             if checker:
-                rule_issues = await checker(graph)
+                rule_issues = checker(graph)
                 issues.extend(rule_issues)
 
         return issues
 
-    async def _check_missing_label(self, graph: Graph) -> list[LintResult]:
+    def _check_missing_label(self, graph: Graph) -> list[LintResult]:
         """Find resources without rdfs:label."""
         issues = []
 
@@ -358,7 +372,7 @@ class OntologyLinter:
 
         return issues
 
-    async def _check_missing_comment(self, graph: Graph) -> list[LintResult]:
+    def _check_missing_comment(self, graph: Graph) -> list[LintResult]:
         """Find resources without rdfs:comment."""
         issues = []
 
@@ -384,7 +398,7 @@ class OntologyLinter:
 
         return issues
 
-    async def _check_orphan_class(self, graph: Graph) -> list[LintResult]:
+    def _check_orphan_class(self, graph: Graph) -> list[LintResult]:
         """Find classes with no parent (other than owl:Thing) and no children."""
         issues = []
 
@@ -425,7 +439,7 @@ class OntologyLinter:
 
         return issues
 
-    async def _check_undefined_parent(self, graph: Graph) -> list[LintResult]:
+    def _check_undefined_parent(self, graph: Graph) -> list[LintResult]:
         """Find classes that reference undefined parent classes."""
         issues = []
 
@@ -466,7 +480,7 @@ class OntologyLinter:
 
         return issues
 
-    async def _check_circular_hierarchy(self, graph: Graph) -> list[LintResult]:
+    def _check_circular_hierarchy(self, graph: Graph) -> list[LintResult]:
         """Find circular inheritance in class hierarchy."""
         issues = []
         reported_cycles: set[frozenset[str]] = set()
@@ -528,7 +542,7 @@ class OntologyLinter:
 
         return issues
 
-    async def _check_empty_label(self, graph: Graph) -> list[LintResult]:
+    def _check_empty_label(self, graph: Graph) -> list[LintResult]:
         """Find resources with empty string labels."""
         issues = []
 
@@ -554,29 +568,28 @@ class OntologyLinter:
 
         return issues
 
-    async def _check_duplicate_label(self, graph: Graph) -> list[LintResult]:
+    def _check_duplicate_label(self, graph: Graph) -> list[LintResult]:
         """Find resources that share the same label."""
         issues = []
 
-        # Build map of label → list of resource IRIs
-        label_to_resources: dict[str, list[str]] = defaultdict(list)
+        # Build map of label → resource IRI → the label as written there. One resource
+        # often repeats a label in several languages, which is no duplicate.
+        label_to_resources: dict[str, dict[str, str]] = defaultdict(dict)
 
         for subject in self._uri_subjects:
             for label in graph.objects(subject, RDFS.label):
                 if isinstance(label, RDFLiteral):
                     label_str = str(label).strip().lower()
                     if label_str:  # Skip empty labels
-                        label_to_resources[label_str].append(str(subject))
+                        label_to_resources[label_str].setdefault(str(subject), str(label))
 
         # Report duplicates
         reported_iris: set[str] = set()
-        for _label_str, resource_iris in label_to_resources.items():
+        for resource_iris in label_to_resources.values():
             if len(resource_iris) > 1:
-                for resource_iri in resource_iris:
+                for resource_iri, original_label in resource_iris.items():
                     if resource_iri not in reported_iris:
                         reported_iris.add(resource_iri)
-                        # Get original (non-lowercased) label
-                        original_label = self._get_label(graph, URIRef(resource_iri))
                         other_resources = [c for c in resource_iris if c != resource_iri]
                         issues.append(
                             LintResult(
@@ -598,7 +611,7 @@ class OntologyLinter:
 
         return issues
 
-    async def _check_label_per_language(self, graph: Graph) -> list[LintResult]:
+    def _check_label_per_language(self, graph: Graph) -> list[LintResult]:
         """
         Find resources with multiple different labels for the same predicate and language.
 
@@ -655,7 +668,7 @@ class OntologyLinter:
 
         return issues
 
-    async def _check_undefined_prefix(self, graph: Graph) -> list[LintResult]:
+    def _check_undefined_prefix(self, graph: Graph) -> list[LintResult]:
         """
         Find IRIs that use undefined prefixes.
 
@@ -700,7 +713,7 @@ class OntologyLinter:
 
         return issues
 
-    async def _check_duplicate_triple(self, graph: Graph) -> list[LintResult]:
+    def _check_duplicate_triple(self, graph: Graph) -> list[LintResult]:
         """
         Find duplicate predicate-object pairs for the same subject.
 
@@ -742,7 +755,7 @@ class OntologyLinter:
 
         return issues
 
-    async def _check_domain_violation(self, graph: Graph) -> list[LintResult]:
+    def _check_domain_violation(self, graph: Graph) -> list[LintResult]:
         """Find property usages where subject is not in the declared domain."""
         issues = []
 
@@ -805,7 +818,7 @@ class OntologyLinter:
 
         return issues
 
-    async def _check_range_violation(self, graph: Graph) -> list[LintResult]:
+    def _check_range_violation(self, graph: Graph) -> list[LintResult]:
         """Find property usages where object is not in the declared range."""
         issues = []
 
@@ -861,7 +874,7 @@ class OntologyLinter:
 
         return issues
 
-    async def _check_cardinality_violation(self, graph: Graph) -> list[LintResult]:
+    def _check_cardinality_violation(self, graph: Graph) -> list[LintResult]:
         """Find cardinality constraint violations."""
         issues = []
 
@@ -956,7 +969,7 @@ class OntologyLinter:
 
         return issues
 
-    async def _check_disjoint_violation(self, graph: Graph) -> list[LintResult]:
+    def _check_disjoint_violation(self, graph: Graph) -> list[LintResult]:
         """Find resources typed with classes declared as disjoint."""
         issues = []
         reported: set[str] = set()
@@ -1016,7 +1029,7 @@ class OntologyLinter:
 
         return issues
 
-    async def _check_inverse_property_inconsistency(self, graph: Graph) -> list[LintResult]:
+    def _check_inverse_property_inconsistency(self, graph: Graph) -> list[LintResult]:
         """Find inverse property relationships that are not symmetric."""
         issues = []
         reported: set[str] = set()
@@ -1063,7 +1076,7 @@ class OntologyLinter:
 
         return issues
 
-    async def _check_missing_english_label(self, graph: Graph) -> list[LintResult]:
+    def _check_missing_english_label(self, graph: Graph) -> list[LintResult]:
         """
         Find resources with labels but none in English.
 
@@ -1107,7 +1120,7 @@ class OntologyLinter:
 
         return issues
 
-    async def _check_missing_language_tag(self, graph: Graph) -> list[LintResult]:
+    def _check_missing_language_tag(self, graph: Graph) -> list[LintResult]:
         """
         Find label/annotation predicates with plain literals or xsd:string
         instead of language-tagged literals.
@@ -1161,7 +1174,7 @@ class OntologyLinter:
 
         return issues
 
-    async def _check_redundant_regional_label(self, graph: Graph) -> list[LintResult]:
+    def _check_redundant_regional_label(self, graph: Graph) -> list[LintResult]:
         """
         Find annotations where regional language variants have identical values.
 
@@ -1236,7 +1249,7 @@ class OntologyLinter:
 
         return issues
 
-    async def _check_missing_type_declaration(self, graph: Graph) -> list[LintResult]:
+    def _check_missing_type_declaration(self, graph: Graph) -> list[LintResult]:
         """
         Find resources that appear as subjects but have no rdf:type declaration.
 
