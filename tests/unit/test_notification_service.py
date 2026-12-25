@@ -99,6 +99,22 @@ class TestCreateNotification:
         assert added_obj.target_id is None
         assert added_obj.target_url is None
 
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("length", [500, 501, 700])
+    async def test_title_fits_the_column(self, service: NotificationService, length: int) -> None:
+        """A title within the column width stays whole; a longer one ends in an ellipsis."""
+        title = "t" * length
+
+        result = await service.create_notification(
+            user_id=USER_ID,
+            notification_type="pr_opened",
+            title=title,
+            project_id=PROJECT_ID,
+            project_name=PROJECT_NAME,
+        )
+
+        assert result.title == (title if length == 500 else "t" * 499 + "…")
+
 
 class TestNotifyProjectRoles:
     """Tests for notify_project_roles()."""
