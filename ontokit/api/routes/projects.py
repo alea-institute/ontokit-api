@@ -1619,9 +1619,11 @@ async def save_source_content(
             ) from e
 
         try:
-            ontology.unload(project_id, current_branch)
+            # Parsing yields to other requests. Leave the old graph in place until the new
+            # one replaces it, because a reader past its freshness check still needs one.
             await ontology.load_from_git(project_id, current_branch, filename, git)
         except Exception as e:
+            ontology.unload(project_id, current_branch)
             logger.warning("Failed to reload ontology after save: %s", e)
 
         change_events = []
