@@ -97,6 +97,10 @@ class NormalizationReportResponse(BaseModel):
 class ProjectResponse(ProjectBase):
     """Schema for project responses."""
 
+    # Stored values are reported as they are. They can come from an ontology file, which
+    # follows no request rule, and a check here would fail a whole list over one project.
+    name: str
+    description: str | None = None
     id: UUID
     owner_id: str | None = Field(description="Null for readers who are not project members.")
     owner: ProjectOwner | None = None
@@ -113,18 +117,11 @@ class ProjectResponse(ProjectBase):
     # Import-related fields (optional, only set when project was created via import)
     source_file_path: str | None = None
     git_ontology_path: str | None = None
-    ontology_iri: str | None = Field(default=None, max_length=2048)
+    ontology_iri: str | None = None
     # Label preferences for ontology display
     label_preferences: list[str] | None = None
     # Normalization report from initial import
     normalization_report: NormalizationReportResponse | None = None
-
-    @field_validator("ontology_iri")
-    @classmethod
-    def ontology_iri_must_be_valid(cls, v: str | None) -> str | None:
-        if v is not None:
-            return _validate_iri(v)
-        return v
 
     model_config = ConfigDict(from_attributes=True)
 
@@ -148,15 +145,7 @@ class ExtractedOntologyMetadata(BaseModel):
 class ProjectImportResponse(ProjectResponse):
     """Schema for project import responses."""
 
-    ontology_iri: str | None = Field(default=None, max_length=2048)
     file_path: str
-
-    @field_validator("ontology_iri")
-    @classmethod
-    def import_ontology_iri_must_be_valid(cls, v: str | None) -> str | None:
-        if v is not None:
-            return _validate_iri(v)
-        return v
 
 
 class ProjectListResponse(BaseModel):

@@ -23,6 +23,7 @@ from ontokit.core.auth import CurrentUser, get_current_user, get_current_user_op
 from ontokit.core.database import get_db
 from ontokit.git.bare_repository import BareGitRepositoryService
 from ontokit.models.project import Project, ProjectMember
+from ontokit.models.pull_request import GitHubIntegration
 from ontokit.services.indexed_ontology import IndexedOntologyService
 from ontokit.services.ontology import OntologyService
 
@@ -224,3 +225,32 @@ async def test_a_save_never_takes_the_graph_from_a_reader(api: Api) -> None:
 
     assert saved.status_code == 200, saved.text
     assert await api.root_children() == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("branch", [None, "main"])
+async def test_cross_references_read_the_file_a_github_project_edits(
+    api: Api, real_db_session: AsyncSession, branch: str | None
+) -> None:
+    """A GitHub project's file keeps its repository path, not the import's file name."""
+    path = "src/onto/animals.ttl"
+    api.git.commit_changes(
+        project_id=api.project_id,
+        ontology_content=(HEADER + CHILD).encode(),
+        filename=path,
+        message="Import",
+        author_name="Editor",
+        author_email="editor@example.test",
+        branch_name="main",
+    )
+    real_db_session.add(
+        GitHubIntegration(
+            project_id=api.project_id,
+            repo_owner="example",
+            repo_name="onto",
+            ontology_file_path=path,
+        )
+    )
+    await real_db_session.commit()
+
+    assert await api.references(branch) == [NS + "Child"]

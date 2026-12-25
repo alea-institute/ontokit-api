@@ -2,7 +2,6 @@
 
 import asyncio
 import logging
-import os
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from typing import TYPE_CHECKING
@@ -12,9 +11,10 @@ from fastapi import HTTPException, status
 from rdflib import Graph
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.orm import selectinload
 
 from ontokit.core.auth import CurrentUser
-from ontokit.models.project import Project
+from ontokit.models.project import Project, get_git_ontology_path
 
 if TYPE_CHECKING:
     from ontokit.git.bare_repository import BareGitRepositoryService
@@ -74,7 +74,11 @@ async def load_project_graph(
     from ontokit.services.ontology import get_ontology_service
     from ontokit.services.storage import get_storage_service
 
-    result = await db.execute(select(Project).where(Project.id == project_id))
+    result = await db.execute(
+        select(Project)
+        .options(selectinload(Project.github_integration))
+        .where(Project.id == project_id)
+    )
     project = result.scalar_one_or_none()
     if not project:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Project not found")
@@ -93,7 +97,7 @@ async def load_project_graph(
 
     async with graph_load_lock(project_id, resolved_branch):
         if not graph_is_current(ontology, git, project_id, resolved_branch):
-            filename = os.path.basename(project.source_file_path)
+            filename = get_git_ontology_path(project)
             try:
                 await ontology.load_from_git(project_id, resolved_branch, filename, git)
             except (FileNotFoundError, KeyError, ValueError):

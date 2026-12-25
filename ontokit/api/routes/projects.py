@@ -223,8 +223,8 @@ async def import_project(
     storage: Annotated[StorageService, Depends(get_storage)],
     user: RequiredUser,
     background_tasks: BackgroundTasks,
-    name: Annotated[str | None, Form()] = None,
-    description: Annotated[str | None, Form()] = None,
+    name: Annotated[str | None, Form(max_length=255)] = None,
+    description: Annotated[str | None, Form(max_length=5000)] = None,
 ) -> ProjectImportResponse:
     """
     Create a project by importing an ontology file.
@@ -486,6 +486,7 @@ async def update_project(
 async def delete_project(
     project_id: UUID,
     service: Annotated[ProjectService, Depends(get_service)],
+    storage: Annotated[StorageService, Depends(get_storage)],
     user: RequiredUser,
     background_tasks: BackgroundTasks,
 ) -> None:
@@ -498,7 +499,7 @@ async def delete_project(
     project = await service.get(project_id, user)
     was_public = project.is_public
 
-    await service.delete(project_id, user)
+    await service.delete(project_id, user, storage)
 
     if was_public:
         background_tasks.add_task(notify_sitemap_remove, project_id)
@@ -895,11 +896,13 @@ async def get_revision_history(
     git: Annotated[GitRepositoryService, Depends(get_git)],
     user: OptionalUser,
     limit: int = Query(default=50, ge=1, le=200),
+    skip: int = Query(default=0, ge=0, description="Number of newer commits to pass over"),
 ) -> RevisionHistoryResponse:
     """
     Get the revision history for a project.
 
-    Returns a list of commits showing changes to the ontology over time.
+    Returns a page of commits, newest first, from every branch. `total` counts all of
+    them. `refs` maps each branch's newest commit to the branch, on every page.
     Each commit includes the author, timestamp, and commit message. Readers
     who are not project members receive `author_name` and `author_email` as
     null, and messages without email-bearing trailers.
@@ -917,7 +920,9 @@ async def get_revision_history(
         )
 
     # Get commit history
-    commits = git.get_history(project_id, limit=limit)
+    # Walking a long history takes time; keep other requests moving.
+    commits = await asyncio.to_thread(git.get_history, project_id, limit=limit, skip=skip)
+    total = await asyncio.to_thread(git.count_history, project_id)
 
     # Build refs map: commit hash → branch names pointing at it
     refs: dict[str, list[str]] = {}
@@ -945,7 +950,7 @@ async def get_revision_history(
             )
             for c in commits
         ],
-        total=len(commits),
+        total=total,
         refs=refs,
     )
     return history if sees_identity else redact_revisions(history)

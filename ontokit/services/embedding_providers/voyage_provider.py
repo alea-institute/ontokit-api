@@ -4,12 +4,12 @@ import logging
 
 import httpx
 
-from ontokit.services.embedding_providers.base import EmbeddingProvider
+from ontokit.services.embedding_providers.base import EmbeddingProvider, add_billed_tokens
 
 logger = logging.getLogger(__name__)
 
 _MODEL_DIMS = {
-    "voyage-3-lite": 1024,
+    "voyage-3-lite": 512,
     "voyage-3": 1024,
     "voyage-code-3": 1024,
 }
@@ -39,6 +39,8 @@ class VoyageEmbeddingProvider(EmbeddingProvider):
         return results[0]
 
     async def embed_batch(self, texts: list[str]) -> list[list[float]]:
+        self.billed_tokens = None
+        billed: int | None = 0
         async with httpx.AsyncClient(timeout=60.0) as client:
             all_embeddings: list[list[float]] = []
             for i in range(0, len(texts), 128):
@@ -60,10 +62,12 @@ class VoyageEmbeddingProvider(EmbeddingProvider):
                 except httpx.HTTPError as exc:
                     raise ValueError(f"Voyage API request failed: {type(exc).__name__}") from None
                 try:
-                    items = resp.json()["data"]
+                    data = resp.json()
+                    items = data["data"]
                     indexes = [item["index"] for item in items]
                 except (ValueError, KeyError, TypeError):
                     raise ValueError("Voyage API returned a malformed response") from None
+                billed = add_billed_tokens(billed, data)
                 if len(items) != len(batch):
                     raise ValueError(
                         f"Voyage API returned {len(items)} embeddings for {len(batch)} inputs"
@@ -77,4 +81,5 @@ class VoyageEmbeddingProvider(EmbeddingProvider):
                 for item in items:
                     batch_result[item["index"]] = item["embedding"]
                 all_embeddings.extend(batch_result)
+            self.billed_tokens = billed or None
             return all_embeddings
