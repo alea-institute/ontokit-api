@@ -76,6 +76,7 @@ def _make_project(project_id: uuid.UUID = PROJECT_ID, is_public: bool = True) ->
     project.is_public = is_public
     project.source_file_path = None
     project.github_integration = None
+    project.git_file_path = None
 
     member = MagicMock()
     member.user_id = "test-user-id"
@@ -1568,7 +1569,7 @@ class TestApprove:
         service: SuggestionService,
         mock_db: AsyncMock,
     ) -> None:
-        """Approves a session that has no PR number (skips merge)."""
+        """Refuses a session that has no PR number: there is nothing to merge."""
         session = _make_session(
             user_id="contributor",
             status=SuggestionSessionStatus.SUBMITTED.value,
@@ -1587,9 +1588,11 @@ class TestApprove:
         )
 
         user = _make_user()
-        await service.approve(PROJECT_ID, session.session_id, user)
+        with pytest.raises(HTTPException) as refused:
+            await service.approve(PROJECT_ID, session.session_id, user)
 
-        assert session.status == SuggestionSessionStatus.MERGED.value
+        assert refused.value.status_code == 409
+        assert session.status == SuggestionSessionStatus.SUBMITTED.value
 
     @pytest.mark.asyncio
     async def test_approve_resumes_finalization_when_linked_pr_already_merged(

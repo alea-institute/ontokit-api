@@ -37,7 +37,9 @@ def _project(
         if turtle_path or ontology_path
         else None
     )
-    return SimpleNamespace(github_integration=integration, source_file_path=source)
+    return SimpleNamespace(
+        github_integration=integration, git_file_path=None, source_file_path=source
+    )
 
 
 def _service(project: object, files: dict[str, bytes]) -> tuple[TranslationCoverageService, Any]:
