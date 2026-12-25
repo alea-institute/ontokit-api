@@ -525,25 +525,24 @@ class OntologyLinter:
         """Find resources that share the same label."""
         issues = []
 
-        # Build map of label → list of resource IRIs
-        label_to_resources: dict[str, list[str]] = defaultdict(list)
+        # Build map of label → resource IRI → the label as written there. One resource
+        # often repeats a label in several languages, which is no duplicate.
+        label_to_resources: dict[str, dict[str, str]] = defaultdict(dict)
 
         for subject in self._uri_subjects:
             for label in graph.objects(subject, RDFS.label):
                 if isinstance(label, RDFLiteral):
                     label_str = str(label).strip().lower()
                     if label_str:  # Skip empty labels
-                        label_to_resources[label_str].append(str(subject))
+                        label_to_resources[label_str].setdefault(str(subject), str(label))
 
         # Report duplicates
         reported_iris: set[str] = set()
-        for _label_str, resource_iris in label_to_resources.items():
+        for resource_iris in label_to_resources.values():
             if len(resource_iris) > 1:
-                for resource_iri in resource_iris:
+                for resource_iri, original_label in resource_iris.items():
                     if resource_iri not in reported_iris:
                         reported_iris.add(resource_iri)
-                        # Get original (non-lowercased) label
-                        original_label = self._get_label(graph, URIRef(resource_iri))
                         other_resources = [c for c in resource_iris if c != resource_iri]
                         issues.append(
                             LintResult(
