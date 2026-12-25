@@ -4,6 +4,7 @@ import logging
 import secrets
 import uuid
 from collections import defaultdict
+from collections.abc import Awaitable, Callable
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from typing import Any, cast
@@ -1101,8 +1102,12 @@ class PullRequestService:
         user: CurrentUser,
         *,
         system_auto_accept: bool = False,
+        require_mergeable: Callable[[], Awaitable[None]] | None = None,
     ) -> PRMergeResponse:
         """Merge a pull request.
+
+        ``require_mergeable`` runs once the branch locks are held and refuses the
+        merge by raising.
 
         ``system_auto_accept`` is an internal-only authorization seam for the
         quiet-period worker. It is fail-closed unless the caller also supplies
@@ -1124,7 +1129,12 @@ class PullRequestService:
                 )
 
         return await self._merge_authorized_pull_request(
-            project, pr, merge_request, user, system_auto_accept=system_auto_accept
+            project,
+            pr,
+            merge_request,
+            user,
+            system_auto_accept=system_auto_accept,
+            require_mergeable=require_mergeable,
         )
 
     async def _merge_pull_request_for_suggestion(
@@ -1133,6 +1143,8 @@ class PullRequestService:
         pr_number: int,
         merge_request: PRMergeRequest,
         user: CurrentUser,
+        *,
+        require_mergeable: Callable[[], Awaitable[None]] | None = None,
     ) -> PRMergeResponse:
         """Internal merge authorized by the suggestion reviewer policy.
 
@@ -1145,7 +1157,9 @@ class PullRequestService:
             project_id, user
         )
         pr = await self._get_pr(project_id, pr_number)
-        return await self._merge_authorized_pull_request(project, pr, merge_request, user)
+        return await self._merge_authorized_pull_request(
+            project, pr, merge_request, user, require_mergeable=require_mergeable
+        )
 
     async def _merge_authorized_pull_request(
         self,
@@ -1155,6 +1169,7 @@ class PullRequestService:
         user: CurrentUser,
         *,
         system_auto_accept: bool = False,
+        require_mergeable: Callable[[], Awaitable[None]] | None = None,
     ) -> PRMergeResponse:
         """Apply the shared merge checks and effects after caller authorization."""
         project_id = project.id
@@ -1181,6 +1196,13 @@ class PullRequestService:
             # The object fetched before waiting for the locks may be stale.
             await self.db.refresh(pr)
             self._require_open_for_merge(pr)
+            if require_mergeable is not None:
+                try:
+                    await require_mergeable()
+                except HTTPException:
+                    # Release the transaction-scoped branch lock with the refusal.
+                    await self.db.rollback()
+                    raise
 
             # Capture commit hashes before merge
             branches = self.git_service.list_branches(project_id)
