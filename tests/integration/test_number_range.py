@@ -15,7 +15,7 @@ from ontokit.core.auth import CurrentUser, get_current_user, get_current_user_op
 from ontokit.core.database import get_db
 from ontokit.main import app
 from ontokit.models.lint import LintRun
-from ontokit.models.project import Project
+from ontokit.models.project import Project, ProjectMember
 from ontokit.schemas.pull_request import PRSettingsUpdate
 
 PULL_REQUESTS = "/projects/{id}/pull-requests"
@@ -44,6 +44,7 @@ async def test_out_of_range_number_is_the_callers_error(
     project_id = uuid4()
     real_db_session.add(Project(id=project_id, name="Range", owner_id="owner", is_public=True))
     await real_db_session.flush()
+    real_db_session.add(ProjectMember(project_id=project_id, user_id="owner", role="owner"))
     # The issue list reads its rows only once a run has completed.
     real_db_session.add(LintRun(project_id=project_id, status="completed"))
     await real_db_session.commit()
