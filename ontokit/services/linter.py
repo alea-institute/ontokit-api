@@ -263,6 +263,13 @@ def get_rules_for_level(level: int) -> frozenset[str]:
     return LINT_LEVELS[level]
 
 
+# Registered URI schemes whose IRIs have no "//" and so look like prefix:name.
+_SCHEMES_WITHOUT_AUTHORITY = frozenset(
+    {"about", "cid", "data", "did", "file", "geo", "info", "mailto", "mid"}
+    | {"news", "sms", "tag", "tel", "urn"}
+)
+
+
 @dataclass
 class OntologyLinter:
     """Service for checking ontology health and finding issues."""
@@ -649,8 +656,14 @@ class OntologyLinter:
                     has_known_prefix = any(iri.startswith(ns) for ns in defined_namespaces)
 
                     # If it looks like a prefixed name but doesn't resolve
-                    if not has_known_prefix and ":" in iri and not iri.startswith("http"):
-                        prefix = iri.split(":")[0]
+                    prefix, separator, rest = iri.partition(":")
+                    if (
+                        not has_known_prefix
+                        and separator
+                        and not iri.startswith("http")
+                        and not rest.startswith("//")
+                        and prefix.lower() not in _SCHEMES_WITHOUT_AUTHORITY
+                    ):
                         issues.append(
                             LintResult(
                                 issue_type=LintIssueType.ERROR.value,
