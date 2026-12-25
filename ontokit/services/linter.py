@@ -848,8 +848,17 @@ class OntologyLinter:
                 with contextlib.suppress(ValueError, TypeError):
                     exact_cardinality = int(str(val))
 
-            if on_property is None:
+            # A restriction on an inverse, as in "is employed by at most one", counts
+            # the statements that point at the instance.
+            inverse = False
+            if on_property is not None and not isinstance(on_property, URIRef):
+                on_property = graph.value(on_property, OWL.inverseOf)
+                inverse = True
+            if not isinstance(on_property, URIRef):
                 continue
+            property_details: dict[str, object] = {"property": str(on_property)}
+            if inverse:
+                property_details["inverse"] = True
 
             # Find classes with this restriction
             for cls in graph.subjects(RDFS.subClassOf, restriction):
@@ -862,7 +871,12 @@ class OntologyLinter:
                         continue
 
                     # Count property values
-                    value_count = sum(1 for _ in graph.objects(instance, on_property))
+                    values = (
+                        graph.subjects(on_property, instance)
+                        if inverse
+                        else graph.objects(instance, on_property)
+                    )
+                    value_count = sum(1 for _ in values)
 
                     # Check constraints
                     if exact_cardinality is not None and value_count != exact_cardinality:
@@ -874,7 +888,7 @@ class OntologyLinter:
                                 subject_iri=str(instance),
                                 subject_type="individual",
                                 details={
-                                    "property": str(on_property),
+                                    **property_details,
                                     "expected": exact_cardinality,
                                     "actual": value_count,
                                     "constraint_type": "exact",
@@ -890,7 +904,7 @@ class OntologyLinter:
                                 subject_iri=str(instance),
                                 subject_type="individual",
                                 details={
-                                    "property": str(on_property),
+                                    **property_details,
                                     "max": max_cardinality,
                                     "actual": value_count,
                                     "constraint_type": "max",
@@ -906,7 +920,7 @@ class OntologyLinter:
                                 subject_iri=str(instance),
                                 subject_type="individual",
                                 details={
-                                    "property": str(on_property),
+                                    **property_details,
                                     "min": min_cardinality,
                                     "actual": value_count,
                                     "constraint_type": "min",
