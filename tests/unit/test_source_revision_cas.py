@@ -106,6 +106,9 @@ class GitBackedOntology:
         self.graphs[(project_id, branch)] = graph
         return graph
 
+    def cache_graph(self, project_id: UUID, branch: str, graph: Graph, _revision: str) -> None:
+        self.graphs[(project_id, branch)] = graph
+
     async def _get_graph(self, project_id: UUID, branch: str) -> Graph:
         return self.graphs[(project_id, branch)]
 
