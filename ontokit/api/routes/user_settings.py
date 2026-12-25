@@ -234,8 +234,12 @@ async def update_commit_identity(
     """
     service = CommitIdentityService(db)
     # exclude_unset preserves PATCH semantics: omission means unchanged, while
-    # an explicit JSON null for commit_email clears the stored address.
-    await service.set_preference(user.id, **body.model_dump(exclude_unset=True))
+    # an explicit JSON null for commit_email clears the stored address. The
+    # on/off choice has no cleared state, so null leaves it unchanged as well.
+    changes = body.model_dump(exclude_unset=True)
+    if changes.get("use_verified_email") is None:
+        changes.pop("use_verified_email", None)
+    await service.set_preference(user.id, **changes)
     await db.commit()
 
     return await get_commit_identity(user, db)

@@ -7,6 +7,7 @@ from rdflib.plugins.sparql.parser import parseQuery, parseUpdate
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from ontokit.api.dependencies import load_project_graph, verify_project_access
+from ontokit.api.utils.numbers import MAX_INT64
 from ontokit.core.auth import OptionalUser
 from ontokit.core.database import get_db
 from ontokit.schemas.search import SearchQuery, SearchResponse, SPARQLQuery, SPARQLResponse
@@ -29,7 +30,7 @@ async def search(
     ontology_id: str | None = None,
     entity_types: str | None = None,
     limit: Annotated[int, Query(ge=1, le=100)] = 20,
-    offset: Annotated[int, Query(ge=0)] = 0,
+    offset: Annotated[int, Query(ge=0, le=MAX_INT64)] = 0,
 ) -> SearchResponse:
     """
     Search across ontologies.

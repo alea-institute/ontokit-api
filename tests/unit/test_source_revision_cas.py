@@ -685,6 +685,7 @@ async def test_source_save_serializes_with_normalization_writer(tmp_path: Path) 
         source_file_path="ontology.ttl",
         git_ontology_path=None,
         github_integration=None,
+        git_file_path=None,
     )
     storage = InterleavingStorage()
     source_db = _db_session()
