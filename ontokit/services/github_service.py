@@ -625,7 +625,8 @@ class GitHubService:
             created_at=datetime.fromisoformat(data["created_at"].replace("Z", "+00:00")),
             updated_at=datetime.fromisoformat(data["updated_at"].replace("Z", "+00:00")),
             merged_at=merged_at,
-            merged=data.get("merged", False),
+            # The list endpoint omits "merged" and sends only "merged_at".
+            merged=bool(data.get("merged") or merged_at),
         )
 
     def _parse_review(self, data: dict[str, Any] | list[dict[str, Any]]) -> GitHubReview:

@@ -4,13 +4,14 @@ import logging
 import secrets
 import uuid
 from collections import defaultdict
+from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from typing import Any, cast
 from uuid import UUID
 
 from fastapi import HTTPException, status
+from sqlalchemy import and_, func, or_, select, update
 from sqlalchemy import delete as sa_delete
-from sqlalchemy import func, or_, select, update
 from sqlalchemy.engine import CursorResult
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -687,7 +688,7 @@ class PullRequestService:
                     skip_sync = True
                 else:
                     attempt_id = self._mark_github_sync_pending(pr, gh_result[0])
-                    intent = self._github_sync_intent(pr)
+                    intent = await self._claimed_github_sync_intent(pr)
                     pull_request_id = pr.id
                     pull_request_number = pr.pr_number
                     generation = pr.github_sync_generation
@@ -748,7 +749,7 @@ class PullRequestService:
             return
 
         attempt_id = self._mark_github_sync_pending(pr, gh_result[0])
-        intent = self._github_sync_intent(pr, desired_state=desired_state)
+        intent = await self._claimed_github_sync_intent(pr, desired_state=desired_state)
         pull_request_id = pr.id
         pull_request_number = pr.pr_number
         generation = pr.github_sync_generation
@@ -886,6 +887,34 @@ class PullRequestService:
             stored_repo_name=pr.github_repo_name,
         )
 
+    async def _claimed_github_sync_intent(
+        self,
+        pr: PullRequest,
+        *,
+        desired_state: GitHubPRIntentState | None = None,
+    ) -> GitHubPRSyncIntent:
+        """Snapshot the intent with the GitHub numbers that other records mirror."""
+        claimed = await self.db.scalars(
+            select(PullRequest.github_pr_number).where(
+                PullRequest.project_id == pr.project_id,
+                PullRequest.id != pr.id,
+                PullRequest.github_pr_number.is_not(None),
+                PullRequest.source_branch == pr.source_branch,
+                # Rows from before repository tracking carry no owner or name.
+                or_(
+                    PullRequest.github_repo_owner.is_(None),
+                    and_(
+                        PullRequest.github_repo_owner == pr.github_repo_owner,
+                        PullRequest.github_repo_name == pr.github_repo_name,
+                    ),
+                ),
+            )
+        )
+        return replace(
+            self._github_sync_intent(pr, desired_state=desired_state),
+            claimed_numbers=frozenset(number for number in claimed if number is not None),
+        )
+
     def _mark_github_sync_pending(
         self,
         pr: PullRequest,
@@ -1002,7 +1031,7 @@ class PullRequestService:
             await self._refresh_pr_for_response(latest)
             return
         attempt_id = self._mark_github_sync_pending(latest, gh_result[0])
-        intent = self._github_sync_intent(latest)
+        intent = await self._claimed_github_sync_intent(latest)
         pull_request_id = latest.id
         pull_request_number = latest.pr_number
         generation = latest.github_sync_generation
