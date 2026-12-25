@@ -18,6 +18,7 @@ from slowapi import Limiter
 from slowapi.errors import RateLimitExceeded
 from slowapi.util import get_remote_address
 from sqlalchemy import text
+from sqlalchemy.exc import DBAPIError
 
 from ontokit import __version__
 from ontokit.api.routes import router as api_router
@@ -461,6 +462,24 @@ async def request_validation_handler(
     return JSONResponse(
         status_code=422,
         content={"detail": _json_safe(jsonable_encoder(exc.errors()))},
+    )
+
+
+# PostgreSQL's character_not_in_repertoire: the text holds a NUL character.
+_UNSTORABLE_TEXT = "22021"
+
+
+@app.exception_handler(DBAPIError)
+async def unstorable_text_handler(_request: Request, exc: DBAPIError) -> JSONResponse:
+    """Answer 422 when a caller's text holds a NUL character.
+
+    JSON, form fields, and URLs can all carry one, but PostgreSQL text cannot. Any
+    other database error stays a server error.
+    """
+    if getattr(exc.orig, "sqlstate", None) != _UNSTORABLE_TEXT:
+        raise exc
+    return JSONResponse(
+        status_code=422, content={"detail": "Text cannot contain the NUL character (U+0000)."}
     )
 
 
