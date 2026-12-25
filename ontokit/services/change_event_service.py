@@ -814,7 +814,7 @@ class ChangeEventService:
         project_id: UUID,
         branch: str,
         occurred_at: datetime,
-        is_later_commit: Callable[[str], bool] | None,
+        is_later_commit: Callable[[str], bool | None] | None,
     ) -> datetime:
         """Return a time after every earlier commit's events and before every later one's.
 
@@ -824,37 +824,51 @@ class ChangeEventService:
         """
         tick = timedelta(microseconds=1)
         on_branch = (EntityChangeEvent.project_id == project_id, EntityChangeEvent.branch == branch)
-        later: dict[str, datetime] = {}
-        if is_later_commit is not None:
-            recorded = await self._db.execute(
-                select(EntityChangeEvent.commit_hash, func.min(EntityChangeEvent.created_at))
+        if is_later_commit is None:
+            # A save lands on the head, so every recorded event came before it.
+            latest = await self._db.scalar(
+                select(EntityChangeEvent.created_at)
+                .where(*on_branch)
+                .order_by(EntityChangeEvent.created_at.desc())
+                .limit(1)
+            )
+            return occurred_at if latest is None else max(occurred_at, _as_utc(latest) + tick)
+
+        async def recorded_since(start: datetime) -> tuple[dict[str, datetime], datetime | None]:
+            """Return each later commit's first event, and the last event of an earlier one.
+
+            Events of a commit outside this history, such as a rewritten one, say
+            nothing about the order. Following them would move correct times.
+            """
+            rows = await self._db.execute(
+                select(
+                    EntityChangeEvent.commit_hash,
+                    func.min(EntityChangeEvent.created_at),
+                    func.max(EntityChangeEvent.created_at),
+                )
                 .where(
                     *on_branch,
-                    EntityChangeEvent.created_at >= occurred_at,
+                    EntityChangeEvent.created_at >= start,
                     EntityChangeEvent.commit_hash.is_not(None),
                 )
                 .group_by(EntityChangeEvent.commit_hash)
             )
-            later = {
-                commit: _as_utc(first)
-                for commit, first in recorded
-                if commit and is_later_commit(commit)
-            }
+            later: dict[str, datetime] = {}
+            latest: datetime | None = None
+            for commit, first, last in rows:
+                order = is_later_commit(commit)
+                if order:
+                    later[commit] = _as_utc(first)
+                elif order is False:
+                    latest = max(latest or _as_utc(last), _as_utc(last))
+            return later, latest
 
-        latest_query = select(EntityChangeEvent.created_at).where(*on_branch)
-        if later:
-            latest_query = latest_query.where(
-                or_(
-                    EntityChangeEvent.commit_hash.is_(None),
-                    EntityChangeEvent.commit_hash.not_in(later),
-                )
-            )
-            occurred_at = min(occurred_at, min(later.values()) - tick)
-        latest = await self._db.scalar(
-            latest_query.order_by(EntityChangeEvent.created_at.desc()).limit(1)
-        )
+        later, latest = await recorded_since(occurred_at)
+        if later and min(later.values()) <= occurred_at:
+            occurred_at = min(later.values()) - tick
+            later, latest = await recorded_since(occurred_at)
         if latest is not None:
-            occurred_at = max(occurred_at, _as_utc(latest) + tick)
+            occurred_at = max(occurred_at, latest + tick)
         if later and occurred_at >= min(later.values()):
             # No room in between: move the later commits up together.
             await self._db.execute(
@@ -883,12 +897,13 @@ class ChangeEventService:
         occurred_at: datetime | None = None,
         auto_commit: bool = True,
         skips: ChangeEventSkips | None = None,
-        is_later_commit: Callable[[str], bool] | None = None,
+        is_later_commit: Callable[[str], bool | None] | None = None,
     ) -> list[EntityChangeEvent]:
         """Compare two RDFLib graphs and generate change events.
 
         ``is_later_commit`` says whether a commit that already has events comes after
-        this one, so that a commit recorded late still takes its place before them.
+        this one, so that a commit recorded late still takes its place before them. It
+        answers None for a commit outside this history.
         """
         old_graph = old_graph if old_graph is not None else Graph()
         # Comparing two large graphs takes seconds; keep other requests moving.

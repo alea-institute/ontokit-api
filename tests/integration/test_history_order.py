@@ -159,3 +159,64 @@ async def test_commits_of_the_same_second_keep_their_order(branch: Branch) -> No
         )
     )
     assert max(times) < START + timedelta(seconds=6)
+
+
+@pytest.mark.asyncio
+async def test_event_of_a_rewritten_commit_moves_no_other(branch: Branch) -> None:
+    """The first pass over an older database can meet events of commits that are gone."""
+    branch.commit("Imported", seconds=0)
+    await branch.save("First", seconds=5)
+    branch.commit("Merged", seconds=10)
+    await branch.save("Second", seconds=15)
+    branch.db.add(
+        EntityChangeEvent(
+            project_id=branch.project_id,
+            branch="main",
+            entity_iri="http://example.test/o#Gone",
+            entity_type="class",
+            event_type="update",
+            user_id="editor",
+            commit_hash="ab" * 20,
+            created_at=START + timedelta(minutes=30),
+        )
+    )
+    await branch.db.commit()
+
+    await branch.reconcile()
+
+    assert await branch.labels() == ["Second", "Merged", "First", "Imported"]
+    times = await branch.db.scalars(
+        select(EntityChangeEvent.created_at)
+        .where(
+            EntityChangeEvent.project_id == branch.project_id, EntityChangeEvent.entity_iri == IRI
+        )
+        .order_by(EntityChangeEvent.created_at)
+    )
+    assert list(times) == [START + timedelta(seconds=seconds) for seconds in (0, 5, 10, 15)]
+
+
+@pytest.mark.asyncio
+async def test_first_pass_does_not_ask_git_about_every_pair(
+    branch: Branch, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Each question walks the history, and the pass holds the branch lock meanwhile."""
+    branch.commit("Imported", seconds=0)
+    for number in range(1, 20):
+        if number % 2:
+            await branch.save(f"Saved {number}", seconds=number)
+        else:
+            branch.commit(f"Merged {number}", seconds=number)
+    questions = 0
+    ask = pygit2.Repository.descendant_of
+
+    def counted(repo: pygit2.Repository, commit: pygit2.Oid, ancestor: pygit2.Oid) -> bool:
+        nonlocal questions
+        questions += 1
+        return ask(repo, commit, ancestor)
+
+    monkeypatch.setattr(pygit2.Repository, "descendant_of", counted, raising=False)
+
+    await branch.reconcile()
+
+    assert len(await branch.labels()) == 20
+    assert questions == 0
