@@ -206,7 +206,11 @@ def _normalization(tmp_path: Path) -> tuple[NormalizationService, Any, BareGitRe
     git = BareGitRepositoryService(base_path=str(tmp_path))
     git.initialize_repository(project_id, BASE, "ontology.ttl")
     project = SimpleNamespace(
-        id=project_id, user_role="owner", source_file_path="ontology.ttl", git_ontology_path=None
+        id=project_id,
+        user_role="owner",
+        source_file_path="ontology.ttl",
+        git_ontology_path=None,
+        github_integration=None,
     )
     service = NormalizationService(_db(), _Storage(), git)
     report = SimpleNamespace(

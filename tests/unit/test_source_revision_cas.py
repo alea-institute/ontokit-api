@@ -681,6 +681,7 @@ async def test_source_save_serializes_with_normalization_writer(tmp_path: Path) 
         user_role="owner",
         source_file_path="ontology.ttl",
         git_ontology_path=None,
+        github_integration=None,
     )
     storage = InterleavingStorage()
     source_db = _db_session()
@@ -735,7 +736,6 @@ async def test_source_save_serializes_with_normalization_writer(tmp_path: Path) 
         await asyncio.sleep(0)
 
         assert not normalization_task.done()
-        assert storage.downloads == 0
 
         storage.release_source_upload.set()
         source_result, normalization_result = await asyncio.gather(
@@ -748,4 +748,7 @@ async def test_source_save_serializes_with_normalization_writer(tmp_path: Path) 
     assert history[0].hash == normalization_run.commit_hash
     assert history[0].parent_hashes == [source_result.commit_hash]
     assert history[1].parent_hashes == [initial.hash]
-    assert storage.downloads == 1
+    # The later writer started from the earlier writer's result, read from git.
+    assert storage.downloads == 0
+    final = git.get_file_from_branch(project_id, "main", "ontology.ttl")
+    assert b"ex:SourceWriter" in final and b"ex:NormalizedWriter" in final

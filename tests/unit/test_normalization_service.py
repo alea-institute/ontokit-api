@@ -29,6 +29,7 @@ def _make_project(
     project = MagicMock()
     project.id = PROJECT_ID
     project.source_file_path = source_file_path
+    project.github_integration = None
     return project
 
 
@@ -80,6 +81,7 @@ def mock_git_service() -> MagicMock:
     """Create a mock GitRepositoryService."""
     git = MagicMock()
     git.repository_exists = Mock(return_value=True)
+    git.get_file_from_branch = Mock(return_value=SAMPLE_TURTLE)
     git.commit_changes = Mock(return_value=MagicMock(hash="abc123"))
     return git
 
@@ -249,7 +251,11 @@ class TestCheckNormalizationStatus:
 
     @pytest.mark.asyncio
     async def test_storage_error(
-        self, service: NormalizationService, mock_db: AsyncMock, mock_storage: Mock
+        self,
+        service: NormalizationService,
+        mock_db: AsyncMock,
+        mock_storage: Mock,
+        mock_git_service: MagicMock,
     ) -> None:
         """Returns error on StorageError."""
         from ontokit.services.storage import StorageError
@@ -258,6 +264,8 @@ class TestCheckNormalizationStatus:
         result1.scalar_one_or_none.return_value = None
         mock_db.execute.return_value = result1
 
+        # Only a project without a repository reads its stored copy.
+        mock_git_service.repository_exists.return_value = False
         mock_storage.download_file = AsyncMock(side_effect=StorageError("bucket not found"))
 
         project = _make_project()
@@ -267,13 +275,19 @@ class TestCheckNormalizationStatus:
 
     @pytest.mark.asyncio
     async def test_generic_error(
-        self, service: NormalizationService, mock_db: AsyncMock, mock_storage: Mock
+        self,
+        service: NormalizationService,
+        mock_db: AsyncMock,
+        mock_storage: Mock,
+        mock_git_service: MagicMock,
     ) -> None:
         """Returns error on generic Exception."""
         result1 = MagicMock()
         result1.scalar_one_or_none.return_value = None
         mock_db.execute.return_value = result1
 
+        # Only a project without a repository reads its stored copy.
+        mock_git_service.repository_exists.return_value = False
         mock_storage.download_file = AsyncMock(side_effect=RuntimeError("unexpected"))
 
         project = _make_project()
@@ -290,13 +304,9 @@ class TestRunNormalizationCommit:
         self,
         service: NormalizationService,
         mock_db: AsyncMock,  # noqa: ARG002
-        mock_storage: Mock,
-        mock_git_service: MagicMock,  # noqa: ARG002
+        mock_git_service: MagicMock,
     ) -> None:
         """Non-dry-run with changed content uploads and commits to git."""
-        # Make storage return content that will differ from normalized output
-        mock_storage.download_file = AsyncMock(return_value=SAMPLE_TURTLE)
-
         project = _make_project()
         user = MagicMock()
         user.id = "test-user"
@@ -311,10 +321,8 @@ class TestRunNormalizationCommit:
         assert original is None
         assert normalized is None
 
-        # Git service should have been called if content changed
-        # (It might not be called if normalize doesn't change anything,
-        # but we verify no error occurs either way)
-        assert run is not None
+        mock_git_service.commit_changes.assert_called_once()
+        assert run.commit_hash == "abc123"
 
 
 class TestGetObjectName:
