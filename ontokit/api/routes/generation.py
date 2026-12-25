@@ -27,7 +27,6 @@ from fastapi import APIRouter, Depends, Header, HTTPException, status
 from sqlalchemy import select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from ontokit.api.dependencies import resolve_branch
 from ontokit.api.routes.llm import _LOCAL_PROVIDERS
 from ontokit.core.auth import RequiredUser
 from ontokit.core.database import async_session_maker, engine, get_db
@@ -122,6 +121,17 @@ async def _require_project_member(
                 detail="Not a member of this project",
             )
     return role or "admin"
+
+
+async def _branch_or_default(project_id: UUID, branch: str) -> str:
+    """Return the branch, or the project's default branch when none is given."""
+    if branch:
+        return branch
+    git = get_bare_git_service()
+    # Without a repository there is no default branch to look up.
+    if not await asyncio.to_thread(git.repository_exists, project_id):
+        return "main"
+    return await asyncio.to_thread(git.get_default_branch, project_id)
 
 
 async def _get_llm_config(db: AsyncSession, project_id: UUID) -> ProjectLLMConfig | None:
@@ -255,7 +265,7 @@ async def generate_suggestions(
             detail=f"LLM features are not available for your role ({role})",
         )
     request = request.model_copy(
-        update={"branch": await resolve_branch(project_id, request.branch)}
+        update={"branch": await _branch_or_default(project_id, request.branch)}
     )
 
     # 3. Load LLM config — 400 if not configured
@@ -498,7 +508,7 @@ async def validate_entity(
     await _require_project_member(db, project_id, user.id, user.is_superadmin)
 
     # Detect or derive project namespace
-    branch = await resolve_branch(project_id, None)
+    branch = await _branch_or_default(project_id, "")
     reader = await current_class_reader(db, get_bare_git_service(), project_id, branch)
     project_namespace = request.namespace or await detect_project_namespace(
         project.ontology_iri, db, project_id, branch, reader
