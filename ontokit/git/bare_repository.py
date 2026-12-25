@@ -938,21 +938,34 @@ class BareOntologyRepository:
         Returns:
             List of CommitInfo objects
         """
-        commits = []
+        commits: list[CommitInfo] = []
 
         try:
             from_commit = self._resolve_ref(from_ref)
             to_commit = self._resolve_ref(to_ref)
 
-            # Get commits reachable from to_ref but not from from_ref
-            from_ancestors = set()
-            for commit in self.repo.walk(from_commit.id, pygit2.enums.SortMode.TIME):
-                from_ancestors.add(str(commit.id))
+            # Commits reachable from to_ref but not from from_ref. Hiding from_ref
+            # stops the walk where the two meet instead of reading all history.
+            walker = self.repo.walk(to_commit.id, pygit2.enums.SortMode.TIME)
+            walker.hide(from_commit.id)
+            found = list(walker)
 
-            for commit in self.repo.walk(to_commit.id, pygit2.enums.SortMode.TIME):
-                if str(commit.id) in from_ancestors:
-                    continue
-                commits.append(self._commit_to_info(commit))
+            # Git orders that walk by commit date, so a run of commits dated too early
+            # can end it before it reaches shared history. If any shared commit got
+            # through, one without a parent in the list did too: check only those.
+            listed = {commit.id for commit in found}
+            if any(
+                listed.isdisjoint(commit.parent_ids)
+                and self.repo.descendant_of(from_commit.id, commit.id)
+                for commit in found
+            ):
+                shared = {
+                    commit.id
+                    for commit in self.repo.walk(from_commit.id, pygit2.enums.SortMode.TIME)
+                }
+                found = [commit for commit in found if commit.id not in shared]
+
+            commits.extend(self._commit_to_info(commit) for commit in found)
 
         except Exception:
             pass
