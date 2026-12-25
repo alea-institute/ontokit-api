@@ -58,6 +58,35 @@ logger = logging.getLogger(__name__)
 
 _DEMO_SOURCE_CONSTRAINT = "fk_projects_demo_source_project_id"
 
+# ``projects.name`` and ``projects.ontology_iri`` are String(255) and String(1000).
+_MAX_NAME_LENGTH = 255
+_MAX_ONTOLOGY_IRI_LENGTH = 1000
+
+
+def _new_project_name(override: str | None, title: str | None, filename: str) -> str:
+    """Name a new project: the caller's choice, then the ontology's title, then the file's.
+
+    A title is free text with no limit, so a long one is shortened to fit the column.
+    The ontology keeps it in full.
+    """
+    name = override or title or Path(filename).stem
+    if len(name) > _MAX_NAME_LENGTH:
+        name = name[: _MAX_NAME_LENGTH - 3].rstrip() + "..."
+    return name
+
+
+def _storable_ontology_iri(iri: str | None) -> str | None:
+    """Refuse an ontology IRI too long to store. A shortened one would name another ontology."""
+    if iri is not None and len(iri) > _MAX_ONTOLOGY_IRI_LENGTH:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+            detail=(
+                f"The ontology IRI has {len(iri):,} characters. "
+                f"The limit is {_MAX_ONTOLOGY_IRI_LENGTH:,}."
+            ),
+        )
+    return iri
+
 
 class ProjectService:
     """Service for project CRUD operations and member management."""
@@ -150,13 +179,7 @@ class ProjectService:
             logger.warning(f"Failed to normalize ontology to Turtle: {e}")
             normalized_content = file_content
 
-        # Determine project name (priority: override > extracted > filename)
-        project_name = name_override
-        if not project_name:
-            project_name = metadata.title
-        if not project_name:
-            # Derive from filename (strip extension)
-            project_name = Path(filename).stem
+        project_name = _new_project_name(name_override, metadata.title, filename)
 
         # Determine project description
         project_description = description_override or metadata.description
@@ -167,7 +190,7 @@ class ProjectService:
             description=project_description,
             is_public=is_public,
             owner_id=owner.id,
-            ontology_iri=metadata.ontology_iri,
+            ontology_iri=_storable_ontology_iri(metadata.ontology_iri),
             normalization_report=normalization_report_json,
         )
         self.db.add(db_project)
@@ -317,8 +340,7 @@ class ProjectService:
             logger.warning(f"Failed to normalize ontology to Turtle: {e}")
             normalized_content = file_content
 
-        # Determine project name
-        project_name = name_override or metadata.title or Path(filename).stem
+        project_name = _new_project_name(name_override, metadata.title, filename)
         project_description = description_override or metadata.description
 
         # Create project in database
@@ -327,7 +349,7 @@ class ProjectService:
             description=project_description,
             is_public=is_public,
             owner_id=owner.id,
-            ontology_iri=metadata.ontology_iri,
+            ontology_iri=_storable_ontology_iri(metadata.ontology_iri),
             normalization_report=normalization_report_json,
         )
         self.db.add(db_project)
@@ -1402,7 +1424,7 @@ class ProjectService:
             try:
                 report_data = json.loads(project.normalization_report)
                 norm_report = NormalizationReportResponse(**report_data)
-            except (json.JSONDecodeError, TypeError):
+            except (ValueError, TypeError):  # bad JSON, or a report that lacks a field
                 norm_report = None
 
         # Compute git_ontology_path: the actual file path within the git repo
