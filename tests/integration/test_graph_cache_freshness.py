@@ -5,7 +5,7 @@ from __future__ import annotations
 import asyncio
 from collections.abc import AsyncIterator
 from pathlib import Path
-from unittest.mock import MagicMock, patch
+from unittest.mock import AsyncMock, MagicMock, patch
 from uuid import UUID, uuid4
 
 import httpx
@@ -103,6 +103,8 @@ async def api(real_db_session: AsyncSession, tmp_path: Path) -> AsyncIterator[Ap
         patch("ontokit.git.bare_repository.get_bare_git_service", return_value=git),
         patch("ontokit.services.ontology.get_ontology_service", return_value=ontology),
         patch.object(projects, "get_ontology_service", return_value=ontology),
+        # The shared job pool would outlive this test's event loop.
+        patch("ontokit.api.utils.redis.get_arq_pool", AsyncMock(return_value=None)),
         patch("ontokit.services.storage.get_storage_service", return_value=MagicMock()),
     ):
         yield Api(client, git, project_id)
