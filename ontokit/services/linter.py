@@ -16,6 +16,10 @@ from ontokit.models.lint import LintIssueType
 DC = Namespace("http://purl.org/dc/elements/1.1/")
 DCTERMS = Namespace("http://purl.org/dc/terms/")
 
+# Every resource belongs to these classes, so a domain or range of one of them
+# rules nothing out.
+_UNIVERSAL_CLASSES = frozenset({OWL.Thing, RDFS.Resource})
+
 
 @dataclass
 class LintResult:
@@ -718,13 +722,13 @@ class OntologyLinter:
         for prop in graph.subjects(RDF.type, OWL.ObjectProperty):
             if isinstance(prop, URIRef):
                 for domain in graph.objects(prop, RDFS.domain):
-                    if isinstance(domain, URIRef):
+                    if isinstance(domain, URIRef) and domain not in _UNIVERSAL_CLASSES:
                         property_domains[str(prop)].add(str(domain))
 
         for prop in graph.subjects(RDF.type, OWL.DatatypeProperty):
             if isinstance(prop, URIRef):
                 for domain in graph.objects(prop, RDFS.domain):
-                    if isinstance(domain, URIRef):
+                    if isinstance(domain, URIRef) and domain not in _UNIVERSAL_CLASSES:
                         property_domains[str(prop)].add(str(domain))
 
         # Check property usage
@@ -781,7 +785,7 @@ class OntologyLinter:
         for prop in graph.subjects(RDF.type, OWL.ObjectProperty):
             if isinstance(prop, URIRef):
                 for range_class in graph.objects(prop, RDFS.range):
-                    if isinstance(range_class, URIRef):
+                    if isinstance(range_class, URIRef) and range_class not in _UNIVERSAL_CLASSES:
                         property_ranges[str(prop)].add(str(range_class))
 
         # Check property usage
