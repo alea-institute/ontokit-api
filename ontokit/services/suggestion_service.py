@@ -1,5 +1,6 @@
 """Suggestion session service for managing suggester workflows."""
 
+import asyncio
 import json
 import logging
 import os
@@ -502,7 +503,7 @@ class SuggestionService:
         """Re-run duplicate gates against current fingerprint-bound decisions."""
         proposed = Graph()
         try:
-            proposed.parse(data=content, format="turtle")
+            await asyncio.to_thread(proposed.parse, data=content, format="turtle")
         except Exception as exc:
             raise HTTPException(
                 status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
@@ -515,7 +516,9 @@ class SuggestionService:
             baseline_content = self.git_service.get_file_from_branch(
                 project_id, default_branch, filename
             )
-            baseline.parse(data=baseline_content.decode("utf-8"), format="turtle")
+            await asyncio.to_thread(
+                baseline.parse, data=baseline_content.decode("utf-8"), format="turtle"
+            )
         except KeyError:
             existing_paths = self._find_existing_ontology_path(project_id, default_branch)
             if existing_paths:
@@ -623,7 +626,7 @@ class SuggestionService:
                         detail="Suggestion is a semantic duplicate of an existing entity",
                     )
 
-    def _assert_branch_content_can_mint(
+    async def _assert_branch_content_can_mint(
         self,
         project: Project,
         user: CurrentUser | None,
@@ -631,11 +634,12 @@ class SuggestionService:
         proposed_content: bytes | str,
     ) -> None:
         """Enforce minting from the actual branch delta, never a client hint."""
-        proposed_entities = self._declared_entity_iris(proposed_content)
+        # Parsing a large ontology takes seconds; other requests must not wait for it.
+        proposed_entities = await asyncio.to_thread(self._declared_entity_iris, proposed_content)
         tier = self.trust.resolve_tier(project, user)
         if self.trust.can_mint_entities(tier):
             return
-        current_entities = self._declared_entity_iris(current_content)
+        current_entities = await asyncio.to_thread(self._declared_entity_iris, current_content)
         if proposed_entities - current_entities:
             self._assert_can_mint(project, user)
 
@@ -965,7 +969,7 @@ class SuggestionService:
             current_content = self.git_service.get_file_from_branch(
                 project_id, session.branch, filename
             )
-            self._assert_branch_content_can_mint(project, user, current_content, data.content)
+            await self._assert_branch_content_can_mint(project, user, current_content, data.content)
             # Commit to the suggestion branch
             commit_message = f"Update {commit_subject_label(data.entity_label)}"
             try:
@@ -2598,7 +2602,9 @@ class SuggestionService:
             current_content = self.git_service.get_file_from_branch(
                 project_id, session.branch, filename
             )
-            self._assert_branch_content_can_mint(project, actor, current_content, data.content)
+            await self._assert_branch_content_can_mint(
+                project, actor, current_content, data.content
+            )
             try:
                 self.git_service.commit_changes(
                     project_id=project_id,
@@ -2784,7 +2790,7 @@ class SuggestionService:
             current_content = self.git_service.get_file_from_branch(
                 project_id, session.branch, filename
             )
-            self._assert_branch_content_can_mint(project, None, current_content, data.content)
+            await self._assert_branch_content_can_mint(project, None, current_content, data.content)
             commit_message = f"Update {commit_subject_label(data.entity_label)}"
             try:
                 commit_info = self.git_service.commit_changes(

@@ -11,6 +11,7 @@ from uuid import UUID
 from fastapi import APIRouter, Body, Depends, Header, HTTPException, Query, Request, status
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from ontokit.api.utils.numbers import MAX_INT64, PullRequestNumber
 from ontokit.api.utils.redis import get_arq_pool
 from ontokit.core.auth import OptionalUser, RequiredUser, require_authenticated_identity
 from ontokit.core.database import get_db
@@ -87,7 +88,7 @@ async def list_pull_requests(
         default=None, alias="status", description="Filter by status: 'open', 'merged', 'closed'"
     ),
     author_id: str | None = Query(default=None, description="Filter by author user ID"),
-    skip: int = Query(default=0, ge=0),
+    skip: int = Query(default=0, ge=0, le=MAX_INT64),
     limit: int = Query(default=20, ge=1, le=100),
 ) -> PRListResponse:
     """
@@ -135,7 +136,7 @@ async def create_pull_request(
 @router.get("/{project_id}/pull-requests/{pr_number}", response_model=PRResponse)
 async def get_pull_request(
     project_id: UUID,
-    pr_number: int,
+    pr_number: PullRequestNumber,
     service: Annotated[PullRequestService, Depends(get_service)],
     user: OptionalUser,
     sees_identity: SeesIdentity,
@@ -153,7 +154,7 @@ async def get_pull_request(
 @router.patch("/{project_id}/pull-requests/{pr_number}", response_model=PRResponse)
 async def update_pull_request(
     project_id: UUID,
-    pr_number: int,
+    pr_number: PullRequestNumber,
     pr: PRUpdate,
     service: Annotated[PullRequestService, Depends(get_service)],
     user: RequiredUser,
@@ -170,7 +171,7 @@ async def update_pull_request(
 @router.post("/{project_id}/pull-requests/{pr_number}/close", response_model=PRResponse)
 async def close_pull_request(
     project_id: UUID,
-    pr_number: int,
+    pr_number: PullRequestNumber,
     service: Annotated[PullRequestService, Depends(get_service)],
     user: RequiredUser,
 ) -> PRResponse:
@@ -186,7 +187,7 @@ async def close_pull_request(
 @router.post("/{project_id}/pull-requests/{pr_number}/reopen", response_model=PRResponse)
 async def reopen_pull_request(
     project_id: UUID,
-    pr_number: int,
+    pr_number: PullRequestNumber,
     service: Annotated[PullRequestService, Depends(get_service)],
     user: RequiredUser,
 ) -> PRResponse:
@@ -205,7 +206,7 @@ async def reopen_pull_request(
 )
 async def retry_pull_request_github_sync(
     project_id: UUID,
-    pr_number: int,
+    pr_number: PullRequestNumber,
     service: Annotated[PullRequestService, Depends(get_service)],
     user: RequiredUser,
 ) -> PRResponse:
@@ -221,7 +222,7 @@ async def retry_pull_request_github_sync(
 )
 async def merge_pull_request(
     project_id: UUID,
-    pr_number: int,
+    pr_number: PullRequestNumber,
     service: Annotated[PullRequestService, Depends(get_service)],
     user: RequiredUser,
     merge_request: Annotated[PRMergeRequest, Body()] = PRMergeRequest(),  # noqa: B008
@@ -265,7 +266,7 @@ async def merge_pull_request(
 )
 async def list_reviews(
     project_id: UUID,
-    pr_number: int,
+    pr_number: PullRequestNumber,
     service: Annotated[PullRequestService, Depends(get_service)],
     user: OptionalUser,
     sees_identity: SeesIdentity,
@@ -287,7 +288,7 @@ async def list_reviews(
 )
 async def create_review(
     project_id: UUID,
-    pr_number: int,
+    pr_number: PullRequestNumber,
     review: ReviewCreate,
     service: Annotated[PullRequestService, Depends(get_service)],
     user: RequiredUser,
@@ -311,7 +312,7 @@ async def create_review(
 )
 async def list_comments(
     project_id: UUID,
-    pr_number: int,
+    pr_number: PullRequestNumber,
     service: Annotated[PullRequestService, Depends(get_service)],
     user: OptionalUser,
     sees_identity: SeesIdentity,
@@ -334,7 +335,7 @@ async def list_comments(
 )
 async def create_comment(
     project_id: UUID,
-    pr_number: int,
+    pr_number: PullRequestNumber,
     comment: CommentCreate,
     service: Annotated[PullRequestService, Depends(get_service)],
     user: RequiredUser,
@@ -355,7 +356,7 @@ async def create_comment(
 )
 async def update_comment(
     project_id: UUID,
-    pr_number: int,
+    pr_number: PullRequestNumber,
     comment_id: UUID,
     comment: CommentUpdate,
     service: Annotated[PullRequestService, Depends(get_service)],
@@ -375,7 +376,7 @@ async def update_comment(
 )
 async def delete_comment(
     project_id: UUID,
-    pr_number: int,
+    pr_number: PullRequestNumber,
     comment_id: UUID,
     service: Annotated[PullRequestService, Depends(get_service)],
     user: RequiredUser,
@@ -398,7 +399,7 @@ async def delete_comment(
 )
 async def get_pr_commits(
     project_id: UUID,
-    pr_number: int,
+    pr_number: PullRequestNumber,
     service: Annotated[PullRequestService, Depends(get_service)],
     user: OptionalUser,
     sees_identity: SeesIdentity,
@@ -420,7 +421,7 @@ async def get_pr_commits(
 )
 async def get_pr_diff(
     project_id: UUID,
-    pr_number: int,
+    pr_number: PullRequestNumber,
     service: Annotated[PullRequestService, Depends(get_service)],
     user: OptionalUser,
 ) -> PRDiffResponse:
