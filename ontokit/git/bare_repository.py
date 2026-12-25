@@ -962,7 +962,24 @@ class BareOntologyRepository:
             # stops the walk where the two meet instead of reading all history.
             walker = self.repo.walk(to_commit.id, pygit2.enums.SortMode.TIME)
             walker.hide(from_commit.id)
-            commits.extend(self._commit_to_info(commit) for commit in walker)
+            found = list(walker)
+
+            # Git orders that walk by commit date, so a run of commits dated too early
+            # can end it before it reaches shared history. If any shared commit got
+            # through, one without a parent in the list did too: check only those.
+            listed = {commit.id for commit in found}
+            if any(
+                listed.isdisjoint(commit.parent_ids)
+                and self.repo.descendant_of(from_commit.id, commit.id)
+                for commit in found
+            ):
+                shared = {
+                    commit.id
+                    for commit in self.repo.walk(from_commit.id, pygit2.enums.SortMode.TIME)
+                }
+                found = [commit for commit in found if commit.id not in shared]
+
+            commits.extend(self._commit_to_info(commit) for commit in found)
 
         except Exception:
             pass
