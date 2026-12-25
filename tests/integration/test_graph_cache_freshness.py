@@ -169,9 +169,8 @@ async def test_unchanged_branch_is_parsed_once_for_simultaneous_readers(api: Api
 
 @pytest.mark.asyncio
 async def test_a_save_never_takes_the_graph_from_a_reader(api: Api) -> None:
-    """A save reparses in a thread, so readers already under way still need a graph."""
-    loop = asyncio.get_running_loop()
-    reader_checked, reparsing = asyncio.Event(), asyncio.Event()
+    """A save works in threads after its commit, so readers under way still need a graph."""
+    reader_checked, committing = asyncio.Event(), asyncio.Event()
     reader_done = threading.Event()
     committed = False
     use_index = IndexedOntologyService._should_use_index
@@ -181,20 +180,21 @@ async def test_a_save_never_takes_the_graph_from_a_reader(api: Api) -> None:
         self: IndexedOntologyService, project_id: UUID, branch: str
     ) -> bool:
         reader_checked.set()
-        await asyncio.wait_for(reparsing.wait(), timeout=10)
+        await asyncio.wait_for(committing.wait(), timeout=10)
         return await use_index(self, project_id, branch)
 
     def commit(*args: object, **kwargs: object) -> object:
         nonlocal committed
         result = commit_changes(*args, **kwargs)  # type: ignore[arg-type]
         committed = True
+        # The save may not parse again, so the reader resumes at its next pause.
+        committing.set()
         return result
 
     def hold_the_reparse(self: Graph, *args: object, **kwargs: object) -> Graph:
         nonlocal committed
         if committed:
             committed = False  # hold only the first parse after the commit
-            loop.call_soon_threadsafe(reparsing.set)
             reader_done.wait(timeout=2)
         return parse(self, *args, **kwargs)  # type: ignore[arg-type]
 

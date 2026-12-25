@@ -92,6 +92,9 @@ class GitBackedOntology:
     def is_loaded(self, project_id: UUID, branch: str) -> bool:
         return (project_id, branch) in self.graphs
 
+    def graph_at(self, _project_id: UUID, _branch: str, _revision: str) -> None:
+        """This stand-in tracks no revisions, so nothing is known to be current."""
+
     async def load_from_git(
         self,
         project_id: UUID,
