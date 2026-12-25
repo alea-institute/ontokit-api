@@ -7,6 +7,7 @@ from uuid import uuid4
 
 import httpx
 import pytest
+from pydantic import ValidationError
 from sqlalchemy import delete
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
@@ -14,6 +15,7 @@ from ontokit.core.auth import get_current_user_optional
 from ontokit.core.database import get_db
 from ontokit.main import app
 from ontokit.models.project import Project
+from ontokit.schemas.pull_request import PRSettingsUpdate
 
 PULL_REQUESTS = "/projects/{id}/pull-requests"
 
@@ -59,3 +61,9 @@ async def test_out_of_range_number_is_the_callers_error(
 
     assert held.status_code in (200, 404), held.text
     assert beyond.status_code == 422, beyond.text
+
+
+def test_required_approvals_stay_within_the_column() -> None:
+    assert PRSettingsUpdate(pr_approval_required=2**31 - 1).pr_approval_required == 2**31 - 1
+    with pytest.raises(ValidationError):
+        PRSettingsUpdate(pr_approval_required=2**31)
