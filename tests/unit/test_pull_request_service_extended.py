@@ -192,6 +192,7 @@ def mock_git_service() -> MagicMock:
     git.delete_branch = MagicMock()
     git.create_branch = MagicMock()
     git.switch_branch = MagicMock()
+    git.get_merge_base = MagicMock(return_value=None)
     git.diff_versions = MagicMock()
     return git
 

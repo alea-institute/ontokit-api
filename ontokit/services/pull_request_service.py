@@ -1712,9 +1712,11 @@ class PullRequestService:
             from_ref = pr.target_branch
             to_ref = pr.source_branch
 
-        # Get diff between target and source
+        # Diff from the point where the branches diverged. Comparing the tips
+        # would show the target's newer work as if this pull request undid it.
         try:
-            diff_info = self.git_service.diff_versions(project_id, from_ref, to_ref)
+            base_ref = self.git_service.get_merge_base(project_id, from_ref, to_ref) or from_ref
+            diff_info = self.git_service.diff_versions(project_id, base_ref, to_ref)
         except ValueError as e:
             # Branch may have been deleted after merge without stored hashes
             if pr.status == PRStatus.MERGED.value:
