@@ -12,6 +12,7 @@ import subprocess
 from collections import deque
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
+from itertools import islice
 from pathlib import Path
 from typing import Any, cast
 from uuid import UUID
@@ -435,6 +436,12 @@ class BareOntologyRepository:
                 current = cast(pygit2.Tree, self.repo.get(entry.id))
 
         raise FileNotFoundError(f"File not found: {filepath}")
+
+    def get_first_parent_hashes(self, branch: str, limit: int) -> set[str]:
+        """Return the newest commits made on a branch, without those merged into it."""
+        walker = self.repo.walk(self.repo.references[f"refs/heads/{branch}"].target)
+        walker.simplify_first_parent()
+        return {str(commit.id) for commit in islice(walker, limit)}
 
     def get_history(
         self, branch: str | None = None, limit: int = 50, all_branches: bool = True
@@ -1143,6 +1150,10 @@ class BareGitRepositoryService:
             expected_head=expected_head,
             review_base=review_base,
         )
+
+    def get_first_parent_hashes(self, project_id: UUID, branch: str, limit: int) -> set[str]:
+        """Return the newest commits made on a branch, without those merged into it."""
+        return self.get_repository(project_id).get_first_parent_hashes(branch, limit)
 
     def get_history(
         self,
