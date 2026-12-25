@@ -15,12 +15,13 @@ from fastapi import FastAPI
 from sqlalchemy import delete
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
-from ontokit.api.routes import analytics, quality
-from ontokit.core.auth import get_current_user_optional
+from ontokit.api.routes import analytics, quality, semantic_search
+from ontokit.core.auth import CurrentUser, get_current_user, get_current_user_optional
 from ontokit.core.database import get_db
 from ontokit.git.bare_repository import BareGitRepositoryService
 from ontokit.models.change_event import EntityChangeEvent
-from ontokit.models.project import Project
+from ontokit.models.embedding import EntityEmbedding
+from ontokit.models.project import Project, ProjectMember
 from ontokit.services.ontology import OntologyService
 
 IRI = "http://example.test/caf%C3%A9"
@@ -60,6 +61,21 @@ async def base(
             changed_fields=[],
         )
     )
+    real_db_session.add(ProjectMember(project_id=project_id, user_id="owner", role="owner"))
+    real_db_session.add_all(
+        EntityEmbedding(
+            project_id=project_id,
+            branch="main",
+            entity_iri=iri,
+            entity_type="class",
+            embedding_text=iri,
+            embedding=[1.0, 0.0, 0.0],
+            dimensions=3,
+            provider="local",
+            model_name="synthetic",
+        )
+        for iri in (IRI, CHILD)
+    )
     await real_db_session.commit()
     sessions = async_sessionmaker(real_db_session.bind, expire_on_commit=False)
 
@@ -70,8 +86,10 @@ async def base(
     app = FastAPI()
     app.include_router(analytics.router, prefix="/projects")
     app.include_router(quality.router, prefix="/projects")
+    app.include_router(semantic_search.router, prefix="/projects")
     app.dependency_overrides[get_db] = request_db
     app.dependency_overrides[get_current_user_optional] = lambda: None
+    app.dependency_overrides[get_current_user] = lambda: CurrentUser(id="owner", name="Owner")
     client = httpx.AsyncClient(
         transport=httpx.ASGITransport(app=app, raise_app_exceptions=False), base_url="http://test"
     )
@@ -106,3 +124,19 @@ async def test_iri_with_an_escape_finds_its_history_and_references(
     assert [r["source_iri"] for g in references.json()["groups"] for r in g["references"]] == [
         CHILD
     ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("times", [1, 2], ids=["encoded-once", "encoded-twice"])
+async def test_iri_with_an_escape_finds_similar_entities(
+    base: tuple[httpx.AsyncClient, str], times: int
+) -> None:
+    client, project = base
+    segment = IRI
+    for _ in range(times):
+        segment = quote(segment, safe="")
+
+    similar = await client.get(f"{project}/entities/{segment}/similar", params={"branch": "main"})
+
+    assert similar.status_code == 200, similar.text
+    assert [entity["iri"] for entity in similar.json()] == [CHILD]
