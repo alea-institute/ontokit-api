@@ -100,15 +100,21 @@ class NotificationService:
         user_id: str,
         *,
         unread_only: bool = False,
+        skip: int = 0,
+        limit: int = 100,
     ) -> NotificationListResponse:
-        """List notifications for a user."""
+        """List one page of a user's notifications, newest first."""
         base_filter = Notification.user_id == user_id
         unread_filter = Notification.is_read.is_(False)
 
         query = select(Notification).where(base_filter)
         if unread_only:
             query = query.where(unread_filter)
-        query = query.order_by(Notification.created_at.desc(), Notification.id.desc()).limit(100)
+        query = (
+            query.order_by(Notification.created_at.desc(), Notification.id.desc())
+            .offset(skip)
+            .limit(limit)
+        )
 
         result = await self.db.execute(query)
         notifications = list(result.scalars().all())
