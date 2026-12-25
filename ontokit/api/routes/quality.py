@@ -17,7 +17,7 @@ from starlette.responses import Response
 from ontokit.api.dependencies import load_project_graph, resolve_branch, verify_project_access
 from ontokit.api.utils.redis import get_arq_pool
 from ontokit.core.auth import OptionalUser, RequiredUser
-from ontokit.core.constants import QUALITY_UPDATES_CHANNEL
+from ontokit.core.constants import QUALITY_JOB_STATUS_TTL_SECONDS, QUALITY_UPDATES_CHANNEL
 from ontokit.core.database import get_db
 from ontokit.schemas.quality import (
     ConsistencyCheckResult,
@@ -102,7 +102,7 @@ async def trigger_consistency_check(
     # Set pending status before enqueue to avoid race with fast-completing workers
     redis = _get_redis()
     status_key = f"quality_job_status:{project_id}:{job_id}"
-    await redis.set(status_key, "pending", ex=600)
+    await redis.set(status_key, "pending", ex=QUALITY_JOB_STATUS_TTL_SECONDS)
 
     try:
         pool = await get_arq_pool()
@@ -232,7 +232,7 @@ async def detect_duplicates(
     # Set pending status before enqueue to avoid race with fast-completing workers
     redis = _get_redis()
     status_key = f"duplicates_job_status:{project_id}:{job_id}"
-    await redis.set(status_key, "pending", ex=600)
+    await redis.set(status_key, "pending", ex=QUALITY_JOB_STATUS_TTL_SECONDS)
 
     try:
         pool = await get_arq_pool()

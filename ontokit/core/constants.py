@@ -30,3 +30,12 @@ PR_PARTY_CREDENTIAL_REWRAP_TASK = "run_pr_party_credential_rewrap_task"
 PR_PARTY_CREDENTIAL_REWRAP_DRY_RUN_JOB_ID = "operator:pr-party-credential-rewrap:dry-run"
 PR_PARTY_CREDENTIAL_REWRAP_APPLY_JOB_ID = "operator:pr-party-credential-rewrap:apply"
 PR_PARTY_CREDENTIAL_REWRAP_CONFIRMATION = "REWRAP-PR-PARTY-CREDENTIALS"
+
+# Consistency checks and duplicate detection: 15 minutes for large ontologies.
+QUALITY_JOB_TIMEOUT_SECONDS = 900
+# A polling client reads a missing status as an unknown job, so the status must
+# outlive the wait in the queue and the run.
+QUALITY_JOB_STATUS_TTL_SECONDS = 3600
+QUALITY_JOB_INTERRUPTED_MESSAGE = (
+    f"The job was cancelled or ran longer than {QUALITY_JOB_TIMEOUT_SECONDS} seconds"
+)
