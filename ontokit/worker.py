@@ -823,7 +823,11 @@ async def run_consistency_check_task(
         git_service = BareGitRepositoryService()
         filename = get_git_ontology_path(project)
 
+        checked_commit = None
         if git_service.repository_exists(project_uuid):
+            # Read before the content: if the branch moves in between, the result names
+            # the older commit and reads as outdated, never as current.
+            checked_commit = git_service.get_repository(project_uuid).get_branch_commit_hash(branch)
             content_bytes = git_service.get_file_from_branch(project_uuid, branch, filename)
             content_str = content_bytes.decode("utf-8")
         elif project.source_file_path:
@@ -857,6 +861,7 @@ async def run_consistency_check_task(
                 raise
 
         # Cache result in Redis and clear the pending status key
+        check_result.commit_hash = checked_commit
         result_json = check_result.model_dump_json()
         cache_key = f"quality:{project_id}:{branch}"
         if job_id:
@@ -976,6 +981,7 @@ async def run_duplicate_detection_task(
         detection_result = await find_duplicates_sql(db, project_uuid, branch, threshold)
 
         # Cache result in Redis and clear the pending status key
+        detection_result.commit_hash = index_status.commit_hash
         result_json = detection_result.model_dump_json()
         cache_key = f"duplicates:{project_id}:{branch}"
         if job_id:
