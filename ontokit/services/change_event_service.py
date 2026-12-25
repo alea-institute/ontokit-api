@@ -693,6 +693,10 @@ def _get_declared_entities(graph: Graph) -> dict[str, str]:
     return entities
 
 
+def _on_branch(branch: str | None) -> list[ColumnElement[bool]]:
+    return [] if branch is None else [EntityChangeEvent.branch == branch]
+
+
 class ChangeEventService:
     def __init__(self, db: AsyncSession):
         self._db = db
@@ -1144,8 +1148,14 @@ class ChangeEventService:
             total=total,
         )
 
-    async def get_activity(self, project_id: UUID, days: int = 30) -> ProjectActivity:
+    async def get_activity(
+        self, project_id: UUID, days: int = 30, branch: str | None = None
+    ) -> ProjectActivity:
+        """Count changes by day and by editor.
 
+        ``branch`` limits the counts to one branch. Work done on a branch is recorded
+        there and again where it lands, so counting every branch counts it twice.
+        """
         cutoff = datetime.now(UTC) - timedelta(days=days)
 
         # Daily counts
@@ -1157,6 +1167,7 @@ class ChangeEventService:
             .where(
                 EntityChangeEvent.project_id == project_id,
                 EntityChangeEvent.created_at >= cutoff,
+                *_on_branch(branch),
             )
             .group_by("day")
             .order_by("day")
@@ -1173,6 +1184,7 @@ class ChangeEventService:
             .where(
                 EntityChangeEvent.project_id == project_id,
                 EntityChangeEvent.created_at >= cutoff,
+                *_on_branch(branch),
             )
         )
         total = (await self._db.execute(total_q)).scalar() or 0
@@ -1187,6 +1199,7 @@ class ChangeEventService:
             .where(
                 EntityChangeEvent.project_id == project_id,
                 EntityChangeEvent.created_at >= cutoff,
+                *_on_branch(branch),
             )
             .group_by(EntityChangeEvent.user_id)
             .order_by(func.count().desc(), EntityChangeEvent.user_id)
@@ -1204,8 +1217,14 @@ class ChangeEventService:
             top_editors=top_editors,
         )
 
-    async def get_hot_entities(self, project_id: UUID, limit: int = 20) -> list[HotEntity]:
+    async def get_hot_entities(
+        self, project_id: UUID, limit: int = 20, branch: str | None = None
+    ) -> list[HotEntity]:
+        """List the entities changed most in the last 30 days.
 
+        ``branch`` limits the counts to one branch. Work done on a branch is recorded
+        there and again where it lands, so counting every branch counts it twice.
+        """
         cutoff = datetime.now(UTC) - timedelta(days=30)
 
         q = (
@@ -1219,6 +1238,7 @@ class ChangeEventService:
             .where(
                 EntityChangeEvent.project_id == project_id,
                 EntityChangeEvent.created_at >= cutoff,
+                *_on_branch(branch),
             )
             .group_by(EntityChangeEvent.entity_iri)
             .order_by(func.count().desc(), EntityChangeEvent.entity_iri)
@@ -1238,8 +1258,14 @@ class ChangeEventService:
             for row in result
         ]
 
-    async def get_contributors(self, project_id: UUID, days: int = 30) -> list[ContributorStats]:
+    async def get_contributors(
+        self, project_id: UUID, days: int = 30, branch: str | None = None
+    ) -> list[ContributorStats]:
+        """Count each person's changes by kind.
 
+        ``branch`` limits the counts to one branch. Work done on a branch is recorded
+        there and again where it lands, so counting every branch counts it twice.
+        """
         cutoff = datetime.now(UTC) - timedelta(days=days)
 
         q = (
@@ -1259,6 +1285,7 @@ class ChangeEventService:
             .where(
                 EntityChangeEvent.project_id == project_id,
                 EntityChangeEvent.created_at >= cutoff,
+                *_on_branch(branch),
             )
             .group_by(EntityChangeEvent.user_id)
             .order_by(func.count().desc(), EntityChangeEvent.user_id)
