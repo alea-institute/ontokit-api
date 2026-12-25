@@ -1944,7 +1944,7 @@ class PullRequestService:
 
         return {
             "webhook_secret": integration.webhook_secret,
-            "webhook_url": f"/api/v1/webhooks/github/{project_id}",
+            "webhook_url": f"/api/v1/projects/webhooks/github/{project_id}",
         }
 
     async def setup_or_detect_webhook(self, project_id: UUID, user: CurrentUser) -> dict[str, Any]:
