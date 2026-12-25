@@ -952,7 +952,7 @@ class BareOntologyRepository:
         Returns:
             List of CommitInfo objects
         """
-        commits = []
+        commits: list[CommitInfo] = []
 
         try:
             from_commit = self._resolve_ref(from_ref)
