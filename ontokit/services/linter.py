@@ -860,101 +860,110 @@ class OntologyLinter:
             if inverse:
                 property_details["inverse"] = True
 
-            # Find classes with this restriction
-            for cls in graph.subjects(RDFS.subClassOf, restriction):
-                if not isinstance(cls, URIRef):
-                    continue
+            # The restriction binds the classes below it too. Collect the instances
+            # first: one may belong to several of those classes.
+            restricted = [
+                str(cls)
+                for cls in graph.subjects(RDFS.subClassOf, restriction)
+                if isinstance(cls, URIRef)
+            ]
+            instances = {
+                instance
+                for cls in self._classes_and_descendants(graph, restricted)
+                for instance in graph.subjects(RDF.type, URIRef(cls))
+                if isinstance(instance, URIRef)
+            }
+            for instance in instances:
+                # Count property values
+                values = (
+                    graph.subjects(on_property, instance)
+                    if inverse
+                    else graph.objects(instance, on_property)
+                )
+                value_count = sum(1 for _ in values)
 
-                # Find instances of this class
-                for instance in graph.subjects(RDF.type, cls):
-                    if not isinstance(instance, URIRef):
-                        continue
-
-                    # Count property values
-                    values = (
-                        graph.subjects(on_property, instance)
-                        if inverse
-                        else graph.objects(instance, on_property)
+                # Check constraints
+                if exact_cardinality is not None and value_count != exact_cardinality:
+                    issues.append(
+                        LintResult(
+                            issue_type=LintIssueType.ERROR.value,
+                            rule_id="cardinality-violation",
+                            message=f"Cardinality violation: expected exactly {exact_cardinality}, found {value_count}",
+                            subject_iri=str(instance),
+                            subject_type="individual",
+                            details={
+                                **property_details,
+                                "expected": exact_cardinality,
+                                "actual": value_count,
+                                "constraint_type": "exact",
+                            },
+                        )
                     )
-                    value_count = sum(1 for _ in values)
-
-                    # Check constraints
-                    if exact_cardinality is not None and value_count != exact_cardinality:
-                        issues.append(
-                            LintResult(
-                                issue_type=LintIssueType.ERROR.value,
-                                rule_id="cardinality-violation",
-                                message=f"Cardinality violation: expected exactly {exact_cardinality}, found {value_count}",
-                                subject_iri=str(instance),
-                                subject_type="individual",
-                                details={
-                                    **property_details,
-                                    "expected": exact_cardinality,
-                                    "actual": value_count,
-                                    "constraint_type": "exact",
-                                },
-                            )
+                elif max_cardinality is not None and value_count > max_cardinality:
+                    issues.append(
+                        LintResult(
+                            issue_type=LintIssueType.ERROR.value,
+                            rule_id="cardinality-violation",
+                            message=f"Cardinality violation: max {max_cardinality}, found {value_count}",
+                            subject_iri=str(instance),
+                            subject_type="individual",
+                            details={
+                                **property_details,
+                                "max": max_cardinality,
+                                "actual": value_count,
+                                "constraint_type": "max",
+                            },
                         )
-                    elif max_cardinality is not None and value_count > max_cardinality:
-                        issues.append(
-                            LintResult(
-                                issue_type=LintIssueType.ERROR.value,
-                                rule_id="cardinality-violation",
-                                message=f"Cardinality violation: max {max_cardinality}, found {value_count}",
-                                subject_iri=str(instance),
-                                subject_type="individual",
-                                details={
-                                    **property_details,
-                                    "max": max_cardinality,
-                                    "actual": value_count,
-                                    "constraint_type": "max",
-                                },
-                            )
+                    )
+                elif min_cardinality is not None and value_count < min_cardinality:
+                    issues.append(
+                        LintResult(
+                            issue_type=LintIssueType.ERROR.value,
+                            rule_id="cardinality-violation",
+                            message=f"Cardinality violation: min {min_cardinality}, found {value_count}",
+                            subject_iri=str(instance),
+                            subject_type="individual",
+                            details={
+                                **property_details,
+                                "min": min_cardinality,
+                                "actual": value_count,
+                                "constraint_type": "min",
+                            },
                         )
-                    elif min_cardinality is not None and value_count < min_cardinality:
-                        issues.append(
-                            LintResult(
-                                issue_type=LintIssueType.ERROR.value,
-                                rule_id="cardinality-violation",
-                                message=f"Cardinality violation: min {min_cardinality}, found {value_count}",
-                                subject_iri=str(instance),
-                                subject_type="individual",
-                                details={
-                                    **property_details,
-                                    "min": min_cardinality,
-                                    "actual": value_count,
-                                    "constraint_type": "min",
-                                },
-                            )
-                        )
+                    )
 
         return issues
 
     async def _check_disjoint_violation(self, graph: Graph) -> list[LintResult]:
         """Find resources typed with classes declared as disjoint."""
-        issues = []
+        issues: list[LintResult] = []
         reported: set[str] = set()
 
-        # Build disjoint pairs
-        disjoint_pairs: set[frozenset[str]] = set()
+        # Map each class to the classes declared disjoint with it
+        disjoint_with: dict[str, set[str]] = defaultdict(set)
+
+        def add_pair(c1: Any, c2: Any) -> None:
+            if isinstance(c1, URIRef) and isinstance(c2, URIRef) and c1 != c2:
+                disjoint_with[str(c1)].add(str(c2))
+                disjoint_with[str(c2)].add(str(c1))
 
         for s in graph.subjects(RDF.type, OWL.AllDisjointClasses):
-            members = list(graph.objects(s, OWL.members))
             # Handle RDF collection
-            for member_list in members:
+            for member_list in graph.objects(s, OWL.members):
                 classes = list(graph.items(member_list))
                 for i, c1 in enumerate(classes):
                     for c2 in classes[i + 1 :]:
-                        if isinstance(c1, URIRef) and isinstance(c2, URIRef):
-                            disjoint_pairs.add(frozenset([str(c1), str(c2)]))
+                        add_pair(c1, c2)
 
         # Also check pairwise owl:disjointWith
-        for c1 in graph.subjects(OWL.disjointWith, None):
-            for c2 in graph.objects(c1, OWL.disjointWith):
-                if isinstance(c1, URIRef) and isinstance(c2, URIRef):
-                    disjoint_pairs.add(frozenset([str(c1), str(c2)]))
+        for c1, c2 in graph.subject_objects(OWL.disjointWith):
+            add_pair(c1, c2)
 
-        # Check instances
+        if not disjoint_with:
+            return issues
+
+        # Check instances. An instance of a class belongs to every class above it.
+        ancestors: dict[str, set[str]] = {}
         for instance in graph.subjects(RDF.type, None):
             if not isinstance(instance, URIRef):
                 continue
@@ -962,31 +971,32 @@ class OntologyLinter:
                 continue
 
             types = [str(t) for t in graph.objects(instance, RDF.type) if isinstance(t, URIRef)]
+            memberships = set(types)
+            for class_iri in types:
+                if class_iri not in ancestors:
+                    ancestors[class_iri] = self._class_and_ancestors(graph, class_iri)
+                memberships |= ancestors[class_iri]
 
-            # Check all pairs of types
-            for i, t1 in enumerate(types):
-                for t2 in types[i + 1 :]:
-                    pair = frozenset([t1, t2])
-                    if pair in disjoint_pairs:
-                        reported.add(str(instance))
-                        issues.append(
-                            LintResult(
-                                issue_type=LintIssueType.ERROR.value,
-                                rule_id="disjoint-violation",
-                                message="Resource is typed with disjoint classes",
-                                subject_iri=str(instance),
-                                subject_type="individual",
-                                details={
-                                    "class1": t1,
-                                    "class2": t2,
-                                    "all_types": types,
-                                },
-                            )
+            # Name the asserted types when they already conflict
+            for class1 in [*types, *sorted(memberships.difference(types))]:
+                conflicts = disjoint_with.get(class1, set()) & memberships
+                if conflicts:
+                    reported.add(str(instance))
+                    issues.append(
+                        LintResult(
+                            issue_type=LintIssueType.ERROR.value,
+                            rule_id="disjoint-violation",
+                            message="Resource is typed with disjoint classes",
+                            subject_iri=str(instance),
+                            subject_type="individual",
+                            details={
+                                "class1": class1,
+                                "class2": min(conflicts, key=lambda c: (c not in types, c)),
+                                "all_types": types,
+                            },
                         )
-                        break
-                else:
-                    continue
-                break
+                    )
+                    break
 
         return issues
 
@@ -1315,6 +1325,18 @@ class OntologyLinter:
                 if isinstance(parent, URIRef) and str(parent) not in found:
                     found.add(str(parent))
                     pending.append(str(parent))
+        return found
+
+    @staticmethod
+    def _classes_and_descendants(graph: Graph, class_iris: list[str]) -> set[str]:
+        """Return the classes and everything below them."""
+        found = set(class_iris)
+        pending = list(class_iris)
+        while pending:
+            for child in graph.subjects(RDFS.subClassOf, URIRef(pending.pop())):
+                if isinstance(child, URIRef) and str(child) not in found:
+                    found.add(str(child))
+                    pending.append(str(child))
         return found
 
     @staticmethod
