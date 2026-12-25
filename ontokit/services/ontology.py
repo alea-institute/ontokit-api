@@ -1017,6 +1017,13 @@ class OntologyService:
         self._cache(project_id, branch, graph, revision)
         return graph
 
+    def cache_graph(self, project_id: UUID, branch: str, graph: Graph, revision: str) -> None:
+        """Serve an already parsed graph as the branch's content at ``revision``.
+
+        The caller must not change the graph afterwards.
+        """
+        self._cache(project_id, branch, graph, revision)
+
     def _cache(self, project_id: UUID, branch: str, graph: Graph, revision: str | None) -> None:
         key = (project_id, branch)
         self._graphs[key] = graph

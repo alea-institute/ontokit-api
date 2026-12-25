@@ -88,7 +88,7 @@ from ontokit.services.commit_identity import resolve_commit_author
 from ontokit.services.embedding_service import EmbeddingService
 from ontokit.services.github_service import get_github_service
 from ontokit.services.indexed_ontology import IndexedOntologyService
-from ontokit.services.ontology import OntologyService, get_ontology_service
+from ontokit.services.ontology import FORMAT_MAP, OntologyService, get_ontology_service
 from ontokit.services.ontology_index import OntologyIndexService
 from ontokit.services.project_service import ProjectService, get_project_service
 from ontokit.services.reader_privacy import (
@@ -1489,7 +1489,8 @@ async def save_source_content(
         from rdflib import Graph
 
         g = Graph()
-        g.parse(data=data.content, format="turtle")
+        # Parsing a large ontology takes seconds; keep other requests moving.
+        await asyncio.to_thread(g.parse, data=data.content, format="turtle")
     except Exception as e:
         raise HTTPException(
             status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
@@ -1627,9 +1628,14 @@ async def save_source_content(
             ) from e
 
         try:
-            # Parsing yields to other requests. Leave the old graph in place until the new
-            # one replaces it, because a reader past its freshness check still needs one.
-            await ontology.load_from_git(project_id, current_branch, filename, git)
+            if FORMAT_MAP.get(os.path.splitext(filename)[1].lower()) == "turtle":
+                # The graph validated above is this commit's content; parsing it again
+                # would double the work.
+                ontology.cache_graph(project_id, current_branch, g, commit_info.hash)
+            else:
+                # Parsing yields to other requests. Leave the old graph in place until the
+                # new one replaces it: a reader past its freshness check still needs one.
+                await ontology.load_from_git(project_id, current_branch, filename, git)
         except Exception as e:
             ontology.unload(project_id, current_branch)
             logger.warning("Failed to reload ontology after save: %s", e)
@@ -1640,7 +1646,9 @@ async def save_source_content(
             try:
                 # The cache can reflect another revision. Compare the exact
                 # parent snapshot and the Turtle graph validated for this save.
-                old_graph = read_history_graph(repository.repo.get(current_revision), filename)
+                old_graph = await asyncio.to_thread(
+                    read_history_graph, repository.repo.get(current_revision), filename
+                )
                 if old_graph is None:
                     raise ValueError("Could not parse the parent revision")
                 async with db.begin_nested():
