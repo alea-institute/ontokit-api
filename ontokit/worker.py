@@ -1317,6 +1317,14 @@ async def sync_github_integration(
     except Exception:
         logger.exception("Failed to resolve suggestions merged on GitHub for %s", project_id)
         await db.rollback()
+
+    from ontokit.services.pull_request_service import PullRequestService
+
+    try:
+        await PullRequestService(db, git_service).finish_landed_merges(project_id, branch)
+    except Exception:
+        logger.exception("Failed to settle pull requests merged on GitHub for %s", project_id)
+        await db.rollback()
     return GITHUB_SYNC_SYNCED
 
 

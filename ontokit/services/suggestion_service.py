@@ -73,6 +73,8 @@ from ontokit.services.pull_request_service import (
     GITHUB_ACTOR,
     PullRequestService,
     get_pull_request_service,
+    is_github_actor,
+    merged_by_github,
 )
 from ontokit.services.rdf_utils import get_entity_type
 from ontokit.services.trust_rate_limiter import (
@@ -302,12 +304,6 @@ _UNRESOLVED_STATUSES = (
 )
 
 
-def _is_github_actor(merged_by: str | None) -> bool:
-    return (
-        merged_by is None or merged_by == GITHUB_ACTOR or merged_by.startswith(f"{GITHUB_ACTOR}:")
-    )
-
-
 def _merged_outside_ontokit() -> ColumnElement[bool]:
     """Match pull requests that GitHub merged, or may have merged without telling us.
 
@@ -317,11 +313,7 @@ def _merged_outside_ontokit() -> ColumnElement[bool]:
         PullRequest.status == PRStatus.OPEN.value,
         and_(
             PullRequest.status == PRStatus.MERGED.value,
-            or_(
-                PullRequest.merged_by.is_(None),
-                PullRequest.merged_by == GITHUB_ACTOR,
-                PullRequest.merged_by.like(f"{GITHUB_ACTOR}:%"),
-            ),
+            or_(PullRequest.merged_by.is_(None), merged_by_github()),
         ),
     )
 
@@ -2084,6 +2076,18 @@ class SuggestionService:
         if session is not None:
             await self._mark_merged(project, session, user)
 
+    async def has_unresolved_session(self, pull_request_id: UUID) -> bool:
+        """Tell whether a suggestion behind this pull request still waits for a decision."""
+        found = await self.db.scalar(
+            select(SuggestionSession.id)
+            .where(
+                SuggestionSession.pr_id == pull_request_id,
+                SuggestionSession.status.in_(_UNRESOLVED_STATUSES),
+            )
+            .limit(1)
+        )
+        return found is not None
+
     async def finish_github_merge(self, project_id: UUID, pull_request: PullRequest) -> bool:
         """Resolve the suggestion behind a pull request that GitHub merged.
 
@@ -2138,15 +2142,15 @@ class SuggestionService:
     ) -> bool:
         """Reopen a pull request that only GitHub merged, so an approval can merge it here."""
         project_id = session.project_id
-        if not _is_github_actor(pull_request.merged_by) or self._work_landed(
-            project_id, pull_request
-        ):
+        if not (
+            pull_request.merged_by is None or is_github_actor(pull_request.merged_by)
+        ) or self._work_landed(project_id, pull_request):
             return False
         async with self._deciding(session, "approve"):
             await self.db.refresh(pull_request)
             unlanded = (
                 pull_request.status == PRStatus.MERGED.value
-                and _is_github_actor(pull_request.merged_by)
+                and (pull_request.merged_by is None or is_github_actor(pull_request.merged_by))
                 and not self._work_landed(project_id, pull_request)
             )
             if unlanded:
