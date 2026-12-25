@@ -1,5 +1,6 @@
 """Change event service — track entity modifications from graph diffs."""
 
+import asyncio
 import json
 import logging
 import re
@@ -682,6 +683,71 @@ def _get_declared_entities(graph: Graph) -> dict[str, str]:
     return entities
 
 
+@dataclass(frozen=True)
+class _ModifiedEntity:
+    iri: str
+    entity_type: str
+    event_type: ChangeEventType
+    changed_fields: list[str]
+    old_values: dict[str, object]
+    new_values: dict[str, object]
+
+
+@dataclass(frozen=True)
+class _GraphDiff:
+    old_entities: dict[str, str]
+    new_entities: dict[str, str]
+    modified: list[_ModifiedEntity]
+
+
+def _created_texts(graph: Graph, iris: set[str]) -> dict[str, dict[str, list[str]]]:
+    return {
+        iri: {
+            "labels": _literal_values(graph, URIRef(iri), RDFS.label),
+            "definitions": _literal_values(graph, URIRef(iri), SKOS.definition),
+        }
+        for iri in iris
+    }
+
+
+def _diff_graphs(old_graph: Graph, new_graph: Graph) -> _GraphDiff:
+    """Compare two graphs without touching the database, so a thread can run it.
+
+    Values of created and deleted entities stay out: a first import has thousands, and
+    the caller reads them one at a time to bound memory.
+    """
+    old_entities = _get_declared_entities(old_graph)
+    new_entities = _get_declared_entities(new_graph)
+    modified = []
+    for iri in old_entities.keys() & new_entities.keys():
+        uri = URIRef(iri)
+        etype = new_entities[iri]
+        old_values = _entity_values(old_graph, uri, etype)
+        new_values = _entity_values(new_graph, uri, etype)
+        changed_fields = [field for field in old_values if old_values[field] != new_values[field]]
+        old_vals: dict[str, object] = {field: old_values[field] for field in changed_fields}
+        new_vals: dict[str, object] = {field: new_values[field] for field in changed_fields}
+
+        if _other_statements_changed(old_graph, new_graph, uri, etype, changed_fields):
+            changed_fields.append("other")
+
+        if not changed_fields:
+            continue
+
+        # Determine event type
+        if "labels" in changed_fields and len(changed_fields) == 1:
+            event_type = ChangeEventType.RENAME
+        elif "parents" in changed_fields and len(changed_fields) == 1:
+            event_type = ChangeEventType.REPARENT
+        elif "deprecated" in changed_fields:
+            event_type = ChangeEventType.DEPRECATE
+        else:
+            event_type = ChangeEventType.UPDATE
+        modified.append(_ModifiedEntity(iri, etype, event_type, changed_fields, old_vals, new_vals))
+
+    return _GraphDiff(old_entities=old_entities, new_entities=new_entities, modified=modified)
+
+
 class ChangeEventService:
     def __init__(self, db: AsyncSession):
         self._db = db
@@ -744,8 +810,9 @@ class ChangeEventService:
     ) -> list[EntityChangeEvent]:
         """Compare two RDFLib graphs and generate change events."""
         old_graph = old_graph if old_graph is not None else Graph()
-        old_entities = _get_declared_entities(old_graph)
-        new_entities = _get_declared_entities(new_graph)
+        # Comparing two large graphs takes seconds; keep other requests moving.
+        diff = await asyncio.to_thread(_diff_graphs, old_graph, new_graph)
+        old_entities, new_entities = diff.old_entities, diff.new_entities
         skipped = ChangeEventSkips() if skips is None else skips
 
         def fits_column(iri: str) -> bool:
@@ -786,13 +853,7 @@ class ChangeEventService:
         created_iris = {iri for iri in new_iris - old_iris if fits_column(iri)}
         origins: dict[str, dict[str, str | None]] = {}
         if origin_resolver is not None and created_iris:
-            created = {
-                iri: {
-                    "labels": _literal_values(new_graph, URIRef(iri), RDFS.label),
-                    "definitions": _literal_values(new_graph, URIRef(iri), SKOS.definition),
-                }
-                for iri in created_iris
-            }
+            created = await asyncio.to_thread(_created_texts, new_graph, created_iris)
             try:
                 # Roll back a failed ledger query without poisoning the event transaction.
                 async with self._db.begin_nested():
@@ -843,46 +904,22 @@ class ChangeEventService:
             )
 
         # Modified entities
-        for iri in old_iris & new_iris:
-            uri = URIRef(iri)
-            etype = new_entities[iri]
-            old_values = _entity_values(old_graph, uri, etype)
-            new_values = _entity_values(new_graph, uri, etype)
-            changed_fields = [
-                field for field in old_values if old_values[field] != new_values[field]
-            ]
-            old_vals: dict[str, object] = {field: old_values[field] for field in changed_fields}
-            new_vals: dict[str, object] = {field: new_values[field] for field in changed_fields}
-
-            if _other_statements_changed(old_graph, new_graph, uri, etype, changed_fields):
-                changed_fields.append("other")
-
-            if not changed_fields or not fits_column(iri):
+        for change in diff.modified:
+            if not fits_column(change.iri):
                 continue
-
-            # Determine event type
-            if "labels" in changed_fields and len(changed_fields) == 1:
-                event_type = ChangeEventType.RENAME
-            elif "parents" in changed_fields and len(changed_fields) == 1:
-                event_type = ChangeEventType.REPARENT
-            elif "deprecated" in changed_fields:
-                event_type = ChangeEventType.DEPRECATE
-            else:
-                event_type = ChangeEventType.UPDATE
-
             await append(
                 await self.record_event(
                     project_id,
                     branch,
-                    iri,
-                    etype,
-                    event_type,
+                    change.iri,
+                    change.entity_type,
+                    change.event_type,
                     user_id,
                     user_name,
                     commit_hash,
-                    changed_fields,
-                    old_vals or None,
-                    new_vals or None,
+                    change.changed_fields,
+                    change.old_values or None,
+                    change.new_values or None,
                     origin=default_origin,
                 )
             )
