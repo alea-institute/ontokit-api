@@ -96,17 +96,6 @@ class MergeResult:
     conflicts: list[str] = field(default_factory=list)
 
 
-class _PushCallbacks(pygit2.RemoteCallbacks):
-    """Record a refused ref update, which libgit2 reports here and never raises."""
-
-    rejection: str | None = None
-
-    def push_update_reference(self, refname: str, message: str | None) -> None:
-        del refname
-        if message is not None:
-            self.rejection = message
-
-
 class BranchHeadMismatchError(RuntimeError):
     """Raised when a guarded branch update observes a different head."""
 
@@ -122,6 +111,17 @@ class BranchHeadMismatchError(RuntimeError):
         super().__init__(
             f"Branch '{branch}' moved from {expected_head} to {actual_head or '<missing>'}"
         )
+
+
+class _PushCallbacks(pygit2.RemoteCallbacks):
+    """Record a refused ref update, which libgit2 reports here and never raises."""
+
+    rejection: str | None = None
+
+    def push_update_reference(self, refname: str, message: str | None) -> None:
+        del refname
+        if message is not None:
+            self.rejection = message
 
 
 class BareOntologyRepository:
