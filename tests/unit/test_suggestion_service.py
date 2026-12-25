@@ -506,8 +506,13 @@ class TestCreateSession:
         mock_db.execute.side_effect = [mock_project_result, mock_existing_result]
 
         user = _make_user()
-        result = await service.create_session(PROJECT_ID, user)
+        with patch(
+            "ontokit.services.suggestion_service.create_beacon_token",
+            return_value="renewed",
+        ):
+            result = await service.create_session(PROJECT_ID, user)
         assert result.session_id == existing.session_id
+        assert result.beacon_token == "renewed"
 
     @pytest.mark.asyncio
     async def test_forbidden_for_private_nonmember(
@@ -2662,7 +2667,7 @@ class TestCreateSessionEdgeCases:
             mock_existing_result,
             mock_refetch_result,
         ]
-        mock_db.commit.side_effect = IntegrityError("dup", {}, Exception())
+        mock_db.commit.side_effect = [IntegrityError("dup", {}, Exception()), None]
 
         user = _make_user()
         with patch(

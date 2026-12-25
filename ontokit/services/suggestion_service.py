@@ -716,12 +716,10 @@ class SuggestionService:
         )
         existing = result.scalar_one_or_none()
         if existing:
-            return SuggestionSessionResponse(
-                session_id=existing.session_id,
-                branch=existing.branch,
-                created_at=existing.created_at,
-                beacon_token=existing.beacon_token,
-            )
+            if self._branch_exists(project_id, existing.branch):
+                return await self._resume_session(existing)
+            # Its branch was deleted, so nothing can be saved to it again.
+            await self._discard_session(existing)
 
         # Generate identifiers
         session_id = f"s_{secrets.token_hex(8)}"
@@ -768,12 +766,7 @@ class SuggestionService:
             )
             existing = result2.scalar_one_or_none()
             if existing:
-                return SuggestionSessionResponse(
-                    session_id=existing.session_id,
-                    branch=existing.branch,
-                    created_at=existing.created_at,
-                    beacon_token=existing.beacon_token,
-                )
+                return await self._resume_session(existing)
             raise HTTPException(
                 status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
                 detail="Failed to create suggestion session",
@@ -807,6 +800,35 @@ class SuggestionService:
             created_at=db_session.created_at,
             beacon_token=db_session.beacon_token,
         )
+
+    async def _resume_session(self, session: SuggestionSession) -> SuggestionSessionResponse:
+        """Return an open session with a fresh token; the stored one may have expired."""
+        session.beacon_token = create_beacon_token(session.session_id)
+        await self.db.commit()
+        return SuggestionSessionResponse(
+            session_id=session.session_id,
+            branch=session.branch,
+            created_at=session.created_at,
+            beacon_token=session.beacon_token,
+        )
+
+    def _branch_exists(self, project_id: UUID, branch: str) -> bool:
+        try:
+            self.git_service.get_repository(project_id).resolve_review_ref(branch, branch_only=True)
+        except ValueError:
+            return False
+        return True
+
+    def _require_suggestion_branch(self, project_id: UUID, branch: str) -> None:
+        """Refuse a save once someone has deleted the suggestion's branch."""
+        if not self._branch_exists(project_id, branch):
+            raise GuidedHTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail="Suggestion branch no longer exists",
+                code="suggestion_branch_missing",
+                message="This suggestion's branch was deleted, so your edit was not saved.",
+                recovery="Copy your edit, start a new suggestion, and save it there.",
+            )
 
     async def reopen(
         self, project_id: UUID, session_id: str, user: CurrentUser
@@ -899,6 +921,7 @@ class SuggestionService:
                     status_code=status.HTTP_400_BAD_REQUEST,
                     detail=f"Session is {session.status}, cannot save",
                 )
+            self._require_suggestion_branch(project_id, session.branch)
             current_content = self.git_service.get_file_from_branch(
                 project_id, session.branch, filename
             )
@@ -2353,6 +2376,9 @@ class SuggestionService:
                         exc.detail,
                     )
                     return
+            if not self._branch_exists(project_id, session.branch):
+                logger.info("Beacon save skipped; branch %s is gone", session.branch)
+                return
             current_content = self.git_service.get_file_from_branch(
                 project_id, session.branch, filename
             )
@@ -2538,6 +2564,7 @@ class SuggestionService:
                     detail=f"Session is {session.status}, cannot save",
                 )
             content_bytes = self._check_anonymous_write_budget(session, content)
+            self._require_suggestion_branch(project_id, session.branch)
             current_content = self.git_service.get_file_from_branch(
                 project_id, session.branch, filename
             )
