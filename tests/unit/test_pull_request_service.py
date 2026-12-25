@@ -189,6 +189,7 @@ def mock_db() -> AsyncMock:
     session.execute = AsyncMock()
     session.refresh = AsyncMock()
     session.add = Mock()
+    session.merge = AsyncMock(side_effect=lambda instance: instance)
     session.delete = AsyncMock()
     session.scalar = AsyncMock()
     return session
@@ -1302,7 +1303,7 @@ async def test_comment_review_access_controls_keep_notification_and_sync(
         "github_review_id": 777,
         "created_at": "2026-10-27T00:00:00Z",
     }
-    review = mock_db.add.call_args.args[0]
+    review = mock_db.merge.await_args.args[0]
     assert (review.pull_request_id, review.reviewer_id, review.status) == (
         PR_ID,
         user_id,
