@@ -129,8 +129,8 @@ class TestSyncGitHubProject:
         assert result["reason"] == "fetch_failed"
 
     @pytest.mark.asyncio
-    async def test_no_local_branch_returns_idle(self) -> None:
-        """Returns idle when local branch doesn't exist."""
+    async def test_no_local_branch_is_an_error(self) -> None:
+        """A mirror that has no branch to copy must not look healthy."""
         integration = _make_integration()
         git_service = _make_git_service()
         mock_repo = _make_mock_repo()
@@ -140,7 +140,7 @@ class TestSyncGitHubProject:
         mock_db = AsyncMock()
 
         result = await sync_github_project(integration, PAT, git_service, mock_db)
-        assert result["status"] == "idle"
+        assert result["status"] == "error"
         assert result["reason"] == "no_local_branch"
 
     @pytest.mark.asyncio
