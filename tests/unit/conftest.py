@@ -110,6 +110,7 @@ def mock_ontology_index() -> AsyncMock:
     index.get_class_detail = AsyncMock(return_value=None)
     index.get_class_children = AsyncMock(return_value=[])
     index.get_ancestor_path = AsyncMock(return_value=[])
+    index.get_ancestor_iris = AsyncMock(return_value=[])
     return index
 
 

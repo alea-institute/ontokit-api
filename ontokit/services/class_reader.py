@@ -6,7 +6,7 @@ from typing import TYPE_CHECKING, Any
 from uuid import UUID
 
 from fastapi import HTTPException
-from rdflib import OWL, RDF, URIRef
+from rdflib import OWL, RDF, RDFS, URIRef
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from ontokit.services.indexed_ontology import IndexedOntologyService
@@ -37,11 +37,15 @@ class GraphClassReader:
             (node.model_dump(mode="json") for node in nodes), key=lambda node: node["label"].lower()
         )
 
-    async def get_ancestor_path(
-        self, project_id: UUID, branch: str, class_iri: str
-    ) -> list[dict[str, Any]]:
-        nodes = await self._ontology.get_ancestor_path(project_id, class_iri, branch=branch)
-        return [node.model_dump(mode="json") for node in nodes]
+    async def get_ancestor_iris(self, project_id: UUID, branch: str, class_iri: str) -> list[str]:
+        graph = await self._ontology.get_graph(project_id, branch)
+        # ``transitive_objects`` visits each class once, so a cycle in the ontology ends it.
+        above = {
+            ancestor
+            for parent in graph.objects(URIRef(class_iri), RDFS.subClassOf)
+            for ancestor in graph.transitive_objects(parent, RDFS.subClassOf)
+        }
+        return sorted(str(iri) for iri in above if isinstance(iri, URIRef) and iri != OWL.Thing)
 
     async def class_iris(self, project_id: UUID, branch: str) -> list[str]:
         graph = await self._ontology.get_graph(project_id, branch)
