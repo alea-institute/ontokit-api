@@ -34,6 +34,7 @@ from ontokit.core.redis import get_redis_settings
 from ontokit.git.bare_repository import BareGitRepositoryService
 from ontokit.models.lint import LintIssue, LintRun, LintRunStatus
 from ontokit.models.lint_config import ProjectLintConfig
+from ontokit.models.ontology_index import IndexingStatus
 from ontokit.models.project import Project, get_git_ontology_path
 from ontokit.models.pull_request import GitHubIntegration
 from ontokit.services.ai_origin_service import AIOriginService
@@ -99,6 +100,12 @@ def _parse_and_run_consistency_check(
     return run_consistency_check(graph, project_id, branch)
 
 
+# Waits grow by 15 s a try and total 11 minutes, longer than the 10 minutes after
+# which a dead run's hold on the index expires.
+ONTOLOGY_INDEX_RETRY_SECONDS = 15
+ONTOLOGY_INDEX_MAX_TRIES = 10
+
+
 async def run_ontology_index_task(
     ctx: dict[str, Any],
     project_id: str,
@@ -112,15 +119,25 @@ async def run_ontology_index_task(
         ctx: ARQ context with db session and services
         project_id: The project UUID to index
         branch: The branch to index
-        commit_hash: The commit hash to record (if None, determined from git)
+        commit_hash: The commit that prompted the job. The index records the
+            branch head it actually loaded; this is only a fallback.
 
     Returns:
         Dict with entity_count and status
+
+    Raises:
+        Retry: another run held the index, or the branch moved while this one
+            loaded it. Either way the index does not yet show the branch head.
     """
     db: AsyncSession = ctx["db"]
     redis: ArqRedis = ctx["redis"]
 
     project_uuid = UUID(project_id)
+    job_try: int = ctx.get("job_try", 1)
+
+    from ontokit.services.ontology_index import IndexingInProgressError, OntologyIndexService
+
+    index_service = OntologyIndexService(db)
 
     try:
         # Verify project exists (eagerly load github_integration for file path)
@@ -139,6 +156,33 @@ async def run_ontology_index_task(
         if not project.source_file_path and not project.github_integration:
             raise ValueError(f"Project {project_id} has no ontology file")
 
+        git_service = BareGitRepositoryService()
+        in_git = git_service.repository_exists(project_uuid)
+
+        def branch_head() -> str | None:
+            try:
+                return git_service.get_repository(project_uuid).get_branch_commit_hash(branch)
+            except Exception:
+                return None
+
+        # Read before loading: if the branch moves in between, the recorded hash is
+        # too old (and gets corrected below), never too new.
+        head = branch_head() if in_git else None
+
+        if job_try > 1 and head is not None:
+            index_status = await index_service.get_index_status(project_uuid, branch)
+            if (
+                index_status is not None
+                and index_status.status == IndexingStatus.READY.value
+                and index_status.commit_hash == head
+            ):
+                # The run this one waited for has already indexed the head.
+                return {
+                    "entity_count": index_status.entity_count,
+                    "status": "completed",
+                    "commit_hash": head,
+                }
+
         logger.info("Starting ontology index for project %s branch %s", project_id, branch)
 
         # Notify start
@@ -151,18 +195,11 @@ async def run_ontology_index_task(
         storage = get_storage_service()
         ontology_service = get_ontology_service(storage)
 
-        git_service = BareGitRepositoryService()
-        if git_service.repository_exists(project_uuid):
+        if in_git:
             graph = await ontology_service.load_from_git(
                 project_uuid, branch, filename, git_service
             )
-            # Determine commit hash from git if not provided
-            if commit_hash is None:
-                try:
-                    repo = git_service.get_repository(project_uuid)
-                    commit_hash = repo.get_branch_commit_hash(branch)
-                except Exception:
-                    commit_hash = "unknown"
+            commit_hash = head or commit_hash or "unknown"
         elif project.source_file_path:
             graph = await ontology_service.load_from_storage(
                 project_uuid, project.source_file_path, branch
@@ -173,10 +210,22 @@ async def run_ontology_index_task(
             raise ValueError(f"Project {project_id} has no git repository and no storage file")
 
         # Run indexing
-        from ontokit.services.ontology_index import OntologyIndexService
+        try:
+            entity_count = await index_service.full_reindex(
+                project_uuid, branch, graph, commit_hash
+            )
+        except IndexingInProgressError:
+            if job_try >= ONTOLOGY_INDEX_MAX_TRIES:
+                raise
+            raise Retry(defer=ONTOLOGY_INDEX_RETRY_SECONDS * job_try) from None
 
-        index_service = OntologyIndexService(db)
-        entity_count = await index_service.full_reindex(project_uuid, branch, graph, commit_hash)
+        # A slow load can finish after a newer commit's own run and overwrite it.
+        if (
+            head is not None
+            and branch_head() not in (None, head)
+            and job_try < ONTOLOGY_INDEX_MAX_TRIES
+        ):
+            raise Retry(defer=1)
 
         # Notify completion
         await redis.publish(
@@ -197,12 +246,17 @@ async def run_ontology_index_task(
             "commit_hash": commit_hash,
         }
 
-    except Exception as e:
+    except Retry:
+        raise
+
+    except BaseException as e:
+        # BaseException: ARQ's timeout arrives as CancelledError.
+        error = str(e) or "Indexing was interrupted before it finished"
         logger.exception(
             "Ontology index failed for project %s branch %s: %s",
             project_id,
             branch,
-            e,
+            error,
         )
 
         # Notify failure
@@ -213,7 +267,7 @@ async def run_ontology_index_task(
                     "type": "index_failed",
                     "project_id": project_id,
                     "branch": branch,
-                    "error": str(e),
+                    "error": error,
                 }
             ),
         )
@@ -1719,7 +1773,7 @@ class WorkerSettings:
             keep_result=0,
             max_tries=RECONCILE_CHANGE_HISTORY_MAX_JOBS,
         ),
-        run_ontology_index_task,
+        func(run_ontology_index_task, max_tries=ONTOLOGY_INDEX_MAX_TRIES),
         run_lint_task,
         func(run_consistency_check_task, timeout=900),  # 15 min for large ontologies
         func(run_duplicate_detection_task, timeout=900),  # 15 min for large ontologies
