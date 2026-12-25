@@ -27,6 +27,7 @@ from fastapi import APIRouter, Depends, Header, HTTPException, status
 from sqlalchemy import select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from ontokit.api.dependencies import resolve_branch
 from ontokit.api.routes.llm import _LOCAL_PROVIDERS
 from ontokit.core.auth import RequiredUser
 from ontokit.core.database import async_session_maker, engine, get_db
@@ -253,6 +254,9 @@ async def generate_suggestions(
             status_code=status.HTTP_403_FORBIDDEN,
             detail=f"LLM features are not available for your role ({role})",
         )
+    request = request.model_copy(
+        update={"branch": await resolve_branch(project_id, request.branch)}
+    )
 
     # 3. Load LLM config — 400 if not configured
     config = await _get_llm_config(db, project_id)
@@ -494,7 +498,7 @@ async def validate_entity(
     await _require_project_member(db, project_id, user.id, user.is_superadmin)
 
     # Detect or derive project namespace
-    branch = "main"  # validate-entity doesn't require a branch param; default to main
+    branch = await resolve_branch(project_id, None)
     reader = await current_class_reader(db, get_bare_git_service(), project_id, branch)
     project_namespace = request.namespace or await detect_project_namespace(
         project.ontology_iri, db, project_id, branch, reader
