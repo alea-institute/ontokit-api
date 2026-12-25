@@ -5,6 +5,7 @@ import logging
 import httpx
 
 from ontokit.services.embedding_providers.base import EmbeddingProvider
+from ontokit.services.embedding_providers.usage import report_billed_usage
 
 logger = logging.getLogger(__name__)
 
@@ -60,7 +61,9 @@ class VoyageEmbeddingProvider(EmbeddingProvider):
                 except httpx.HTTPError as exc:
                     raise ValueError(f"Voyage API request failed: {type(exc).__name__}") from None
                 try:
-                    items = resp.json()["data"]
+                    data = resp.json()
+                    report_billed_usage(data)
+                    items = data["data"]
                     indexes = [item["index"] for item in items]
                 except (ValueError, KeyError, TypeError):
                     raise ValueError("Voyage API returned a malformed response") from None

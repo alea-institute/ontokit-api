@@ -41,6 +41,7 @@ from ontokit.schemas.embeddings import EmbeddingProvider as EmbeddingProviderLit
 from ontokit.services.branch_lock import branch_write_lock
 from ontokit.services.embedding_providers import get_embedding_provider
 from ontokit.services.embedding_providers.base import EmbeddingProvider as EmbeddingProviderBase
+from ontokit.services.embedding_providers.usage import collect_billed_usage
 from ontokit.services.embedding_text_builder import build_embedding_text
 from ontokit.services.llm.audit import finalize_llm_call, reserve_llm_call
 from ontokit.services.llm.base import estimate_tokens
@@ -330,7 +331,7 @@ class EmbeddingService:
         if reservation_id is None:
             raise EmbeddingBudgetExceeded(str(reason))
 
-        async def finalize(*, succeeded: bool) -> None:
+        async def finalize(*, succeeded: bool, billed_tokens: int | None = None) -> None:
             try:
                 async with async_session_maker() as audit_db:
                     await finalize_llm_call(
@@ -338,6 +339,10 @@ class EmbeddingService:
                         reservation_id,
                         endpoint,
                         succeeded=succeeded,
+                        input_tokens=billed_tokens,
+                        cost_estimate_usd=(
+                            None if billed_tokens is None else billed_tokens * input_price
+                        ),
                     )
             except Exception as exc:
                 # The committed reservation remains budget-visible and explicitly
@@ -356,11 +361,14 @@ class EmbeddingService:
                 )
 
         try:
-            result = await operation()
+            with collect_billed_usage() as usage:
+                result = await operation()
         except BaseException:
             await finalize(succeeded=False)
             raise
-        await finalize(succeeded=True)
+        # The reservation holds an estimate of four characters a token. Dense text,
+        # such as Chinese, costs several times that, so record what was billed.
+        await finalize(succeeded=True, billed_tokens=usage.tokens)
         return result
 
     async def get_config(self, project_id: UUID) -> EmbeddingConfig | None:

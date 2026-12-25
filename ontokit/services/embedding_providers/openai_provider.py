@@ -5,6 +5,7 @@ import logging
 import httpx
 
 from ontokit.services.embedding_providers.base import EmbeddingProvider
+from ontokit.services.embedding_providers.usage import report_billed_usage
 
 logger = logging.getLogger(__name__)
 
@@ -58,6 +59,7 @@ class OpenAIEmbeddingProvider(EmbeddingProvider):
                 except httpx.HTTPError as exc:
                     raise ValueError(f"OpenAI API request failed: {type(exc).__name__}") from None
                 data = resp.json()
+                report_billed_usage(data)
                 items = data["data"]
                 if len(items) != len(batch):
                     raise ValueError(
