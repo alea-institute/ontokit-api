@@ -135,20 +135,34 @@ class PullRequestService:
         try:
             # Get revision history with merge commits
             history = self.git_service.get_history(project_id, limit=100)
+            default_branch = self.git_service.get_default_branch(project_id) if history else ""
+            landed = (
+                self.git_service.get_first_parent_hashes(project_id, default_branch, limit=100)
+                if history
+                else set()
+            )
         except Exception as e:
             logger.warning(f"Failed to get revision history for PR sync: {e}")
             return
 
         # Build a map of merge commits by source branch name
         merge_commits_by_branch: dict[str, Any] = {}
+        landed_merges_by_branch: dict[str, Any] = {}
         for commit in history:
+            if not commit.is_merge or not commit.merged_branch:
+                continue
+            # Only keep the most recent merge for each branch
+            merge_commits_by_branch.setdefault(commit.merged_branch, commit)
+            # Updating a feature branch, or pulling the default branch, also
+            # makes a merge commit. Only a merge made on the default branch
+            # landed a pull request. The name comes from a free-text commit
+            # message, so one too long to be stored is not a branch here.
             if (
-                commit.is_merge
-                and commit.merged_branch
-                and commit.merged_branch not in merge_commits_by_branch
+                commit.hash in landed
+                and commit.merged_branch != default_branch
+                and len(commit.merged_branch) <= 255
             ):
-                # Only keep the most recent merge for each branch
-                merge_commits_by_branch[commit.merged_branch] = commit
+                landed_merges_by_branch.setdefault(commit.merged_branch, commit)
 
         # This legacy import path also allocates project-scoped PR numbers.
         # Share the same transaction lock as interactive and suggestion PRs so
@@ -208,7 +222,7 @@ class PullRequestService:
         next_pr_number = (max_number_result.scalar() or 0) + 1
 
         # Create new PRs for merge commits that don't have corresponding PRs
-        for merged_branch, commit in merge_commits_by_branch.items():
+        for merged_branch, commit in landed_merges_by_branch.items():
             # Skip if we already have a PR for this branch
             if merged_branch in existing_prs:
                 continue
@@ -230,7 +244,7 @@ class PullRequestService:
                 title=f"Merge branch '{merged_branch}'",
                 description=f"Retroactively created PR for direct git merge.\n\nOriginal commit: {commit.hash}\nMessage: {commit.message}",
                 source_branch=merged_branch,
-                target_branch="main",  # Assume main as target for direct merges
+                target_branch=default_branch,
                 author_id=commit.author_email,  # Use email as author identifier
                 author_name=commit.author_name,
                 author_email=commit.author_email,

@@ -308,6 +308,8 @@ class TestSyncMergeCommitsToPRs:
         """Creates a retroactive PR record for a merge commit with no existing PR."""
         merge_commit = _make_merge_commit(merged_branch="hotfix")
         mock_git_service.get_history.return_value = [merge_commit]
+        mock_git_service.get_default_branch.return_value = "main"
+        mock_git_service.get_first_parent_hashes.return_value = {merge_commit.hash}
 
         # No existing merged PRs
         merged_prs_result = _scalars_result([])
@@ -2091,6 +2093,8 @@ class TestSyncMergeCommitsTimestampError:
         commit = _make_merge_commit(merged_branch="hotfix")
         commit.timestamp = "not-a-date"
         mock_git_service.get_history.return_value = [commit]
+        mock_git_service.get_default_branch.return_value = "main"
+        mock_git_service.get_first_parent_hashes.return_value = {commit.hash}
 
         merged_prs_result = _scalars_result([])
         max_number_result = _scalar_result(0)
