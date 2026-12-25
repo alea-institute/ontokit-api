@@ -50,6 +50,7 @@ def _make_sync_config(*, status: str = "idle", project_id: uuid.UUID = PROJECT_I
     config.remote_commit_sha = None
     config.pending_pr_id = None
     config.error_message = None
+    config.updated_at = datetime.now(UTC)
     return config
 
 

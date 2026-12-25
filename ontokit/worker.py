@@ -1543,6 +1543,8 @@ async def run_remote_check_task(
 
         # Record error event
         try:
+            # A database error leaves the transaction unusable until it ends.
+            await db.rollback()
             err_result = await db.execute(
                 select(RemoteSyncConfig).where(RemoteSyncConfig.project_id == project_uuid)
             )
