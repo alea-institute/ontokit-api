@@ -1360,7 +1360,9 @@ class PullRequestService:
                 if heads.get(source_branch) != merged_head:
                     logger.warning("Kept a source branch that moved after its merge")
                 else:
-                    self.git_service.delete_branch(project_id, source_branch)
+                    # The target has every commit. The unforced check looks only at the
+                    # default branch, and would refuse after a merge into any other.
+                    self.git_service.delete_branch(project_id, source_branch, force=True)
                     await self.db.execute(
                         sa_delete(BranchMetadata).where(
                             BranchMetadata.project_id == project_id,

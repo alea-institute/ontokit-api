@@ -3242,7 +3242,9 @@ async def test_editor_approve_merges_deletes_branch_and_notifies(
         author_email=noreply_alias(ctx.reviewer.id, ctx.reviewer.name),
     )
     assert service.git_service.merge_branch.call_args.kwargs["author_email"] != ctx.reviewer.email
-    service.git_service.delete_branch.assert_called_once_with(PROJECT_ID, ctx.session.branch)
+    service.git_service.delete_branch.assert_called_once_with(
+        PROJECT_ID, ctx.session.branch, force=True
+    )
     decisions = [
         call.kwargs
         for call in ctx.notifications.create_notification.await_args_list

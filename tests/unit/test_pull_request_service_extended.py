@@ -549,7 +549,7 @@ class TestMergePullRequestExtended:
         result = await service.merge_pull_request(PROJECT_ID, 1, merge_req, user)
 
         assert result.success is True
-        mock_git_service.delete_branch.assert_called_once_with(PROJECT_ID, "feature")
+        mock_git_service.delete_branch.assert_called_once_with(PROJECT_ID, "feature", force=True)
 
     @pytest.mark.asyncio
     @patch("ontokit.services.pull_request_service.NotificationService")
