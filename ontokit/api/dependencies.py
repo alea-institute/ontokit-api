@@ -2,21 +2,63 @@
 
 import asyncio
 import logging
-import os
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
+from typing import TYPE_CHECKING
 from uuid import UUID
 
 from fastapi import HTTPException, status
 from rdflib import Graph
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.orm import selectinload
 
 from ontokit.core.auth import CurrentUser
-from ontokit.models.project import Project
+from ontokit.models.project import Project, get_git_ontology_path
+
+if TYPE_CHECKING:
+    from ontokit.git.bare_repository import BareGitRepositoryService
+    from ontokit.services.ontology import OntologyService
 
 logger = logging.getLogger(__name__)
 
 # Per-(project, branch) locks to prevent concurrent duplicate graph loads.
 _graph_load_locks: dict[tuple[UUID, str], asyncio.Lock] = {}
+
+
+@asynccontextmanager
+async def graph_load_lock(project_id: UUID, branch: str) -> AsyncIterator[None]:
+    """Let one request at a time check and load a branch's graph."""
+    key = (project_id, branch)
+    lock = _graph_load_locks.setdefault(key, asyncio.Lock())
+    try:
+        async with lock:
+            yield
+    finally:
+        # Remove the lock once no other task holds it, also after a failed load.
+        if not lock.locked() and _graph_load_locks.get(key) is lock:
+            _graph_load_locks.pop(key, None)
+
+
+def graph_is_current(
+    ontology: "OntologyService", git: "BareGitRepositoryService", project_id: UUID, branch: str
+) -> bool:
+    """Tell whether the cached graph matches the branch head in git.
+
+    A branch that no longer resolves is never current, so its old graph stops being served.
+    """
+    if not git.repository_exists(project_id):
+        return ontology.is_loaded(project_id, branch)
+    head = branch_head(git, project_id, branch)
+    return head is not None and ontology.is_loaded(project_id, branch, head)
+
+
+def branch_head(git: "BareGitRepositoryService", project_id: UUID, branch: str) -> str | None:
+    """Return a branch's current commit, or None when it does not resolve."""
+    try:
+        return git.get_repository(project_id).get_branch_commit_hash(branch)
+    except Exception:
+        return None
 
 
 async def load_project_graph(
@@ -32,7 +74,11 @@ async def load_project_graph(
     from ontokit.services.ontology import get_ontology_service
     from ontokit.services.storage import get_storage_service
 
-    result = await db.execute(select(Project).where(Project.id == project_id))
+    result = await db.execute(
+        select(Project)
+        .options(selectinload(Project.github_integration))
+        .where(Project.id == project_id)
+    )
     project = result.scalar_one_or_none()
     if not project:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Project not found")
@@ -49,14 +95,9 @@ async def load_project_graph(
 
     resolved_branch = await resolve_branch(project_id, branch)
 
-    key = (project_id, resolved_branch)
-    if key not in _graph_load_locks:
-        _graph_load_locks[key] = asyncio.Lock()
-
-    lock = _graph_load_locks[key]
-    async with lock:
-        if not ontology.is_loaded(project_id, resolved_branch):
-            filename = os.path.basename(project.source_file_path)
+    async with graph_load_lock(project_id, resolved_branch):
+        if not graph_is_current(ontology, git, project_id, resolved_branch):
+            filename = get_git_ontology_path(project)
             try:
                 await ontology.load_from_git(project_id, resolved_branch, filename, git)
             except (FileNotFoundError, KeyError, ValueError):
@@ -72,12 +113,11 @@ async def load_project_graph(
                     exc_info=True,
                 )
                 await ontology.load_from_storage(
-                    project_id, project.source_file_path, resolved_branch
+                    project_id,
+                    project.source_file_path,
+                    resolved_branch,
+                    branch_head(git, project_id, resolved_branch),
                 )
-
-    # Remove the lock once the graph is loaded and no other task is waiting on it.
-    if not lock.locked() and _graph_load_locks.get(key) is lock:
-        _graph_load_locks.pop(key, None)
 
     graph = await ontology.get_graph(project_id, resolved_branch)
     return graph, resolved_branch

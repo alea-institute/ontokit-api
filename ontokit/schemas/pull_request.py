@@ -435,8 +435,8 @@ class ProjectCreateFromGitHub(BaseModel):
     turtle_file_path: str | None = Field(default=None, max_length=500)
     is_public: bool = False
     name: str | None = Field(default=None, max_length=255)
-    description: str | None = None
-    default_branch: str | None = None
+    description: str | None = Field(default=None, max_length=5000)
+    default_branch: str | None = Field(default=None, max_length=255)
 
 
 class GitHubRepoFileInfo(BaseModel):

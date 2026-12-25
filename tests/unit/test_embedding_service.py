@@ -240,8 +240,8 @@ class TestClearEmbeddings:
         cfg = _make_config_row(last_full_embed_at=datetime.now(UTC))
         result = MagicMock()
         result.scalar_one_or_none.return_value = cfg
-        # First two are delete calls, third is select config
-        mock_db.execute.side_effect = [MagicMock(), MagicMock(), result]
+        # Fail active jobs, select config, delete embeddings, delete completed jobs
+        mock_db.execute.side_effect = [MagicMock(), result, MagicMock(), MagicMock()]
 
         await service.clear_embeddings(PROJECT_ID)
         # Verify commit was called
@@ -256,7 +256,7 @@ class TestClearEmbeddings:
         """Handles case where no config exists (just deletes embeddings/jobs)."""
         result = MagicMock()
         result.scalar_one_or_none.return_value = None
-        mock_db.execute.side_effect = [MagicMock(), MagicMock(), result]
+        mock_db.execute.side_effect = [MagicMock(), result, MagicMock(), MagicMock()]
 
         await service.clear_embeddings(PROJECT_ID)
         mock_db.commit.assert_awaited_once()
@@ -1107,7 +1107,8 @@ class TestEmbedSingleEntity:
         cfg_result = MagicMock()
         cfg_result.scalar_one_or_none.return_value = _make_config_row()
 
-        mock_db.execute.side_effect = [cfg_result, MagicMock()]
+        # Provider config, the same config locked for the write, and the upsert
+        mock_db.execute.side_effect = [cfg_result, cfg_result, MagicMock()]
 
         with (
             patch.object(service, "_load_branch_source", AsyncMock(return_value=(g, None, None))),
@@ -1130,7 +1131,7 @@ class TestEmbedSingleEntity:
         ):
             await service.embed_single_entity(PROJECT_ID, BRANCH, "http://example.org/Foo")
 
-        upsert_stmt = mock_db.execute.await_args_list[1].args[0]
+        upsert_stmt = mock_db.execute.await_args_list[2].args[0]
         compiled = upsert_stmt.compile(dialect=postgresql.dialect())  # type: ignore[no-untyped-call]
         assert "ON CONFLICT ON CONSTRAINT uq_entity_embedding DO UPDATE" in str(compiled)
         mock_db.commit.assert_awaited_once()
@@ -1156,7 +1157,8 @@ class TestEmbedSingleEntity:
         cfg_result = MagicMock()
         cfg_result.scalar_one_or_none.return_value = _make_config_row()
 
-        mock_db.execute.side_effect = [cfg_result, MagicMock()]
+        # Provider config, the same config locked for the write, and the upsert
+        mock_db.execute.side_effect = [cfg_result, cfg_result, MagicMock()]
 
         with (
             patch.object(service, "_load_branch_source", AsyncMock(return_value=(g, None, None))),
@@ -1181,7 +1183,7 @@ class TestEmbedSingleEntity:
 
         # The one conflict-safe statement covers both insert and concurrent update paths.
         mock_db.add.assert_not_called()
-        upsert_stmt = mock_db.execute.await_args_list[1].args[0]
+        upsert_stmt = mock_db.execute.await_args_list[2].args[0]
         compiled = upsert_stmt.compile(dialect=postgresql.dialect())  # type: ignore[no-untyped-call]
         assert "ON CONFLICT ON CONSTRAINT uq_entity_embedding DO UPDATE" in str(compiled)
         mock_db.commit.assert_awaited_once()
