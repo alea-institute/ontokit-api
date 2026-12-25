@@ -715,6 +715,26 @@ class EmbeddingService:
                             "Ontology branch changed during embedding refresh; retry the job"
                         )
 
+                # Changing the provider or model deletes every vector, and vectors of two
+                # models cannot be compared. Lock the settings before touching the live
+                # rows, in the order update_config takes them, and publish only if this
+                # snapshot still matches. populate_existing: the session has an old copy.
+                cfg_result = await self._db.execute(
+                    select(ProjectEmbeddingConfig)
+                    .where(ProjectEmbeddingConfig.project_id == project_id)
+                    .with_for_update()
+                    .execution_options(populate_existing=True)
+                )
+                cfg = cfg_result.scalar_one_or_none()
+                if cfg and (cfg.provider, cfg.model_name) != (
+                    provider.provider_name,
+                    provider.model_id,
+                ):
+                    raise RuntimeError(
+                        "The embedding provider or model changed during the refresh; "
+                        "generate the embeddings again"
+                    )
+
                 await self._db.execute(
                     delete(EntityEmbedding).where(
                         EntityEmbedding.project_id == project_id,
@@ -729,12 +749,6 @@ class EmbeddingService:
                 completed_at = datetime.now(UTC)
                 job.status = "completed"
                 job.completed_at = completed_at
-                cfg_result = await self._db.execute(
-                    select(ProjectEmbeddingConfig).where(
-                        ProjectEmbeddingConfig.project_id == project_id
-                    )
-                )
-                cfg = cfg_result.scalar_one_or_none()
                 if cfg:
                     cfg.last_full_embed_at = completed_at
                 await self._db.commit()
