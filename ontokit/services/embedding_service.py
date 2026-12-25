@@ -517,17 +517,43 @@ class EmbeddingService:
         )
 
     async def clear_embeddings(self, project_id: UUID) -> None:
+        """Delete a project's embeddings and stop the job that would write new ones."""
+        # Jobs first: a job publishing its vectors holds its row, so this waits for it
+        # and the delete below then sees them. The row of an unfinished job stays, as
+        # failed, because a queued job whose row is missing would create it and run.
+        cleared_at = datetime.now(UTC)
         await self._db.execute(
-            delete(EntityEmbedding).where(EntityEmbedding.project_id == project_id)
+            update(EmbeddingJob)
+            .where(
+                EmbeddingJob.project_id == project_id,
+                EmbeddingJob.status.in_(ACTIVE_EMBEDDING_JOB_STATUSES),
+            )
+            .values(
+                status="failed",
+                error_message="The project's embeddings were cleared",
+                completed_at=cleared_at,
+            )
         )
-        await self._db.execute(delete(EmbeddingJob).where(EmbeddingJob.project_id == project_id))
-        # Reset last_full_embed_at
+        # Reset last_full_embed_at. The settings come before the vectors, in the order
+        # update_config and embed_project lock them.
         result = await self._db.execute(
-            select(ProjectEmbeddingConfig).where(ProjectEmbeddingConfig.project_id == project_id)
+            select(ProjectEmbeddingConfig)
+            .where(ProjectEmbeddingConfig.project_id == project_id)
+            .with_for_update()
         )
         cfg = result.scalar_one_or_none()
         if cfg:
             cfg.last_full_embed_at = None
+        await self._db.execute(
+            delete(EntityEmbedding).where(EntityEmbedding.project_id == project_id)
+        )
+        await self._db.execute(
+            delete(EmbeddingJob).where(
+                EmbeddingJob.project_id == project_id,
+                EmbeddingJob.status.not_in(ACTIVE_EMBEDDING_JOB_STATUSES),
+                EmbeddingJob.completed_at.is_distinct_from(cleared_at),
+            )
+        )
         await self._db.commit()
 
     async def _get_provider(self, project_id: UUID) -> "EmbeddingProviderBase":
@@ -660,6 +686,7 @@ class EmbeddingService:
                 if staged_rows:
                     await self._db.execute(_staged_embedding_upsert(staged_rows))
 
+                await self._require_running(job)
                 job.embedded_entities = min(i + batch_size, len(entities))
                 await self._db.commit()
 
@@ -667,6 +694,7 @@ class EmbeddingService:
             # lock used by ontology writers. A changed source revision aborts
             # instead of publishing a stale snapshot or pruning new entities.
             async with branch_write_lock(self._db, project_id, branch):
+                await self._require_running(job, lock=True)
                 if source_revision is not None:
                     if repository is None:
                         raise RuntimeError("Embedding source repository was not retained")
@@ -745,6 +773,15 @@ class EmbeddingService:
                 # never let cleanup failure replace the original error.
                 logger.exception("Could not record failure for embedding job %s", job_id)
             raise
+
+    async def _require_running(self, job: EmbeddingJob, *, lock: bool = False) -> None:
+        """Stop a job that another session has ended, by clearing or as stale.
+
+        With ``lock``, nobody can end it before this transaction does.
+        """
+        await self._db.refresh(job, ["status", "error_message"], with_for_update=lock or None)
+        if job.status != "running":
+            raise RuntimeError(job.error_message or f"Embedding job is already {job.status}")
 
     async def _load_branch_source(
         self, project_id: UUID, branch: str
