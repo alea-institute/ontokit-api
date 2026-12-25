@@ -1634,6 +1634,9 @@ async def save_source_content(
                 detail=f"Failed to save to storage: {e}",
             ) from e
 
+        # The change history compares with the parent. Its graph is usually still cached;
+        # keep it before the new one takes its place, and skip a parse.
+        parent_graph = ontology.graph_at(project_id, current_branch, current_revision)
         try:
             if FORMAT_MAP.get(os.path.splitext(filename)[1].lower()) == "turtle":
                 # The graph validated above is this commit's content; parsing it again
@@ -1651,11 +1654,13 @@ async def save_source_content(
         history_needs_reconciliation = False
         if not current_branch.startswith("suggest/"):
             try:
-                # The cache can reflect another revision. Compare the exact
-                # parent snapshot and the Turtle graph validated for this save.
-                old_graph = await asyncio.to_thread(
-                    read_history_graph, repository.repo.get(current_revision), filename
-                )
+                # Compare the exact parent snapshot and the Turtle graph validated
+                # for this save. A cached graph of another revision will not do.
+                old_graph = parent_graph
+                if old_graph is None:
+                    old_graph = await asyncio.to_thread(
+                        read_history_graph, repository.repo.get(current_revision), filename
+                    )
                 if old_graph is None:
                     raise ValueError("Could not parse the parent revision")
                 async with db.begin_nested():
