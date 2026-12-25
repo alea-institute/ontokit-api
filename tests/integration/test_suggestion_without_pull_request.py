@@ -6,7 +6,7 @@ import asyncio
 from collections.abc import AsyncIterator
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import AsyncMock, patch
 from uuid import UUID, uuid4
 
 import pytest
@@ -104,7 +104,11 @@ async def case(real_db_session: AsyncSession, tmp_path: Path) -> AsyncIterator[C
     real_db_session.add(project)
     await real_db_session.commit()
     try:
-        with patch.object(pull_request_service, "get_git_service", return_value=git):
+        with (
+            patch.object(pull_request_service, "get_git_service", return_value=git),
+            # The shared job pool would outlive this test's event loop.
+            patch("ontokit.api.utils.redis.get_arq_pool", AsyncMock(return_value=None)),
+        ):
             yield Case(real_db_session, git, project_id)
     finally:
         await real_db_session.rollback()
