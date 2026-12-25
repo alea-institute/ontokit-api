@@ -1212,25 +1212,15 @@ class OntologyLinter:
         """
         issues: list[LintResult] = []
 
-        # Determine the ontology's base namespace from the graph
-        base_ns_candidates: set[str] = set()
-        for s in graph.subjects(RDF.type, OWL.Ontology):
-            if isinstance(s, URIRef):
-                stripped = str(s).rstrip("/#")
-                base_ns_candidates.add(stripped + "#")
-                base_ns_candidates.add(stripped + "/")
-                break
-
-        base_ns = None
-        if base_ns_candidates:
-            # Pick the candidate that actually contains subjects
-            for candidate in base_ns_candidates:
-                if any(str(subj).startswith(candidate) for subj in self._uri_subjects):
-                    base_ns = candidate
-                    break
-            # Fallback to first candidate if neither matches
-            if not base_ns:
-                base_ns = next(iter(base_ns_candidates))
+        # The namespaces an ontology IRI implies: "http://ex.org/onto" may hold its
+        # terms at "onto#Term" or at "onto/Term".
+        ontology_iris = {s for s in graph.subjects(RDF.type, OWL.Ontology) if isinstance(s, URIRef)}
+        implied = {str(iri).rstrip("/#") + end for iri in ontology_iris for end in ("#", "/")}
+        base_namespaces = tuple(
+            namespace
+            for namespace in implied
+            if any(str(s).startswith(namespace) for s in self._uri_subjects - ontology_iris)
+        )
 
         # Well-known vocabulary namespaces to skip
         skip_prefixes = {
@@ -1246,12 +1236,18 @@ class OntologyLinter:
             "http://xmlns.com/foaf/0.1/",
         }
 
-        # If no owl:Ontology found, infer from most common namespace
-        if not base_ns:
+        # Many ontologies keep their terms elsewhere, such as beside the ontology
+        # file. Then, or without an owl:Ontology, take the most common namespace.
+        if not base_namespaces:
             from collections import Counter
 
             ns_counts: Counter[str] = Counter()
-            for s in self._uri_subjects:
+            # Beside an ontology header, only typed terms count: an ontology that just
+            # annotates another one's terms declares none of them.
+            candidates = self._uri_subjects - ontology_iris
+            if ontology_iris:
+                candidates = {s for s in candidates if (s, RDF.type, None) in graph}
+            for s in candidates:
                 iri = str(s)
                 if any(iri.startswith(p) for p in skip_prefixes):
                     continue
@@ -1260,16 +1256,16 @@ class OntologyLinter:
                 elif "/" in iri:
                     ns_counts[iri[: iri.rindex("/") + 1]] += 1
             if ns_counts:
-                base_ns = ns_counts.most_common(1)[0][0]
+                base_namespaces = (ns_counts.most_common(1)[0][0],)
 
-        if not base_ns:
+        if not base_namespaces:
             return issues
 
         for subject in self._uri_subjects:
             iri = str(subject)
 
             # Only check IRIs in the ontology's own namespace
-            if not iri.startswith(base_ns):
+            if not iri.startswith(base_namespaces):
                 continue
 
             # Skip if it's a well-known vocabulary term
