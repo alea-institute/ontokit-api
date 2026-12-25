@@ -176,7 +176,7 @@ async def test_entity_job_uses_und_for_provider_but_none_for_rdf_match(
     db.scalar.side_effect = [
         config,
         Mock(),
-        SimpleNamespace(github_integration=None, source_file_path=None),
+        SimpleNamespace(github_integration=None, git_file_path=None, source_file_path=None),
     ]
     git = Mock()
     git.get_file_from_branch.return_value = (

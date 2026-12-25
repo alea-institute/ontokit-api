@@ -79,6 +79,7 @@ from ontokit.services.commit_identity import resolve_commit_author
 from ontokit.services.github_service import GitHubPR, GitHubService, get_github_service
 from ontokit.services.mirror_credential import resolve_mirror_credential
 from ontokit.services.notification_service import NotificationService
+from ontokit.services.ontology_path import keep_connection_path, repository_lacks_file
 from ontokit.services.project_access_policy import (
     require_user_managed_project,
     require_visible_project,
@@ -1959,6 +1960,14 @@ class PullRequestService:
             if sync_config is not None and sync_config.frequency == "webhook":
                 sync_config.frequency = "manual"
 
+    def _require_ontology_file(self, project_id: UUID, path: str | None) -> None:
+        """Refuse a path that would leave the project unable to read its ontology."""
+        if path and repository_lacks_file(self.git_service, project_id, path):
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+                detail=f"The project's repository has no ontology file at {path}.",
+            )
+
     async def create_github_integration(
         self,
         project_id: UUID,
@@ -1982,6 +1991,10 @@ class PullRequestService:
                 status_code=status.HTTP_400_BAD_REQUEST,
                 detail="GitHub integration already exists. Delete it first to reconfigure.",
             )
+
+        self._require_ontology_file(
+            project_id, integration_create.turtle_file_path or integration_create.ontology_file_path
+        )
 
         # Generate webhook secret only if webhooks are enabled
         webhook_secret = secrets.token_urlsafe(32) if integration_create.webhooks_enabled else None
@@ -2040,6 +2053,26 @@ class PullRequestService:
                 status_code=status.HTTP_404_NOT_FOUND,
                 detail="GitHub integration not found",
             )
+
+        ontology_path = integration_update.ontology_file_path or integration.ontology_file_path
+        turtle_path = integration_update.turtle_file_path or integration.turtle_file_path
+        if (ontology_path, turtle_path) != (
+            integration.ontology_file_path,
+            integration.turtle_file_path,
+        ):
+            self._require_ontology_file(project_id, turtle_path or ontology_path)
+            if ontology_path != integration.ontology_file_path:
+                # The webhook watches its own copy of the path.
+                await self.db.execute(
+                    update(RemoteSyncConfig)
+                    .where(
+                        RemoteSyncConfig.project_id == project_id,
+                        RemoteSyncConfig.file_path == (integration.ontology_file_path or ""),
+                    )
+                    .values(file_path=ontology_path)
+                )
+            integration.ontology_file_path = ontology_path
+            integration.turtle_file_path = turtle_path
 
         # The sync skips a conflicted integration until its owner acts. Turning
         # the sync on again, or pointing it at another branch, is that action.
@@ -2239,6 +2272,8 @@ class PullRequestService:
                 detail="GitHub integration not found",
             )
 
+        # The repository keeps its layout after the connection goes.
+        keep_connection_path(project, integration, self.git_service)
         await self.db.delete(integration)
         await self.db.commit()
 

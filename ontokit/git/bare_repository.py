@@ -11,6 +11,7 @@ import re
 import shutil
 import subprocess
 from collections import deque
+from collections.abc import Iterator
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from itertools import islice
@@ -226,7 +227,7 @@ class BareOntologyRepository:
         """Convert a pygit2 Commit to CommitInfo."""
         import re
 
-        is_merge = len(commit.parents) > 1
+        is_merge = len(commit.parent_ids) > 1
         merged_branch = None
 
         if is_merge:
@@ -245,7 +246,7 @@ class BareOntologyRepository:
             timestamp=datetime.fromtimestamp(commit.commit_time, tz=UTC).isoformat(),
             is_merge=is_merge,
             merged_branch=merged_branch,
-            parent_hashes=[str(p.id) for p in commit.parents],
+            parent_hashes=[str(parent) for parent in commit.parent_ids],
         )
 
     def write_file(
@@ -472,8 +473,35 @@ class BareOntologyRepository:
         walker.simplify_first_parent()
         return {str(commit.id) for commit in islice(walker, limit)}
 
+    def _walk_history(self, branch: str | None, all_branches: bool) -> Iterator[pygit2.Commit]:
+        """Yield each commit once, newest first and never before its descendants."""
+        if all_branches:
+            names = [name for name in self.repo.references if name.startswith("refs/heads/")]
+        else:
+            names = [f"refs/heads/{branch}" if branch else "HEAD"]
+        tips: list[pygit2.Oid] = []
+        for name in names:
+            try:
+                tips.append(self.repo.references[name].peel(pygit2.Commit).id)
+            except (KeyError, ValueError, pygit2.GitError):
+                # No commits yet, or a broken ref. The other branches still have a history.
+                logger.debug("Skipped %s in history", name, exc_info=True)
+        if not tips:
+            return
+        # One walk from every tip visits shared history once, however many branches share it.
+        walker = self.repo.walk(
+            tips[0], pygit2.enums.SortMode.TIME | pygit2.enums.SortMode.TOPOLOGICAL
+        )
+        for tip in tips[1:]:
+            walker.push(tip)
+        yield from walker
+
     def get_history(
-        self, branch: str | None = None, limit: int = 50, all_branches: bool = True
+        self,
+        branch: str | None = None,
+        limit: int = 50,
+        all_branches: bool = True,
+        skip: int = 0,
     ) -> list[CommitInfo]:
         """
         Get commit history.
@@ -482,56 +510,14 @@ class BareOntologyRepository:
             branch: Specific branch to get history for (None for default)
             limit: Maximum number of commits to return
             all_branches: If True, include commits from all branches
+            skip: Number of newer commits to pass over
         """
-        commits = []
-        seen_hashes = set()
+        page = islice(self._walk_history(branch, all_branches), skip, skip + limit)
+        return [self._commit_to_info(commit) for commit in page]
 
-        try:
-            if all_branches:
-                # Get commits from all branches
-                all_commits = []
-                for ref_name in self.repo.references:
-                    if ref_name.startswith("refs/heads/"):
-                        ref = self.repo.references[ref_name]
-                        for commit in self.repo.walk(
-                            ref.target,
-                            pygit2.enums.SortMode.TIME | pygit2.enums.SortMode.TOPOLOGICAL,
-                        ):
-                            commit_hash = str(commit.id)
-                            if commit_hash not in seen_hashes:
-                                seen_hashes.add(commit_hash)
-                                all_commits.append(commit)
-
-                # Sort by commit time (newest first)
-                all_commits.sort(key=lambda c: c.commit_time, reverse=True)
-                commit_iter = all_commits[:limit]
-            else:
-                # Get history for specific branch or HEAD
-                if branch:
-                    ref = self.repo.references[f"refs/heads/{branch}"]
-                    target = ref.target
-                else:
-                    target = self.repo.head.target
-
-                commit_iter = []
-                for count, commit in enumerate(
-                    self.repo.walk(
-                        target,
-                        pygit2.enums.SortMode.TIME | pygit2.enums.SortMode.TOPOLOGICAL,
-                    )
-                ):
-                    commit_iter.append(commit)
-                    if count + 1 >= limit:
-                        break
-
-            for commit in commit_iter:
-                commits.append(self._commit_to_info(commit))
-
-        except Exception:
-            # No commits yet or other error
-            pass
-
-        return commits
+    def count_history(self, branch: str | None = None, all_branches: bool = True) -> int:
+        """Count the commits that ``get_history`` pages through."""
+        return sum(1 for _ in self._walk_history(branch, all_branches))
 
     def get_file_at_version(self, filepath: str, version: str) -> str:
         """Get file content at a specific version as string."""
@@ -548,6 +534,8 @@ class BareOntologyRepository:
         to_commit = self._resolve_ref(to_version)
 
         diff = self.repo.diff(from_commit.tree, to_commit.tree)  # type: ignore[call-overload]
+        # Without this a moved file shows as one whole file removed and one added.
+        diff.find_similar()
 
         changes: list[FileChange] = []
         total_additions = 0
@@ -566,17 +554,10 @@ class BareOntologyRepository:
             }
             change_type = status_map.get(delta.status, "M")
 
-            # Get patch text and count lines
-            patch_text = patch.text if hasattr(patch, "text") else None
-            additions = 0
-            deletions = 0
-
-            if patch_text:
-                for line in patch_text.split("\n"):
-                    if line.startswith("+") and not line.startswith("+++"):
-                        additions += 1
-                    elif line.startswith("-") and not line.startswith("---"):
-                        deletions += 1
+            # Git's own counts: a changed line may itself start with "++" or "--". Old
+            # files need not be UTF-8, and the patch must still be readable.
+            _, additions, deletions = patch.line_stats
+            patch_text = patch.data.decode("utf-8", errors="replace")
 
             total_additions += additions
             total_deletions += deletions
@@ -952,21 +933,34 @@ class BareOntologyRepository:
         Returns:
             List of CommitInfo objects
         """
-        commits = []
+        commits: list[CommitInfo] = []
 
         try:
             from_commit = self._resolve_ref(from_ref)
             to_commit = self._resolve_ref(to_ref)
 
-            # Get commits reachable from to_ref but not from from_ref
-            from_ancestors = set()
-            for commit in self.repo.walk(from_commit.id, pygit2.enums.SortMode.TIME):
-                from_ancestors.add(str(commit.id))
+            # Commits reachable from to_ref but not from from_ref. Hiding from_ref
+            # stops the walk where the two meet instead of reading all history.
+            walker = self.repo.walk(to_commit.id, pygit2.enums.SortMode.TIME)
+            walker.hide(from_commit.id)
+            found = list(walker)
 
-            for commit in self.repo.walk(to_commit.id, pygit2.enums.SortMode.TIME):
-                if str(commit.id) in from_ancestors:
-                    continue
-                commits.append(self._commit_to_info(commit))
+            # Git orders that walk by commit date, so a run of commits dated too early
+            # can end it before it reaches shared history. If any shared commit got
+            # through, one without a parent in the list did too: check only those.
+            listed = {commit.id for commit in found}
+            if any(
+                listed.isdisjoint(commit.parent_ids)
+                and self.repo.descendant_of(from_commit.id, commit.id)
+                for commit in found
+            ):
+                shared = {
+                    commit.id
+                    for commit in self.repo.walk(from_commit.id, pygit2.enums.SortMode.TIME)
+                }
+                found = [commit for commit in found if commit.id not in shared]
+
+            commits.extend(self._commit_to_info(commit) for commit in found)
 
         except Exception:
             pass
@@ -1198,6 +1192,7 @@ class BareGitRepositoryService:
         branch: str | None = None,
         limit: int = 50,
         all_branches: bool = True,
+        skip: int = 0,
     ) -> list[CommitInfo]:
         """
         Get commit history for a project.
@@ -1207,12 +1202,19 @@ class BareGitRepositoryService:
             branch: Specific branch to get history for
             limit: Maximum number of commits to return
             all_branches: If True, include commits from all branches
+            skip: Number of newer commits to pass over
 
         Returns:
             List of CommitInfo objects
         """
         repo = self.get_repository(project_id)
-        return repo.get_history(branch=branch, limit=limit, all_branches=all_branches)
+        return repo.get_history(branch=branch, limit=limit, all_branches=all_branches, skip=skip)
+
+    def count_history(
+        self, project_id: UUID, branch: str | None = None, all_branches: bool = True
+    ) -> int:
+        """Count the commits that ``get_history`` pages through."""
+        return self.get_repository(project_id).count_history(branch, all_branches)
 
     def get_file_at_version(self, project_id: UUID, filename: str, version: str) -> str:
         """
