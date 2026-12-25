@@ -2,19 +2,19 @@
 
 ## State
 
-Nine fixes, one pull request each, all based on `dev` at `753085d`. Together they merge without conflict. Nothing is merged or deployed.
+Nine fixes, one pull request each, all based on `dev` at `753085d`. Together they merge without conflict, and that tree passes the local checks and the full suite with socket tests: 5,763 passed, 0 skipped. Nothing is merged or deployed.
 
-| Order | Branch | What it fixes |
+| Order | Pull request | What it fixes |
 |---|---|---|
-| 1 | `claude/drain-1225-ancestor-query` | Opening a class visits each ancestor once. 40 classes in 19 levels: 6.5 s down to 0.03 s. |
-| 2 | `claude/drain-1225-late-reopen` | A late "reopened" event leaves a merged pull request merged. |
-| 3 | `claude/drain-1225-github-merge-pending` | A pull request that only GitHub merged stays open here, says so, and can be merged here once. Needs 2. |
-| 4 | `claude/drain-1225-index-readers` | AI context, validation, translation coverage, and duplicate detection never use an index that is behind its branch. |
-| 5 | `claude/drain-1225-cycle-all-parents` | Validation finds a circle through any parent. Needs 1 and 4. |
-| 6 | `claude/drain-1225-validate-default-branch` | Validation and generation use the project's own default branch. Needs 4. |
-| 7 | `claude/drain-1225-history-order` | A commit recorded late takes its place before the saves that follow it. |
-| 8 | `claude/drain-1225-source-save-stall` | A repeat save parses once: about 2.4 s less at 18,000 classes. |
-| 9 | `claude/drain-1225-suggest-without-ontology` | Suggesting on a project without an ontology answers 400, not 500. |
+| 1 | #263 `ancestor-query` | Opening a class visits each ancestor once. 40 classes in 19 levels: 6.5 s down to 0.03 s. |
+| 2 | #261 `late-reopen` | A late "reopened" event leaves a merged pull request merged. |
+| 3 | #262 `github-merge-pending` | A pull request that only GitHub merged stays open here, says so, and can be merged here once. Needs #261. |
+| 4 | #260 `index-readers` | AI context, validation, translation coverage, and duplicate detection never use an index that is behind its branch. |
+| 5 | #265 `cycle-all-parents` | Validation finds a circle through any parent. Needs #263 and #260. |
+| 6 | #266 `validate-default-branch` | Validation and generation use the project's own default branch. Needs #260. |
+| 7 | #264 `history-order` | A commit recorded late takes its place before the saves that follow it. |
+| 8 | #268 `source-save-stall` | A repeat save parses once: about 2.4 s less at 18,000 classes. |
+| 9 | #267 `suggest-without-ontology` | Suggesting on a project without an ontology answers 400, not 500. |
 
 No migrations, dependencies, or settings change.
 
