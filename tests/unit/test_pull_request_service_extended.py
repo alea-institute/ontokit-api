@@ -1210,6 +1210,7 @@ class TestHandleGitHubPRWebhook:
 
         pr = MagicMock()
         pr.status = "open"
+        pr.merged_by = None
 
         mock_db.execute.side_effect = [
             _scalar_result(integration),

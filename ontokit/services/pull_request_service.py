@@ -2440,7 +2440,9 @@ class PullRequestService:
                     if pr.status != PRStatus.MERGED.value:
                         if pr_data.get("merged"):
                             await self._record_github_merge(project_id, pr, pr_data)
-                        else:
+                        # GitHub cannot close a merged pull request without a merge, so
+                        # such an event is out of date. It must not hide a missing edit.
+                        elif not is_github_actor(pr.merged_by):
                             pr.status = PRStatus.CLOSED.value
                     await self.db.commit()
 

@@ -267,3 +267,14 @@ async def test_landed_merge_cannot_be_reopened(case: Case) -> None:
         await case.service.reopen_pull_request(case.project_id, 1, OWNER)
 
     assert refused.value.status_code == 400
+
+
+@pytest.mark.asyncio
+async def test_late_close_does_not_hide_a_merge_that_never_arrived(case: Case) -> None:
+    """Someone closes, reopens, and merges on GitHub, and the first event arrives last."""
+    await case.webhook(case.merge_on_github())
+
+    await case.webhook({"number": 42, "merged": False})
+
+    pr = await case.read()
+    assert (pr.status, pr.merged_on_github, pr.can_merge) == ("open", True, True)
