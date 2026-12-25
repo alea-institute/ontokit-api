@@ -1900,6 +1900,10 @@ class SuggestionService:
             )
             if pr_already_merged and linked_pr is not None:
                 merge_commit_hash = linked_pr.merge_commit_hash
+                # The pull request's own page may have merged it since the check above,
+                # and recorded the outcome. Only an unrecorded merge is left to finish.
+                await self.db.refresh(session)
+                self._require_awaiting_decision(session, "approve")
 
         # Merge the PR if it exists and has not already crossed that boundary.
         if session.pr_number and not pr_already_merged:

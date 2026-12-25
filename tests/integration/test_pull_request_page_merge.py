@@ -9,8 +9,9 @@ from uuid import UUID, uuid4
 
 import pytest
 import pytest_asyncio
+from fastapi import HTTPException
 from sqlalchemy import delete, select
-from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from ontokit.core.auth import CurrentUser
 from ontokit.git.bare_repository import BareGitRepositoryService
@@ -167,3 +168,29 @@ async def test_failure_to_resolve_leaves_nothing_merged(
 
     assert await case.state() == ("submitted", "open")
     assert case.main() == before
+
+
+@pytest.mark.asyncio
+async def test_approval_overtaken_by_the_page_merge_is_refused(
+    case: Case, real_db_session: AsyncSession
+) -> None:
+    """The approval reads the suggestion, then the page merges it and records the outcome."""
+    await case.suggest("writer", "submitted")
+    reviewer = CurrentUser(id="reviewer", name="Reviewer", email="r@example.test")
+    sessions = async_sessionmaker(real_db_session.bind, expire_on_commit=False)
+
+    async with sessions() as other:
+        service = SuggestionService(other, case.git)
+        project = await service._get_project(case.project_id)
+        stale = await service._get_session(case.project_id, f"s-{case.project_id.hex}")
+        await case.merge()
+        assert stale.status == "submitted"
+        with (
+            patch.object(service, "_get_session", AsyncMock(return_value=stale)),
+            pytest.raises(HTTPException) as refused,
+        ):
+            await service._approve_unchecked(stale.session_id, reviewer, project)
+
+    assert refused.value.status_code == 400
+    assert await case.state() == ("merged", "merged")
+    assert [outcome for outcome, _ in await case.outcomes()] == ["accepted"]
