@@ -1263,6 +1263,14 @@ class PullRequestService:
             # before the best-effort remote operation.
             pr.github_sync_merge_title = merge_message
             try:
+                if require_mergeable is None:
+                    # Merged from the pull request's own page, not by an approval,
+                    # which records its suggestion's outcome itself.
+                    from ontokit.services.suggestion_service import SuggestionService
+
+                    await SuggestionService(self.db, self.git_service).finish_merged_suggestion(
+                        project, pr.id, user
+                    )
                 await self.db.commit()
             except Exception:
                 self._undo_unrecorded_merge(
