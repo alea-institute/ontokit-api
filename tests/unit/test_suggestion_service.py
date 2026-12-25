@@ -1613,6 +1613,7 @@ class TestApprove:
         linked_pr = MagicMock()
         linked_pr.status = PRStatus.MERGED.value
         linked_pr.merge_commit_hash = None
+        linked_pr.merged_by = "reviewer"  # OntoKit's own merges name their user.
         pr_result = MagicMock()
         pr_result.scalar_one_or_none.return_value = linked_pr
         mock_db.execute.side_effect = _padded(

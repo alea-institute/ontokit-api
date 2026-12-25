@@ -298,6 +298,12 @@ _UNRESOLVED_STATUSES = (
 )
 
 
+def _is_github_actor(merged_by: str | None) -> bool:
+    return (
+        merged_by is None or merged_by == GITHUB_ACTOR or merged_by.startswith(f"{GITHUB_ACTOR}:")
+    )
+
+
 def _merged_outside_ontokit() -> ColumnElement[bool]:
     """Match pull requests that GitHub merged, or may have merged without telling us.
 
@@ -1935,6 +1941,8 @@ class SuggestionService:
                 # and recorded the outcome. Only an unrecorded merge is left to finish.
                 await self.db.refresh(session)
                 self._require_awaiting_decision(session, "approve")
+                if await self._reopen_unlanded_merge(project_id, linked_pr):
+                    pr_already_merged = False
 
         # Merge the PR if it exists and has not already crossed that boundary.
         if session.pr_number and not pr_already_merged:
@@ -2088,6 +2096,27 @@ class SuggestionService:
                     finished += await self.finish_github_merge(project_id, pr)
                 await self.db.commit()
         return finished
+
+    async def _reopen_unlanded_merge(self, project_id: UUID, pull_request: PullRequest) -> bool:
+        """Reopen a pull request that only GitHub merged, so an approval can merge it here."""
+        if not _is_github_actor(pull_request.merged_by) or self._work_landed(
+            project_id, pull_request
+        ):
+            return False
+        async with branch_write_lock(self.db, project_id, pull_request.source_branch):
+            await self.db.refresh(pull_request)
+            unlanded = (
+                pull_request.status == PRStatus.MERGED.value
+                and _is_github_actor(pull_request.merged_by)
+                and not self._work_landed(project_id, pull_request)
+            )
+            if unlanded:
+                pr_service = PullRequestService(self.db, self.git_service)
+                await pr_service._mark_pull_request_open_already_locked(project_id, pull_request)
+                pull_request.merged_at = pull_request.merged_by = None
+                pull_request.merge_commit_hash = pull_request.head_commit_hash = None
+            await self.db.commit()
+        return unlanded or pull_request.status == PRStatus.OPEN.value
 
     def _work_landed(self, project_id: UUID, pull_request: PullRequest) -> bool:
         """Tell whether the target branch contains a pull request's work."""

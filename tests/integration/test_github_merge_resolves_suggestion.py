@@ -14,10 +14,12 @@ from uuid import uuid4
 import pygit2
 import pytest
 import pytest_asyncio
+from fastapi import HTTPException
 from sqlalchemy import delete, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from ontokit import worker
+from ontokit.core.auth import CurrentUser
 from ontokit.core.config import settings
 from ontokit.git.bare_repository import BareGitRepositoryService
 from ontokit.models.notification import Notification
@@ -25,15 +27,18 @@ from ontokit.models.project import Project, ProjectMember
 from ontokit.models.pull_request import GitHubIntegration, PullRequest
 from ontokit.models.suggestion_outcome import SuggestionOutcome
 from ontokit.models.suggestion_session import SuggestionSession
-from ontokit.services import mirror_credential
+from ontokit.services import mirror_credential, suggestion_service
 from ontokit.services.demo_target_authorizer import integration_target_load
 from ontokit.services.pull_request_service import PullRequestService
+from ontokit.services.suggestion_service import SuggestionService
 
 pytestmark = pytest.mark.integration
 
 BASE = b"<http://example.test/A> a <http://www.w3.org/2002/07/owl#Class> .\n"
 EDIT = BASE + b"<http://example.test/B> a <http://www.w3.org/2002/07/owl#Class> .\n"
 MORE = EDIT + b"<http://example.test/C> a <http://www.w3.org/2002/07/owl#Class> .\n"
+
+OWNER = CurrentUser(id="owner", name="Owner", email="owner@example.test")
 
 
 class Case:
@@ -136,6 +141,20 @@ class Case:
         assert integration is not None
         with patch("ontokit.services.github_sync.enqueue_change_history", AsyncMock()):
             await worker.sync_github_integration(self.db, integration, self.git)
+
+    async def approve(self) -> None:
+        await self.db.rollback()
+        self.db.expire_all()
+        pull_requests = PullRequestService(self.db, self.git)
+        with patch.object(
+            suggestion_service, "get_pull_request_service", lambda _db: pull_requests
+        ):
+            await SuggestionService(self.db, self.git).approve(
+                self.project_id, f"s-{self.project_id.hex}", OWNER
+            )
+
+    def ontology(self) -> bytes:
+        return self.git.get_file_from_branch(self.project_id, "main", "ontology.ttl")
 
     async def state(self) -> tuple[str, str]:
         await self.db.rollback()
@@ -242,4 +261,51 @@ async def test_edits_github_never_saw_keep_the_suggestion_open(case: Case, squas
     await case.sync()
 
     assert (await case.state())[0] == "submitted"
+    assert await case.outcomes() == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("squash", [False, True])
+async def test_approving_an_unlanded_merge_brings_the_edit_in(
+    case: Case, monkeypatch: pytest.MonkeyPatch, squash: bool
+) -> None:
+    monkeypatch.setattr(settings, "github_mirror_outbound_only", True)
+    await case.webhook(case.merge_on_github(squash=squash))
+    assert case.ontology() == BASE
+
+    await case.approve()
+
+    assert case.ontology() == EDIT
+    assert await case.state() == ("merged", "merged")
+    assert await case.outcomes() == [("accepted", "owner")]
+
+
+@pytest.mark.asyncio
+async def test_approving_a_landed_merge_does_not_merge_twice(case: Case) -> None:
+    await case.webhook(case.merge_on_github())
+    # The edit arrives, but the sync stops before it resolves the suggestion.
+    with patch.object(SuggestionService, "finish_landed_suggestions", AsyncMock()):
+        await case.sync()
+    before = case.git.get_repository(case.project_id).get_branch_commit_hash("main")
+
+    await case.approve()
+
+    assert case.git.get_repository(case.project_id).get_branch_commit_hash("main") == before
+    assert await case.outcomes() == [("accepted", "owner")]
+
+
+@pytest.mark.asyncio
+async def test_conflict_leaves_an_unlanded_merge_open_for_review(
+    case: Case, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(settings, "github_mirror_outbound_only", True)
+    await case.webhook(case.merge_on_github())
+    other = BASE + b"<http://example.test/Z> a <http://www.w3.org/2002/07/owl#Class> .\n"
+    case.git.commit_changes(case.project_id, other, "ontology.ttl", "Edit", branch_name="main")
+
+    with pytest.raises(HTTPException) as refused:
+        await case.approve()
+
+    assert refused.value.status_code == 409
+    assert await case.state() == ("submitted", "open")
     assert await case.outcomes() == []
