@@ -129,8 +129,10 @@ async def test_each_state_of_the_latest_run_reads_differently(
     assert await answer() == ("failed", False)
 
     passing = await start()
-    git = Mock(**{"return_value.get_file_from_branch.return_value": b""})
-    index = AsyncMock(return_value=Mock(indexed_at=WHEN))
+    git, commit = Mock(), "0" * 40
+    git.return_value.get_file_from_branch.return_value = b""
+    git.return_value.get_repository.return_value.get_branch_commit_hash.return_value = commit
+    index = AsyncMock(return_value=Mock(indexed_at=WHEN, commit_hash=commit))
     clean = DuplicateDetectionResult(clusters=[], threshold=0.85, checked_at=WHEN)
     with (
         patch.object(worker, "BareGitRepositoryService", git),
