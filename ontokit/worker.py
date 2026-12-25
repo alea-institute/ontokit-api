@@ -857,8 +857,10 @@ async def run_consistency_check_task(
         if job_id:
             job_key = f"quality_job:{project_id}:{job_id}"
             await redis.set(job_key, result_json, ex=600)
-            await redis.delete(f"quality_job_status:{project_id}:{job_id}")
+        # Before the status goes, so that a reader always finds one of the two.
         await redis.set(cache_key, result_json, ex=600)
+        if job_id:
+            await redis.delete(f"quality_job_status:{project_id}:{job_id}")
 
         logger.info(
             "Consistency check completed for project %s branch %s: %d issues",
@@ -974,8 +976,10 @@ async def run_duplicate_detection_task(
         if job_id:
             job_key = f"duplicates_job:{project_id}:{job_id}"
             await redis.set(job_key, result_json, ex=600)
-            await redis.delete(f"duplicates_job_status:{project_id}:{job_id}")
+        # Before the status goes, so that a reader always finds one of the two.
         await redis.set(cache_key, result_json, ex=600)
+        if job_id:
+            await redis.delete(f"duplicates_job_status:{project_id}:{job_id}")
 
         logger.info(
             "Duplicate detection completed for project %s branch %s: %d clusters",

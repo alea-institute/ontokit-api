@@ -54,6 +54,15 @@ class CrossReferencesResponse(BaseModel):
     groups: list[CrossReferenceGroup]
 
 
+# --- Latest run ---
+
+# "none" also covers a run whose record expired.
+LastRun = Literal["none", "running", "failed", "finished"]
+_LAST_RUN_DESCRIPTION = (
+    "The latest run for this branch. While it is running, or after it failed, the "
+    "findings and checked_at are those of the run before it, if one is still stored."
+)
+
 # --- Consistency ---
 
 ConsistencyRuleId = Literal[
@@ -93,6 +102,7 @@ class ConsistencyCheckResult(BaseModel):
         ),
     )
     duration_ms: float
+    last_run: LastRun = Field(default="finished", description=_LAST_RUN_DESCRIPTION)
 
 
 class ConsistencyCheckTriggerResponse(BaseModel):
@@ -127,6 +137,7 @@ class DuplicateDetectionResult(BaseModel):
             "it never ran, or its result expired after ten minutes."
         ),
     )
+    last_run: LastRun = Field(default="finished", description=_LAST_RUN_DESCRIPTION)
 
 
 # --- Shared job status ---

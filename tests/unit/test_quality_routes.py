@@ -115,10 +115,11 @@ class TestTriggerConsistencyCheck:
         # The job_id returned to the client must match what was enqueued
         assert data["job_id"] == call_args[3]
         # Pending status key must be set in Redis
-        mock_redis.set.assert_called_once()
-        set_args = mock_redis.set.call_args
-        assert "quality_job_status" in set_args[0][0]
-        assert set_args[0][1] == "pending"
+        status_args, last_run_args = mock_redis.set.call_args_list
+        assert "quality_job_status" in status_args[0][0]
+        assert status_args[0][1] == "pending"
+        # The branch must point at this run
+        assert last_run_args[0] == (f"quality_last_run:{PROJECT_ID}:main", data["job_id"])
 
     @patch("ontokit.api.routes.quality._get_redis")
     @patch("ontokit.api.routes.quality.get_arq_pool", new_callable=AsyncMock)
@@ -147,8 +148,9 @@ class TestTriggerConsistencyCheck:
         response = client.post(f"/api/v1/projects/{PROJECT_ID}/quality/check")
         assert response.status_code == 500
         # Pending key should be set then deleted
-        mock_redis.set.assert_called_once()
-        mock_redis.delete.assert_called_once()
+        set_keys = [call.args[0] for call in mock_redis.set.call_args_list]
+        assert set_keys[1:] == [f"quality_last_run:{PROJECT_ID}:main"]
+        mock_redis.delete.assert_called_once_with(set_keys[0])
 
     @patch("ontokit.api.routes.quality._get_redis")
     @patch("ontokit.api.routes.quality.get_arq_pool", new_callable=AsyncMock)
@@ -480,10 +482,11 @@ class TestDetectDuplicates:
         # The job_id returned to the client must match what was enqueued
         assert data["job_id"] == call_args[4]
         # Pending status key must be set in Redis
-        mock_redis.set.assert_called_once()
-        set_args = mock_redis.set.call_args
-        assert "duplicates_job_status" in set_args[0][0]
-        assert set_args[0][1] == "pending"
+        status_args, last_run_args = mock_redis.set.call_args_list
+        assert "duplicates_job_status" in status_args[0][0]
+        assert status_args[0][1] == "pending"
+        # The branch must point at this run
+        assert last_run_args[0] == (f"duplicates_last_run:{PROJECT_ID}:main", data["job_id"])
 
     @patch("ontokit.api.routes.quality._get_redis")
     @patch("ontokit.api.routes.quality.get_arq_pool", new_callable=AsyncMock)
@@ -547,8 +550,9 @@ class TestDetectDuplicates:
 
         response = client.post(f"/api/v1/projects/{PROJECT_ID}/quality/duplicates")
         assert response.status_code == 500
-        mock_redis.set.assert_called_once()
-        mock_redis.delete.assert_called_once()
+        set_keys = [call.args[0] for call in mock_redis.set.call_args_list]
+        assert set_keys[1:] == [f"duplicates_last_run:{PROJECT_ID}:main"]
+        mock_redis.delete.assert_called_once_with(set_keys[0])
 
     @patch("ontokit.api.routes.quality._get_redis")
     @patch("ontokit.api.routes.quality.get_arq_pool", new_callable=AsyncMock)
