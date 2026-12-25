@@ -3,13 +3,13 @@
 import asyncio
 import logging
 from typing import Annotated
-from urllib.parse import unquote
 from uuid import UUID
 
 from fastapi import APIRouter, Depends, HTTPException, Query
 from pydantic import StringConstraints
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from ontokit.api.utils.iri import iri_from_path
 from ontokit.core.auth import CurrentUser, OptionalUser
 from ontokit.core.database import get_db
 from ontokit.git import get_git_service
@@ -183,7 +183,7 @@ async def get_entity_history(
     `user_name` null.
     """
     sees_authors = await _verify_access(project_id, db, user)
-    decoded_iri = unquote(iri)
+    decoded_iri = iri_from_path(iri)
     history = await service.get_entity_history(project_id, decoded_iri, branch, limit)
     return history if sees_authors else redact_entity_history(history)
 
