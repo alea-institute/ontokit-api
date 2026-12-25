@@ -27,6 +27,9 @@ from ontokit.core.constants import (
     PR_PARTY_CREDENTIAL_REWRAP_CONFIRMATION,
     PR_PARTY_CREDENTIAL_REWRAP_DRY_RUN_JOB_ID,
     PR_PARTY_CREDENTIAL_REWRAP_TASK,
+    QUALITY_JOB_INTERRUPTED_MESSAGE,
+    QUALITY_JOB_STATUS_TTL_SECONDS,
+    QUALITY_JOB_TIMEOUT_SECONDS,
     QUALITY_UPDATES_CHANNEL,
     REMOTE_SYNC_UPDATES_CHANNEL,
 )
@@ -759,14 +762,21 @@ async def run_consistency_check_task(
         # (avoids double-pickling the Graph object across process boundaries)
         loop = asyncio.get_running_loop()
         with ProcessPoolExecutor(max_workers=1) as pool:
-            check_result = await loop.run_in_executor(
-                pool,
-                _parse_and_run_consistency_check,
-                content_str,
-                rdf_format,
-                project_id,
-                branch,
-            )
+            try:
+                check_result = await loop.run_in_executor(
+                    pool,
+                    _parse_and_run_consistency_check,
+                    content_str,
+                    rdf_format,
+                    project_id,
+                    branch,
+                )
+            except asyncio.CancelledError:
+                # Leaving the block waits for the process, and that wait stops the
+                # whole event loop. End the process first.
+                for process in list((getattr(pool, "_processes", None) or {}).values()):
+                    process.kill()
+                raise
 
         # Cache result in Redis and clear the pending status key
         result_json = check_result.model_dump_json()
@@ -804,19 +814,21 @@ async def run_consistency_check_task(
             "status": "completed",
         }
 
-    except Exception as e:
+    except BaseException as e:
+        # BaseException: ARQ's timeout arrives as CancelledError.
+        error = str(e) or QUALITY_JOB_INTERRUPTED_MESSAGE
         logger.exception(
             "Consistency check failed for project %s branch %s: %s",
             project_id,
             branch,
-            e,
+            error,
         )
         if job_id:
             # Write a short-lived failed status so polling clients can surface the error
             await redis.set(
                 f"quality_job_status:{project_id}:{job_id}",
-                json.dumps({"state": "failed", "error": str(e)}),
-                ex=600,
+                json.dumps({"state": "failed", "error": error}),
+                ex=QUALITY_JOB_STATUS_TTL_SECONDS,
             )
         await redis.publish(
             QUALITY_UPDATES_CHANNEL,
@@ -826,7 +838,7 @@ async def run_consistency_check_task(
                     "project_id": project_id,
                     "branch": branch,
                     "job_id": job_id,
-                    "error": str(e),
+                    "error": error,
                 }
             ),
         )
@@ -906,19 +918,21 @@ async def run_duplicate_detection_task(
             "status": "completed",
         }
 
-    except Exception as e:
+    except BaseException as e:
+        # BaseException: ARQ's timeout arrives as CancelledError.
+        error = str(e) or QUALITY_JOB_INTERRUPTED_MESSAGE
         logger.exception(
             "Duplicate detection failed for project %s branch %s: %s",
             project_id,
             branch,
-            e,
+            error,
         )
         if job_id:
             # Write a short-lived failed status so polling clients can surface the error
             await redis.set(
                 f"duplicates_job_status:{project_id}:{job_id}",
-                json.dumps({"state": "failed", "error": str(e)}),
-                ex=600,
+                json.dumps({"state": "failed", "error": error}),
+                ex=QUALITY_JOB_STATUS_TTL_SECONDS,
             )
         await redis.publish(
             QUALITY_UPDATES_CHANNEL,
@@ -928,7 +942,7 @@ async def run_duplicate_detection_task(
                     "project_id": project_id,
                     "branch": branch,
                     "job_id": job_id,
-                    "error": str(e),
+                    "error": error,
                 }
             ),
         )
@@ -1721,8 +1735,8 @@ class WorkerSettings:
         ),
         run_ontology_index_task,
         run_lint_task,
-        func(run_consistency_check_task, timeout=900),  # 15 min for large ontologies
-        func(run_duplicate_detection_task, timeout=900),  # 15 min for large ontologies
+        func(run_consistency_check_task, timeout=QUALITY_JOB_TIMEOUT_SECONDS),
+        func(run_duplicate_detection_task, timeout=QUALITY_JOB_TIMEOUT_SECONDS),
         check_normalization_status_task,
         run_normalization_task,
         check_all_projects_normalization,
