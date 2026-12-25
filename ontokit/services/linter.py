@@ -2,6 +2,7 @@
 
 import asyncio
 import contextlib
+import re
 import threading
 from collections import defaultdict
 from collections.abc import Set as AbstractSet
@@ -17,6 +18,38 @@ from ontokit.models.lint import LintIssueType
 
 DC = Namespace("http://purl.org/dc/elements/1.1/")
 DCTERMS = Namespace("http://purl.org/dc/terms/")
+
+# URI schemes that ontologies cite without "//", each with the form that its IRIs take.
+# `geo:37.8,-122.4` is a complete IRI, but `geo:Feature` is a prefixed name whose prefix is
+# missing. Several of these schemes are also popular prefixes, so the name alone is no proof.
+_URI_FORMS = {
+    scheme: re.compile(form, re.IGNORECASE)
+    for scheme, form in {
+        "about": r"(blank|srcdoc)\b",
+        "ark": r"/?[0-9b-df-hj-np-tv-xz]{5,}/",
+        "cid": r"[^@]+@.",
+        "data": r"[^,]*,",
+        "did": r"[a-z0-9]+:.",
+        "doi": r"10\.\d",
+        "geo": r"-?\d",
+        "info": r"[a-z0-9.+-]+/.",
+        "mailto": r"[^@]+@.",
+        "mid": r"[^@]+@.",
+        "news": r"[^@]+@.|[a-z0-9+_-]+\.[a-z0-9+_-]",
+        "oid": r"[0-2]\.\d",
+        "sms": r"[+(]?\d",
+        "tag": r"[^,:]+,\d{4}(-\d\d){0,2}:",
+        "tel": r"[+(]?\d",
+        "urn": r"[a-z0-9][a-z0-9-]*:.",
+        "xmpp": r"[^@]+@.",
+    }.items()
+}
+
+
+def _is_absolute_iri(scheme: str, rest: str) -> bool:
+    """Tell a complete IRI from a prefixed name, given the parts around its first colon."""
+    form = _URI_FORMS.get(scheme.lower())
+    return rest.startswith("//") or (form is not None and form.match(rest) is not None)
 
 
 @dataclass
@@ -662,8 +695,8 @@ class OntologyLinter:
                     has_known_prefix = any(iri.startswith(ns) for ns in defined_namespaces)
 
                     # If it looks like a prefixed name but doesn't resolve
-                    if not has_known_prefix and ":" in iri and not iri.startswith("http"):
-                        prefix = iri.split(":")[0]
+                    prefix, colon, rest = iri.partition(":")
+                    if not has_known_prefix and colon and not _is_absolute_iri(prefix, rest):
                         issues.append(
                             LintResult(
                                 issue_type=LintIssueType.ERROR.value,
