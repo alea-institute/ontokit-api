@@ -254,8 +254,8 @@ def _setup_project_and_pr_lookup(
     pr_result = MagicMock()
     pr_result.scalar_one_or_none.return_value = pr
 
-    # A merge also takes the target branch advisory lock.
-    mock_db.execute.side_effect = [project_result, pr_result, MagicMock()]
+    # A merge also takes the source and target branch advisory locks.
+    mock_db.execute.side_effect = [project_result, pr_result, MagicMock(), MagicMock()]
 
 
 def _setup_multi_execute(mock_db: AsyncMock, *results: MagicMock | None) -> None:
@@ -685,7 +685,7 @@ class TestClosePullRequest:
         project_result_2 = MagicMock()
         project_result_2.scalar_one_or_none.return_value = project
 
-        mock_db.execute.side_effect = [project_result, pr_result, project_result_2]
+        mock_db.execute.side_effect = [project_result, pr_result, MagicMock(), project_result_2]
         service._sync_pull_request_to_github = AsyncMock()  # type: ignore[method-assign]
 
         await service.close_pull_request(PROJECT_ID, 1, user)
@@ -860,7 +860,8 @@ class TestMergePullRequest:
         mock_db.execute.side_effect = [
             project_result,
             pr_result,
-            MagicMock(),
+            MagicMock(),  # source branch lock
+            MagicMock(),  # target branch lock
             gh_integration_result,
         ]
 
@@ -2542,7 +2543,7 @@ async def test_merge_enqueues_change_history_after_local_status_is_durable(
 
 
 @pytest.mark.asyncio
-async def test_merge_holds_the_target_branch_lock_until_the_pull_request_commits(
+async def test_merge_holds_both_branch_locks_until_the_pull_request_commits(
     service: PullRequestService, mock_db: AsyncMock, mock_git_service: MagicMock
 ) -> None:
     """History reconciliation shares this lock, so it never sees the ref without the PR row."""
@@ -2553,8 +2554,8 @@ async def test_merge_holds_the_target_branch_lock_until_the_pull_request_commits
     steps: list[object] = []
 
     @asynccontextmanager
-    async def lock(_db: object, project_id: uuid.UUID, branch: str) -> AsyncIterator[None]:
-        steps.append(("lock", project_id, branch))
+    async def locks(_db: object, project_id: uuid.UUID, branches: set[str]) -> AsyncIterator[None]:
+        steps.append(("lock", project_id, branches))
         try:
             yield
         finally:
@@ -2570,7 +2571,7 @@ async def test_merge_holds_the_target_branch_lock_until_the_pull_request_commits
     mock_git_service.merge_branch.side_effect = merge
     mock_db.commit.side_effect = commit
     with (
-        patch("ontokit.services.pull_request_service.branch_write_lock", lock),
+        patch("ontokit.services.pull_request_service.branch_write_locks", locks),
         patch("ontokit.api.utils.redis.get_arq_pool", AsyncMock(return_value=None)),
         patch.object(service, "_sync_pull_request_to_github", AsyncMock()),
     ):
@@ -2579,7 +2580,7 @@ async def test_merge_holds_the_target_branch_lock_until_the_pull_request_commits
         )
 
     assert steps[:4] == [
-        ("lock", PROJECT_ID, pr.target_branch),
+        ("lock", PROJECT_ID, {pr.source_branch, pr.target_branch}),
         "merge",
         ("commit", "a" * 40),
         "unlock",
