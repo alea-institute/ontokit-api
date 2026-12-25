@@ -3,7 +3,7 @@
 # This script completely resets the development environment to a clean state
 # WARNING: This will delete all data including databases, users, and projects!
 
-set -e
+set -eo pipefail
 
 # Colors for output
 RED='\033[0;31m'
@@ -27,6 +27,44 @@ echo -e "  - Zitadel users and applications"
 echo -e "  - Git repositories"
 echo
 
+cd "$API_DIR"
+
+# Compose names the volumes after the checkout's folder, so two clones in folders of
+# the same name share them, and a reset in one would delete the other's data. Docker
+# records on each container, but not on a volume, which folder it was started from.
+PROJECT_NAME="$(docker compose config | sed -n 's/^name: *//p' | tr -d '"')"
+if [[ -z "$PROJECT_NAME" ]]; then
+    echo -e "${RED}Could not read this checkout's Compose project name. Nothing was deleted.${NC}"
+    exit 1
+fi
+OWNERS="$(docker ps --all --filter "label=com.docker.compose.project=${PROJECT_NAME}" \
+    --format '{{.Label "com.docker.compose.project.working_dir"}}' | sort -u)"
+VOLUMES="$(docker volume ls --quiet --filter "label=com.docker.compose.project=${PROJECT_NAME}")"
+
+while IFS= read -r owner; do
+    if [[ -n "$owner" ]] && ! [[ "$owner" -ef "$PWD" ]]; then
+        echo -e "${RED}The Docker project '${PROJECT_NAME}' belongs to another checkout: ${owner}${NC}"
+        echo "Nothing was deleted. To give this checkout its own volumes, set"
+        echo "COMPOSE_PROJECT_NAME in its .env file, or rename its folder."
+        exit 1
+    fi
+done <<< "$OWNERS"
+
+if [[ -n "$VOLUMES" ]]; then
+    echo "Docker volumes to delete:"
+    echo "$VOLUMES" | sed 's/^/  - /'
+    echo
+    if [[ -z "$OWNERS" ]]; then
+        echo -e "${YELLOW}No container shows which checkout these volumes belong to.${NC}"
+        echo "A clone in another folder named like this one would use the same volumes."
+        echo
+        if [[ "$1" == "--yes" ]] || [[ "$1" == "-y" ]]; then
+            echo -e "${RED}Nothing was deleted. Run the script again without $1 to confirm.${NC}"
+            exit 1
+        fi
+    fi
+fi
+
 # Confirm unless --yes flag is passed
 if [[ "$1" != "--yes" ]] && [[ "$1" != "-y" ]]; then
     read -p "Are you sure you want to continue? (y/N) " -n 1 -r
@@ -37,12 +75,9 @@ if [[ "$1" != "--yes" ]] && [[ "$1" != "-y" ]]; then
     fi
 fi
 
-cd "$API_DIR"
-
 echo
 echo -e "${BLUE}Step 1: Stopping containers and removing their volumes...${NC}"
-# Compose knows this checkout's project name and volumes. Volumes of another
-# checkout, such as a second clone or a worktree, stay.
+# Compose removes only the volumes of the project checked above.
 docker compose down --volumes
 
 echo
@@ -88,7 +123,9 @@ docker compose exec -T api alembic upgrade head
 
 echo
 echo -e "${BLUE}Step 6: Setting up Zitadel applications...${NC}"
-"${SCRIPT_DIR}/setup-zitadel.sh" --update-env
+# Without this, the setup script reads the volume of a checkout named ontokit-api.
+ZITADEL_DATA_VOLUME="${ZITADEL_DATA_VOLUME:-${PROJECT_NAME}_zitadel_data}" \
+    "${SCRIPT_DIR}/setup-zitadel.sh" --update-env
 
 echo
 echo -e "${BLUE}Step 7: Recreating API containers with new credentials...${NC}"
