@@ -568,8 +568,10 @@ async def run_normalization_task(
             "status": "completed",
         }
 
-    except Exception as e:
-        logger.exception(f"Normalization failed for project {project_id}: {e}")
+    except BaseException as e:
+        # BaseException: ARQ's timeout arrives as CancelledError.
+        error = str(e) or "Normalization was cancelled or ran out of time"
+        logger.exception(f"Normalization failed for project {project_id}: {error}")
 
         # Notify failure
         await redis.publish(
@@ -578,14 +580,17 @@ async def run_normalization_task(
                 {
                     "type": "normalization_failed",
                     "project_id": project_id,
-                    "error": str(e),
+                    "error": error,
                 }
             ),
         )
 
+        if not isinstance(e, Exception):
+            raise
+
         return {
             "project_id": project_id,
-            "error": str(e),
+            "error": error,
             "status": "failed",
         }
 
