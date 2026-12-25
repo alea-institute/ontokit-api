@@ -3,7 +3,6 @@
 import asyncio
 import json
 import logging
-import os
 from pathlib import Path
 from uuid import UUID
 
@@ -17,7 +16,7 @@ from ontokit.core.auth import CurrentUser
 from ontokit.git import GitRepositoryService, get_git_service
 from ontokit.models.demo_generation import DemoGenerationStatus
 from ontokit.models.normalization import NormalizationRun
-from ontokit.models.project import Project, ProjectMember
+from ontokit.models.project import Project, ProjectMember, get_git_ontology_path
 from ontokit.models.pull_request import GitHubIntegration
 from ontokit.models.user_github_token import UserGitHubToken
 from ontokit.schemas.project import (
@@ -48,6 +47,7 @@ from ontokit.services.ontology_extractor import (
     OntologyParseError,
     UnsupportedFormatError,
 )
+from ontokit.services.ontology_path import keep_connection_path
 from ontokit.services.project_access_policy import (
     require_user_managed_project,
     require_visible_project,
@@ -1312,6 +1312,7 @@ class ProjectService:
                 )
             else:
                 # force=True at this point (checked above)
+                keep_connection_path(project, project.github_integration, self.git_service)
                 await self.db.delete(project.github_integration)
                 logger.info(
                     f"Deleted GitHub integration for project {project_id} "
@@ -1376,16 +1377,7 @@ class ProjectService:
 
     def _get_git_ontology_path(self, project: Project) -> str:
         """Get the actual file path within the git repo for a project's ontology."""
-        if project.github_integration:
-            path = (
-                project.github_integration.turtle_file_path
-                or project.github_integration.ontology_file_path
-            )
-            if path:
-                return path
-        if project.source_file_path:
-            return os.path.basename(project.source_file_path)
-        return "ontology.ttl"
+        return get_git_ontology_path(project)
 
     @staticmethod
     def _demo_repository_full_name(project: Project) -> str | None:

@@ -384,7 +384,7 @@ class SuggestionService:
 
     def _get_git_ontology_path(self, project: Project) -> str:
         """Resolve the ontology path from the default branch's Git tree."""
-        if project.github_integration:
+        if project.github_integration or project.git_file_path:
             return get_git_ontology_path(project)
 
         configured_path = "ontology.ttl"
