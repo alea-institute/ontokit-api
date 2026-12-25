@@ -5,7 +5,8 @@ import logging
 import os
 import secrets
 import unicodedata
-from collections.abc import Callable, Mapping
+from collections.abc import AsyncIterator, Callable, Mapping
+from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from uuid import UUID
@@ -117,6 +118,7 @@ class _PendingSuggestionPullRequest:
 
 
 SUGGESTION_BRANCH_PREFIX = "suggest/"
+PULL_REQUEST_ALREADY_MERGED = "Pull request is already merged"
 _MEMBER_SEGMENT = "member"
 
 
@@ -1968,31 +1970,69 @@ class SuggestionService:
         """Dismiss after the caller has completed the reviewer-role gate."""
         session = await self._get_session(project_id, session_id)
 
-        if session.status not in (
-            SuggestionSessionStatus.SUBMITTED.value,
-            SuggestionSessionStatus.AUTO_SUBMITTED.value,
-        ):
-            raise HTTPException(
-                status_code=status.HTTP_400_BAD_REQUEST,
-                detail=f"Session is {session.status}, cannot dismiss",
+        async with self._deciding(session, "dismiss"):
+            pr = await self._close_linked_pull_request_already_locked(session)
+            session.status = SuggestionSessionStatus.DISCARDED.value
+            session.reviewer_id = user.id
+            session.reviewer_name = user.name
+            session.reviewer_email = user.email
+            session.reviewed_at = datetime.now(UTC)
+            session.last_activity = datetime.now(UTC)
+            self._halt_auto_accept(session)
+            await self._record_terminal_outcome(
+                project,
+                session,
+                SuggestionOutcomeType.DISMISSED,
+                user.id,
+                user.name,
+                note,
             )
+            await self.db.commit()
+        await self._mirror_closed_pull_request(project_id, pr)
 
-        session.status = SuggestionSessionStatus.DISCARDED.value
-        session.reviewer_id = user.id
-        session.reviewer_name = user.name
-        session.reviewer_email = user.email
-        session.reviewed_at = datetime.now(UTC)
-        session.last_activity = datetime.now(UTC)
-        self._halt_auto_accept(session)
-        await self._record_terminal_outcome(
-            project,
-            session,
-            SuggestionOutcomeType.DISMISSED,
-            user.id,
-            user.name,
-            note,
+    @asynccontextmanager
+    async def _deciding(self, session: SuggestionSession, action: str) -> AsyncIterator[None]:
+        """Hold the branch lock while one reviewer decides a submitted session.
+
+        A merge takes the same lock, so whichever decision lands first is the
+        one that the other sees and is refused by.
+        """
+        async with branch_write_lock(self.db, session.project_id, session.branch):
+            await self.db.refresh(session)
+            if session.status not in (
+                SuggestionSessionStatus.SUBMITTED.value,
+                SuggestionSessionStatus.AUTO_SUBMITTED.value,
+            ):
+                raise HTTPException(
+                    status_code=status.HTTP_400_BAD_REQUEST,
+                    detail=f"Session is {session.status}, cannot {action}",
+                )
+            yield
+
+    async def _close_linked_pull_request_already_locked(
+        self, session: SuggestionSession
+    ) -> PullRequest | None:
+        """Close a refused session's pull request; the caller commits both together."""
+        if session.pr_number is None:
+            return None
+        pr = await get_pull_request_service(self.db)._close_pull_request_for_discard_already_locked(
+            session.project_id, session.pr_number, session.branch
         )
-        await self.db.commit()
+        if pr.status == PRStatus.MERGED.value:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST, detail=PULL_REQUEST_ALREADY_MERGED
+            )
+        return pr
+
+    async def _mirror_closed_pull_request(self, project_id: UUID, pr: PullRequest | None) -> None:
+        """Best-effort GitHub sync; the committed local close stays authoritative."""
+        if pr is None:
+            return
+        try:
+            await get_pull_request_service(self.db)._sync_pull_request_to_github(project_id, pr)
+        except Exception:
+            await self.db.rollback()
+            logger.warning("Failed to sync closed suggestion PR to GitHub", exc_info=True)
 
     async def reject(
         self, project_id: UUID, session_id: str, data: SuggestionRejectRequest, user: CurrentUser
@@ -2001,44 +2041,30 @@ class SuggestionService:
         project = await self._verify_reviewer_access(project_id, user)
         session = await self._get_session(project_id, session_id)
 
-        if session.status not in (
-            SuggestionSessionStatus.SUBMITTED.value,
-            SuggestionSessionStatus.AUTO_SUBMITTED.value,
-        ):
-            raise HTTPException(
-                status_code=status.HTTP_400_BAD_REQUEST,
-                detail=f"Session is {session.status}, cannot reject",
+        async with self._deciding(session, "reject"):
+            pr = await self._close_linked_pull_request_already_locked(session)
+            session.status = SuggestionSessionStatus.REJECTED.value
+            session.reviewer_id = user.id
+            session.reviewer_name = user.name
+            session.reviewer_email = user.email
+            session.reviewer_feedback = data.reason
+            session.reviewed_at = datetime.now(UTC)
+            session.last_activity = datetime.now(UTC)
+            # An objection halts the quiet-period clock (R12).
+            self._halt_auto_accept(session)
+            await self._record_terminal_outcome(
+                project,
+                session,
+                SuggestionOutcomeType.REJECTED,
+                user.id,
+                user.name,
+                data.reason,
             )
-
-        if session.pr_number is not None:
-            await get_pull_request_service(self.db)._close_pull_request_for_suggestion(
-                project_id, session.pr_number, user
+            await self._notify_decision(
+                project, session, "rejected", "Your suggestion was rejected", data.reason
             )
-            # A failed best-effort sync may have rolled back and expired ORM state.
-            await self.db.refresh(session)
-            await self.db.refresh(project)
-
-        session.status = SuggestionSessionStatus.REJECTED.value
-        session.reviewer_id = user.id
-        session.reviewer_name = user.name
-        session.reviewer_email = user.email
-        session.reviewer_feedback = data.reason
-        session.reviewed_at = datetime.now(UTC)
-        session.last_activity = datetime.now(UTC)
-        # An objection halts the quiet-period clock (R12).
-        self._halt_auto_accept(session)
-        await self._record_terminal_outcome(
-            project,
-            session,
-            SuggestionOutcomeType.REJECTED,
-            user.id,
-            user.name,
-            data.reason,
-        )
-        await self._notify_decision(
-            project, session, "rejected", "Your suggestion was rejected", data.reason
-        )
-        await self.db.commit()
+            await self.db.commit()
+        await self._mirror_closed_pull_request(project_id, pr)
 
     async def request_changes(
         self,
@@ -2051,33 +2077,34 @@ class SuggestionService:
         project = await self._verify_reviewer_access(project_id, user)
         session = await self._get_session(project_id, session_id)
 
-        if session.status not in (
-            SuggestionSessionStatus.SUBMITTED.value,
-            SuggestionSessionStatus.AUTO_SUBMITTED.value,
-        ):
-            raise HTTPException(
-                status_code=status.HTTP_400_BAD_REQUEST,
-                detail=f"Session is {session.status}, cannot request changes",
+        async with self._deciding(session, "request changes"):
+            if session.pr_id is not None:
+                # A merge commits before it finalizes its session.
+                pr_status = await self.db.scalar(
+                    select(PullRequest.status).where(PullRequest.id == session.pr_id)
+                )
+                if pr_status == PRStatus.MERGED.value:
+                    raise HTTPException(
+                        status_code=status.HTTP_400_BAD_REQUEST, detail=PULL_REQUEST_ALREADY_MERGED
+                    )
+            session.status = SuggestionSessionStatus.CHANGES_REQUESTED.value
+            session.reviewer_id = user.id
+            session.reviewer_name = user.name
+            session.reviewer_email = user.email
+            session.reviewer_feedback = data.feedback
+            session.reviewed_at = datetime.now(UTC)
+            session.last_activity = datetime.now(UTC)
+            # An objection halts the quiet-period clock (R12). No outcome row: the
+            # session has not reached a terminal state, it is being revised.
+            self._halt_auto_accept(session)
+            await self._notify_decision(
+                project,
+                session,
+                "changes_requested",
+                "Changes requested on your suggestion",
+                data.feedback,
             )
-
-        session.status = SuggestionSessionStatus.CHANGES_REQUESTED.value
-        session.reviewer_id = user.id
-        session.reviewer_name = user.name
-        session.reviewer_email = user.email
-        session.reviewer_feedback = data.feedback
-        session.reviewed_at = datetime.now(UTC)
-        session.last_activity = datetime.now(UTC)
-        # An objection halts the quiet-period clock (R12). No outcome row: the
-        # session has not reached a terminal state, it is being revised.
-        self._halt_auto_accept(session)
-        await self._notify_decision(
-            project,
-            session,
-            "changes_requested",
-            "Changes requested on your suggestion",
-            data.feedback,
-        )
-        await self.db.commit()
+            await self.db.commit()
 
     async def resubmit(
         self,
@@ -2633,20 +2660,7 @@ class SuggestionService:
                 status_code=status.HTTP_403_FORBIDDEN,
                 detail="Session is not an anonymous session",
             )
-        if session.status != SuggestionSessionStatus.ACTIVE.value:
-            raise HTTPException(
-                status_code=status.HTTP_400_BAD_REQUEST,
-                detail=f"Session is {session.status}, cannot discard",
-            )
-
-        try:
-            self.git_service.delete_branch(project_id, session.branch, force=True)
-        except Exception as e:
-            logger.warning(f"Failed to delete anonymous suggestion branch {session.branch}: {e}")
-
-        session.status = SuggestionSessionStatus.DISCARDED.value
-        session.last_activity = datetime.now(UTC)
-        await self.db.commit()
+        await self._discard_session(session)
 
     async def _reload_swept_session(self, session: SuggestionSession) -> bool:
         """Reload one session before a sweep reads it; False when it no longer exists.
