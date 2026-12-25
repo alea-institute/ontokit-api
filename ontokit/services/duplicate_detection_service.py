@@ -16,6 +16,30 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from ontokit.schemas.quality import DuplicateCluster, DuplicateDetectionResult, DuplicateEntity
 
+# Entities per lookup statement: enough to make round trips negligible, few
+# enough that each statement ends within seconds.
+_SIMILAR_LABEL_BATCH = 500
+
+_SIMILAR_LABELS_SQL = text("""
+    SELECT source.entity_id AS source_id, match.entity_id, match.iri, match.sim
+    FROM unnest(
+        CAST(:entity_ids AS uuid[]), CAST(:labels AS text[]), CAST(:entity_types AS text[])
+    ) AS source(entity_id, label, entity_type)
+    CROSS JOIN LATERAL (
+        SELECT e.id AS entity_id, e.iri, similarity(l.value, source.label) AS sim
+        FROM indexed_labels l
+        JOIN indexed_entities e ON l.entity_id = e.id
+        WHERE l.value % source.label
+          AND l.property_iri = 'http://www.w3.org/2000/01/rdf-schema#label'
+          AND e.project_id = :project_id
+          AND e.branch = :branch
+          AND e.entity_type = source.entity_type
+          AND e.id != source.entity_id
+        ORDER BY sim DESC
+        LIMIT 50
+    ) AS match
+""")
+
 
 class DisjointSet:
     """Union-find data structure with path compression."""
@@ -76,40 +100,29 @@ async def find_duplicates_sql(
     for row in entities:
         entity_map[str(row.entity_id)] = (row.iri, row.value, row.entity_type)
 
-    # Step 2: For each entity's label, find similar labels using GIN index.
-    # The GIN trigram index on indexed_labels.value makes `value % 'literal'`
-    # a sub-linear indexed lookup instead of a full table scan.
+    # Step 2: Look up similar labels, a batch of entities per statement. One
+    # statement per entity cost a round trip and a query plan for each of them.
+    # The GIN trigram index on indexed_labels.value makes `value % label` a
+    # sub-linear indexed lookup instead of a full table scan.
     pair_sim: dict[tuple[str, str], float] = {}
 
-    for row in entities:
+    for start in range(0, len(entities), _SIMILAR_LABEL_BATCH):
+        batch = entities[start : start + _SIMILAR_LABEL_BATCH]
         similar = await db.execute(
-            text("""
-                SELECT e.id AS entity_id, e.iri, l.value,
-                       similarity(l.value, :label) AS sim
-                FROM indexed_labels l
-                JOIN indexed_entities e ON l.entity_id = e.id
-                WHERE l.value % :label
-                  AND l.property_iri = 'http://www.w3.org/2000/01/rdf-schema#label'
-                  AND e.project_id = :project_id
-                  AND e.branch = :branch
-                  AND e.entity_type = :entity_type
-                  AND e.id != :entity_id
-                ORDER BY sim DESC
-                LIMIT 50
-            """),
+            _SIMILAR_LABELS_SQL,
             {
-                "label": row.value,
+                "entity_ids": [row.entity_id for row in batch],
+                "labels": [row.value for row in batch],
+                "entity_types": [row.entity_type for row in batch],
                 "project_id": project_id,
                 "branch": branch,
-                "entity_type": row.entity_type,
-                "entity_id": row.entity_id,
             },
         )
         for match in similar:
             mid = str(match.entity_id)
             if mid not in entity_ids:
                 continue
-            key = (row.iri, match.iri)
+            key = (entity_map[str(match.source_id)][0], match.iri)
             sim = float(match.sim)
             pair_sim[key] = max(pair_sim.get(key, 0.0), sim)
 
