@@ -8,6 +8,7 @@ from uuid import UUID
 
 from fastapi import HTTPException, status
 from sqlalchemy import and_, func, literal, or_, select
+from sqlalchemy import delete as sa_delete
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
@@ -86,6 +87,13 @@ def _storable_ontology_iri(iri: str | None) -> str | None:
             ),
         )
     return iri
+
+
+def _repository_not_created() -> HTTPException:
+    return HTTPException(
+        status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+        detail="The project could not be created. Please try again.",
+    )
 
 
 class ProjectService:
@@ -241,11 +249,11 @@ class ProjectService:
                 project_name=project_name,
             )
             commit_hash = init_commit.hash
-            await enqueue_change_history(db_project.id, "main")
             logger.info(f"Initialized git repository for project {db_project.id}")
         except Exception as e:
-            # Log the error but don't fail the import - git is supplementary
-            logger.warning(f"Failed to initialize git repository for project {db_project.id}: {e}")
+            await self._abandon_new_project(db_project.id, object_name, storage)
+            raise _repository_not_created() from e
+        await enqueue_change_history(db_project.id, "main")
 
         # Record normalization run for history tracking
         if normalization_report is not None:
@@ -268,6 +276,24 @@ class ProjectService:
             await self.db.commit()
 
         return self._to_import_response(db_project, owner, file_path)
+
+    async def _abandon_new_project(
+        self, project_id: UUID, object_name: str, storage: StorageService
+    ) -> None:
+        """Remove a project that got no repository. Git holds the ontology, so it could never open."""
+        logger.error("Could not create a git repository for project %s", project_id, exc_info=True)
+        await self.db.rollback()
+        await self.db.execute(sa_delete(Project).where(Project.id == project_id))
+        await self.db.commit()
+        # The project is gone already, so a failure to tidy up is only logged.
+        try:
+            self.git_service.delete_repository(project_id)
+        except Exception:
+            logger.warning("Could not remove the repository of %s", project_id, exc_info=True)
+        try:
+            await storage.delete_file(object_name)
+        except Exception:
+            logger.warning("Could not remove the stored file of %s", project_id, exc_info=True)
 
     async def create_from_github(
         self,
@@ -452,10 +478,8 @@ class ProjectService:
                 landed_branch = "main"
                 logger.info(f"Initialized fallback git repository for project {db_project.id}")
             except Exception as init_err:
-                logger.warning(
-                    f"Failed to initialize fallback git repo for project {db_project.id}: "
-                    f"{init_err}"
-                )
+                await self._abandon_new_project(db_project.id, object_name, storage)
+                raise _repository_not_created() from init_err
 
         # Record normalization run for history tracking
         if normalization_report is not None:

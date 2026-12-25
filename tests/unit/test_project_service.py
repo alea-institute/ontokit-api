@@ -2203,7 +2203,7 @@ class TestToResponseEdgeCases:
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("operation", ["upload", "github", "github-fallback", "git-failed"])
+@pytest.mark.parametrize("operation", ["upload", "github", "github-fallback"])
 async def test_import_enqueues_one_job_when_git_has_history(
     service: ProjectService,
     mock_db: AsyncMock,
@@ -2219,8 +2219,6 @@ async def test_import_enqueues_one_job_when_git_has_history(
     pool = MagicMock(enqueue_job=AsyncMock())
     if operation == "github-fallback":
         mock_git_service.clone_from_github.side_effect = RuntimeError("Clone failed")
-    if operation == "git-failed":
-        mock_git_service.initialize_repository.side_effect = RuntimeError("Git init failed")
 
     kwargs = {
         "file_content": (
@@ -2243,16 +2241,13 @@ async def test_import_enqueues_one_job_when_git_has_history(
             )
         else:
             result = await service.create_from_import(**kwargs)
-    if operation == "git-failed":
-        pool.enqueue_job.assert_not_awaited()
-    else:
-        branch = "trunk" if operation == "github" else "main"
-        pool.enqueue_job.assert_awaited_once_with(
-            "reconcile_change_history_task",
-            str(result.id),
-            branch,
-            _job_id=f"change-history:{result.id}:{branch}",
-        )
+    branch = "trunk" if operation == "github" else "main"
+    pool.enqueue_job.assert_awaited_once_with(
+        "reconcile_change_history_task",
+        str(result.id),
+        branch,
+        _job_id=f"change-history:{result.id}:{branch}",
+    )
 
 
 @pytest.mark.asyncio
