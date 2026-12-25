@@ -6,6 +6,7 @@ without the limitations of working directory-based operations.
 """
 
 import hashlib
+import logging
 import re
 import shutil
 import subprocess
@@ -27,6 +28,8 @@ from ontokit.core.demo_targets import (
     is_demo_repository,
     repository_from_remote_url,
 )
+
+logger = logging.getLogger(__name__)
 
 
 @dataclass
@@ -113,6 +116,17 @@ class BranchHeadMismatchError(RuntimeError):
         super().__init__(
             f"Branch '{branch}' moved from {expected_head} to {actual_head or '<missing>'}"
         )
+
+
+class _PushCallbacks(pygit2.RemoteCallbacks):
+    """Record a refused ref update, which libgit2 reports here and never raises."""
+
+    rejection: str | None = None
+
+    def push_update_reference(self, refname: str, message: str | None) -> None:
+        del refname
+        if message is not None:
+            self.rejection = message
 
 
 class BareOntologyRepository:
@@ -1000,11 +1014,14 @@ class BareOntologyRepository:
                 if force
                 else f"refs/heads/{branch}:refs/heads/{branch}"
             )
-            callbacks = None
-            if token:
-                credentials = pygit2.UserPass("x-access-token", token)
-                callbacks = pygit2.RemoteCallbacks(credentials=credentials)
+            credentials = pygit2.UserPass("x-access-token", token) if token else None
+            callbacks = _PushCallbacks(credentials=credentials)
             remote_obj.push([refspec], callbacks=callbacks)
+            if callbacks.rejection is not None:
+                logger.warning(
+                    "Remote %s refused branch %s: %s", remote, branch, callbacks.rejection
+                )
+                return False
             return True
         except Exception:
             return False
