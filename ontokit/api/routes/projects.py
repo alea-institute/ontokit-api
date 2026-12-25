@@ -23,6 +23,7 @@ from sqlalchemy import func as sa_func
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from ontokit.api.utils.numbers import MAX_INT64
 from ontokit.api.utils.redis import get_arq_pool
 from ontokit.core.auth import OptionalUser, RequiredUser, RequiredUserWithToken
 from ontokit.core.config import settings
@@ -157,7 +158,7 @@ def get_indexed_ontology(
 async def list_projects(
     service: Annotated[ProjectService, Depends(get_service)],
     user: OptionalUser,
-    skip: int = Query(default=0, ge=0),
+    skip: int = Query(default=0, ge=0, le=MAX_INT64),
     limit: int = Query(default=20, ge=1, le=100),
     filter: str | None = Query(
         default=None,
