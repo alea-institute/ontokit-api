@@ -525,38 +525,37 @@ class OntologyLinter:
         """Find resources that share the same label."""
         issues = []
 
-        # Build map of label → list of resource IRIs
-        label_to_resources: dict[str, list[str]] = defaultdict(list)
+        # Folded label → each resource that carries it, with its label as written.
+        # Keyed by resource: one resource often has the same label in two languages.
+        label_to_resources: dict[str, dict[str, str]] = defaultdict(dict)
 
         for subject in self._uri_subjects:
             for label in graph.objects(subject, RDFS.label):
                 if isinstance(label, RDFLiteral):
                     label_str = str(label).strip().lower()
                     if label_str:  # Skip empty labels
-                        label_to_resources[label_str].append(str(subject))
+                        label_to_resources[label_str].setdefault(str(subject), str(label))
 
         # Report duplicates
         reported_iris: set[str] = set()
-        for _label_str, resource_iris in label_to_resources.items():
-            if len(resource_iris) > 1:
-                for resource_iri in resource_iris:
+        for resources in label_to_resources.values():
+            if len(resources) > 1:
+                for resource_iri, shared_label in resources.items():
                     if resource_iri not in reported_iris:
                         reported_iris.add(resource_iri)
-                        # Get original (non-lowercased) label
-                        original_label = self._get_label(graph, URIRef(resource_iri))
-                        other_resources = [c for c in resource_iris if c != resource_iri]
+                        other_resources = [c for c in resources if c != resource_iri]
                         issues.append(
                             LintResult(
                                 issue_type=LintIssueType.WARNING.value,
                                 rule_id="duplicate-label",
-                                message=f"Label '{original_label}' is shared with {len(other_resources)} other resource(s)",
+                                message=f"Label '{shared_label}' is shared with {len(other_resources)} other resource(s)",
                                 subject_iri=resource_iri,
                                 subject_type=self._determine_entity_type(
                                     graph, URIRef(resource_iri)
                                 ),
                                 details={
                                     "local_name": self._get_local_name(URIRef(resource_iri)),
-                                    "label": original_label,
+                                    "label": shared_label,
                                     "duplicate_iris": other_resources[:5],  # Limit to 5
                                     "total_duplicates": len(other_resources),
                                 },
