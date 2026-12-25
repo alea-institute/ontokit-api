@@ -176,6 +176,7 @@ def mock_db() -> AsyncMock:
     session.execute = AsyncMock()
     session.refresh = AsyncMock()
     session.add = Mock()
+    session.merge = AsyncMock(side_effect=lambda instance: instance)
     session.delete = AsyncMock()
     session.scalar = AsyncMock()
     return session
@@ -192,6 +193,7 @@ def mock_git_service() -> MagicMock:
     git.delete_branch = MagicMock()
     git.create_branch = MagicMock()
     git.switch_branch = MagicMock()
+    git.get_merge_base = MagicMock(return_value=None)
     git.diff_versions = MagicMock()
     return git
 
@@ -307,6 +309,8 @@ class TestSyncMergeCommitsToPRs:
         """Creates a retroactive PR record for a merge commit with no existing PR."""
         merge_commit = _make_merge_commit(merged_branch="hotfix")
         mock_git_service.get_history.return_value = [merge_commit]
+        mock_git_service.get_default_branch.return_value = "main"
+        mock_git_service.get_first_parent_hashes.return_value = {merge_commit.hash}
 
         # No existing merged PRs
         merged_prs_result = _scalars_result([])
@@ -439,6 +443,7 @@ class TestClosePullRequestGitHubSync:
         mock_db.execute.side_effect = [
             _project_result(project),
             _pr_result(pr),
+            _scalar_result(None),  # source branch lock
             _project_result(project),
         ]
         service._sync_pull_request_to_github = AsyncMock()  # type: ignore[method-assign]
@@ -527,12 +532,15 @@ class TestMergePullRequestExtended:
         merge_result.merge_commit_hash = "ccc"
         mock_git_service.merge_branch.return_value = merge_result
 
-        # DB calls: _get_project, _get_pr, target branch lock, sa_delete(BranchMetadata),
+        # DB calls: _get_project, _get_pr, both branch locks, then the source lock and
+        # sa_delete(BranchMetadata) once the merge is durable,
         # _get_github_integration
         mock_db.execute.side_effect = [
             _project_result(project),
             _pr_result(pr),
-            MagicMock(),  # advisory lock result (ignored)
+            MagicMock(),  # source branch lock
+            MagicMock(),  # target branch lock
+            MagicMock(),  # source branch lock for the deletion
             MagicMock(),  # sa_delete result (ignored)
             _scalar_result(None),  # _get_github_integration (no GitHub)
         ]
@@ -577,7 +585,8 @@ class TestMergePullRequestExtended:
         mock_db.execute.side_effect = [
             _project_result(project),
             _pr_result(pr),
-            MagicMock(),  # advisory lock result (ignored)
+            MagicMock(),  # source branch lock
+            MagicMock(),  # target branch lock
             _scalar_result(None),  # _get_github_integration
         ]
 
@@ -1002,6 +1011,8 @@ class TestGetGitHubIntegration:
         integration.last_sync_at = None
         integration.created_at = datetime.now(UTC)
         integration.updated_at = None
+        integration.sync_status = "idle"
+        integration.sync_error = None
 
         mock_db.execute.side_effect = [
             _project_result(project),
@@ -1178,6 +1189,7 @@ class TestHandleGitHubPRWebhook:
         mock_db.execute.side_effect = [
             _scalar_result(integration),
             _scalar_result(pr),
+            _scalar_result(None),  # source branch lock
         ]
 
         await service.handle_github_pr_webhook(
@@ -1201,6 +1213,7 @@ class TestHandleGitHubPRWebhook:
         mock_db.execute.side_effect = [
             _scalar_result(integration),
             _scalar_result(pr),
+            _scalar_result(None),  # source branch lock
         ]
 
         await service.handle_github_pr_webhook(
@@ -1297,6 +1310,7 @@ class TestHandleGitHubReviewWebhook:
         mock_db.execute.side_effect = [
             _scalar_result(integration),
             _scalar_result(pr),
+            MagicMock(),  # source branch lock
             _scalar_result(None),  # no existing review
         ]
 
@@ -1345,6 +1359,7 @@ class TestHandleGitHubReviewWebhook:
         mock_db.execute.side_effect = [
             _scalar_result(integration),
             _scalar_result(pr),
+            MagicMock(),  # source branch lock
             _scalar_result(existing_review),  # already exists
         ]
 
@@ -1405,6 +1420,7 @@ class TestHandleGitHubReviewWebhook:
         mock_db.execute.side_effect = [
             _scalar_result(integration),
             _scalar_result(pr),
+            MagicMock(),  # source branch lock
             _scalar_result(None),
         ]
         halt = AsyncMock()
@@ -1433,6 +1449,7 @@ class TestHandleGitHubReviewWebhook:
         mock_db.execute.side_effect = [
             _scalar_result(integration),
             _scalar_result(pr),
+            MagicMock(),  # source branch lock
             _scalar_result(None),
         ]
         halt = AsyncMock()
@@ -1716,6 +1733,8 @@ class TestUpdateGitHubIntegration:
         integration.installation_id = None
         integration.created_at = datetime.now(UTC)
         integration.updated_at = None
+        integration.sync_status = "idle"
+        integration.sync_error = None
 
         mock_db.execute.side_effect = [
             _project_result(project),
@@ -1757,6 +1776,8 @@ class TestUpdateGitHubIntegration:
         integration.installation_id = None
         integration.created_at = datetime.now(UTC)
         integration.updated_at = None
+        integration.sync_status = "idle"
+        integration.sync_error = None
 
         mock_db.execute.side_effect = [
             _project_result(project),
@@ -2056,6 +2077,7 @@ class TestCreateReviewGitHubSync:
             _pr_result(pr),
             _scalar_result(integration),  # _get_github_integration
             _scalar_result(token_row),  # UserGitHubToken
+            MagicMock(),  # source branch lock
         ]
         mock_db.refresh.side_effect = _populate
 
@@ -2085,6 +2107,8 @@ class TestSyncMergeCommitsTimestampError:
         commit = _make_merge_commit(merged_branch="hotfix")
         commit.timestamp = "not-a-date"
         mock_git_service.get_history.return_value = [commit]
+        mock_git_service.get_default_branch.return_value = "main"
+        mock_git_service.get_first_parent_hashes.return_value = {commit.hash}
 
         merged_prs_result = _scalars_result([])
         max_number_result = _scalar_result(0)
@@ -2187,7 +2211,8 @@ class TestMergePullRequestGitHubSync:
         mock_db.execute.side_effect = [
             _project_result(project),
             _pr_result(pr),
-            MagicMock(),  # advisory lock result (ignored)
+            MagicMock(),  # source branch lock
+            MagicMock(),  # target branch lock
         ]
         service._sync_pull_request_to_github = AsyncMock()  # type: ignore[method-assign]
 
@@ -2228,6 +2253,7 @@ class TestCloseReopenExceptionHandling:
         mock_db.execute.side_effect = [
             _project_result(project),
             _pr_result(pr),
+            _scalar_result(None),  # source branch lock
             _project_result(project),  # _to_pr_response
         ]
         mock_db.refresh = AsyncMock()

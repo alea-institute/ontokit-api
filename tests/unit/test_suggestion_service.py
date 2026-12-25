@@ -506,8 +506,13 @@ class TestCreateSession:
         mock_db.execute.side_effect = [mock_project_result, mock_existing_result]
 
         user = _make_user()
-        result = await service.create_session(PROJECT_ID, user)
+        with patch(
+            "ontokit.services.suggestion_service.create_beacon_token",
+            return_value="renewed",
+        ):
+            result = await service.create_session(PROJECT_ID, user)
         assert result.session_id == existing.session_id
+        assert result.beacon_token == "renewed"
 
     @pytest.mark.asyncio
     async def test_forbidden_for_private_nonmember(
@@ -2662,7 +2667,7 @@ class TestCreateSessionEdgeCases:
             mock_existing_result,
             mock_refetch_result,
         ]
-        mock_db.commit.side_effect = IntegrityError("dup", {}, Exception())
+        mock_db.commit.side_effect = [IntegrityError("dup", {}, Exception()), None]
 
         user = _make_user()
         with patch(
@@ -3152,8 +3157,8 @@ async def test_lifecycle_reject_closes_pr(service: SuggestionService, lifecycle:
         SuggestionRejectRequest(reason="No"),
         lifecycle.reviewer,
     )
-    lifecycle.pr_service._close_pull_request_for_suggestion.assert_awaited_once_with(
-        PROJECT_ID, 12, lifecycle.reviewer
+    lifecycle.pr_service._close_pull_request_for_discard_already_locked.assert_awaited_once_with(
+        PROJECT_ID, 12, lifecycle.session.branch
     )
     assert lifecycle.session.status == "rejected"
 
@@ -3474,9 +3479,8 @@ async def test_lifecycle_reject_refused_close(
     from ontokit.schemas.suggestion import SuggestionRejectRequest
 
     lifecycle.project.members[-1].role = role
-    lifecycle.pr_service._close_pull_request_for_suggestion.side_effect = HTTPException(
-        400, "Merged"
-    )
+    closed = lifecycle.pr_service._close_pull_request_for_discard_already_locked
+    closed.return_value.status = "merged"
     with pytest.raises(HTTPException) as exc:
         await service.reject(
             PROJECT_ID,

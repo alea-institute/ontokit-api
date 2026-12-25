@@ -424,7 +424,7 @@ class TestGetJobStatus:
         with patch("ontokit.api.routes.normalization.Job") as MockJob:
             mock_job_instance = AsyncMock()
             mock_job_instance.status.return_value = _get_job_status("complete")
-            mock_job_instance.result.return_value = {"changes": 5}
+            mock_job_instance.result_info.return_value = Mock(success=True, result={"changes": 5})
             MockJob.return_value = mock_job_instance
 
             response = client.get(f"/api/v1/projects/{PROJECT_ID}/normalization/jobs/done-job")

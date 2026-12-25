@@ -13,6 +13,7 @@ from rdflib.namespace import SKOS
 
 from ontokit.api.routes.translation import launch_translation_backfill
 from ontokit.core.auth import CurrentUser
+from ontokit.core.config import settings
 from ontokit.models.translation import TranslationJob, TranslationRecord, hash_literal_value
 from ontokit.schemas.translation import TranslationBackfillRequest
 from ontokit.services.translation_backfill import (
@@ -21,7 +22,11 @@ from ontokit.services.translation_backfill import (
     select_backfill_literals,
 )
 from ontokit.services.translation_coverage import LabelValue, TranslationCoverageService
-from ontokit.services.translation_jobs import run_translation_backfill_job
+from ontokit.services.translation_jobs import (
+    MAX_CONSECUTIVE_BACKFILL_FAILURES,
+    TranslationBackfillStopped,
+    run_translation_backfill_job,
+)
 
 PROJECT_ID = uuid.UUID("12345678-1234-5678-1234-567812345678")
 
@@ -195,6 +200,62 @@ async def test_completed_backfill_redelivery_spends_zero_provider_calls() -> Non
     db.commit.assert_not_awaited()
 
 
+async def _run_with_outcomes(outcomes: list[str | None]) -> tuple[TranslationJob, AsyncMock]:
+    """Run a backfill whose literals end with these error codes; expect it to fail."""
+    job = TranslationJob(
+        id=uuid.uuid4(),
+        project_id=PROJECT_ID,
+        branch="main",
+        status="pending",
+        total_literals=0,
+        completed_literals=0,
+    )
+    db = AsyncMock()
+    db.get.return_value = job
+    runner = AsyncMock(side_effect=outcomes)
+    with (
+        patch(
+            "ontokit.services.translation_jobs.select_backfill_literals",
+            AsyncMock(return_value=[_literal() for _ in outcomes]),
+        ),
+        pytest.raises(TranslationBackfillStopped),
+    ):
+        await run_translation_backfill_job(
+            {"db": db}, str(PROJECT_ID), "main", str(job.id), "actor", task_runner=runner
+        )
+    assert job.status == "failed"
+    return job, runner
+
+
+@pytest.mark.asyncio
+async def test_exhausted_budget_stops_the_backfill_and_says_so() -> None:
+    job, runner = await _run_with_outcomes([None, "budget_exhausted", None, None])
+
+    assert runner.await_count == 2
+    assert job.completed_literals == 1
+    assert job.error_message == "Backfill stopped: the project's LLM budget is exhausted"
+
+
+@pytest.mark.asyncio
+async def test_failed_literals_are_not_counted_as_completed() -> None:
+    job, runner = await _run_with_outcomes(["provider_error", None, "invalid_response", None])
+
+    assert runner.await_count == 4
+    assert (job.total_literals, job.completed_literals) == (4, 2)
+    assert job.error_message == (
+        "2 of 4 literals failed (invalid_response: 1, provider_error: 1); "
+        "launch the backfill again to retry them"
+    )
+
+
+@pytest.mark.asyncio
+async def test_repeated_provider_failures_stop_spending() -> None:
+    job, runner = await _run_with_outcomes([None, *["provider_error"] * 50])
+
+    assert runner.await_count == 1 + MAX_CONSECUTIVE_BACKFILL_FAILURES
+    assert job.error_message == "Backfill stopped after 5 failures in a row (provider_error)"
+
+
 @pytest.mark.asyncio
 async def test_registered_backfill_wrapper_delegates_lifecycle_payload() -> None:
     from ontokit import worker
@@ -202,13 +263,15 @@ async def test_registered_backfill_wrapper_delegates_lifecycle_payload() -> None
     registered = next(
         function
         for function in worker.WorkerSettings.functions
-        if getattr(function, "__name__", "") == "run_translation_backfill_task"
+        if getattr(function, "name", "") == "run_translation_backfill_task"
     )
+    # Serial provider calls cannot fit ARQ's 300-second default.
+    assert registered.timeout_s == settings.translation_backfill_timeout_seconds
     expected = {"job_id": "job", "completed": 0}
     with patch.object(
         worker, "run_translation_backfill_job", AsyncMock(return_value=expected)
     ) as run:
-        result = await registered({}, str(PROJECT_ID), "main", "job", "actor")
+        result = await registered.coroutine({}, str(PROJECT_ID), "main", "job", "actor")
     assert result == expected
     run.assert_awaited_once_with({}, str(PROJECT_ID), "main", "job", "actor")
 

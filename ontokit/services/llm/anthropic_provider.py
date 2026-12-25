@@ -78,7 +78,8 @@ class AnthropicProvider(LLMProvider):
         create_kwargs.update(kwargs)
 
         response = await client.messages.create(**create_kwargs)
-        text = response.content[0].text if response.content else ""
+        # Models that think by default put a thinking block, which has no text, first.
+        text = "".join(block.text for block in response.content if block.type == "text")
         input_tokens = (
             response.usage.input_tokens if response.usage else estimate_message_tokens(messages)
         )

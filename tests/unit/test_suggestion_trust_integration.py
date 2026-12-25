@@ -293,16 +293,17 @@ class TestApproveRecordsOutcome:
         ]
 
 
+@pytest.fixture
+def open_pr(monkeypatch: pytest.MonkeyPatch) -> MagicMock:
+    from ontokit.services.pull_request_service import PullRequestService
+
+    pr = MagicMock(status="open", source_branch="suggest/x/s_abc12345")
+    monkeypatch.setattr(PullRequestService, "_get_pr", AsyncMock(return_value=pr))
+    monkeypatch.setattr(PullRequestService, "_sync_pull_request_to_github", AsyncMock())
+    return pr
+
+
 class TestRejectRecordsOutcome:
-    @pytest.fixture
-    def open_pr(self, monkeypatch: pytest.MonkeyPatch) -> MagicMock:
-        from ontokit.services.pull_request_service import PullRequestService
-
-        pr = MagicMock(status="open", source_branch="suggest/x/s_abc12345")
-        monkeypatch.setattr(PullRequestService, "_get_pr", AsyncMock(return_value=pr))
-        monkeypatch.setattr(PullRequestService, "_sync_pull_request_to_github", AsyncMock())
-        return pr
-
     async def test_reject_appends_rejected_outcome_and_no_promotion(
         self, service: SuggestionService, mock_db: AsyncMock, open_pr: MagicMock
     ) -> None:
@@ -376,7 +377,7 @@ class TestRequestChangesHaltsClock:
 
 class TestDismiss:
     async def test_dismiss_appends_dismissed_outcome(
-        self, service: SuggestionService, mock_db: AsyncMock
+        self, service: SuggestionService, mock_db: AsyncMock, open_pr: MagicMock
     ) -> None:
         project = _project([_member("reviewer-1", "admin")])
         session = _session()
@@ -386,6 +387,7 @@ class TestDismiss:
 
         await service.dismiss(PROJECT_ID, session.session_id, _user("reviewer-1"), "spam")
 
+        assert open_pr.status == "closed"
         assert session.status == SuggestionSessionStatus.DISCARDED.value
         outcomes = _added_outcomes(mock_db)
         assert len(outcomes) == 1
@@ -1007,10 +1009,10 @@ class TestBulkReview:
         self, service: SuggestionService, mock_db: AsyncMock
     ) -> None:
         project = _project([_member("reviewer-1", "admin")])
-        sessions = {sid: _session(session_id=sid) for sid in ("s_1", "s_2", "s_3")}
+        sessions = {sid: _session(session_id=sid, pr_number=None) for sid in ("s_1", "s_2", "s_3")}
         results: list[object] = [_result_for(project)]
         for sid in ("s_1", "s_2", "s_3"):
-            results.append(_result_for(sessions[sid]))
+            results += [_result_for(sessions[sid]), MagicMock()]  # Session, then branch lock
         mock_db.execute.side_effect = _results(*results, project=project)
 
         response = await service.bulk_review(
@@ -1027,11 +1029,12 @@ class TestBulkReview:
         self, service: SuggestionService, mock_db: AsyncMock
     ) -> None:
         project = _project([_member("reviewer-1", "admin")])
-        good = _session(session_id="s_ok")
+        good = _session(session_id="s_ok", pr_number=None)
         stale = _session(session_id="s_stale", status=SuggestionSessionStatus.MERGED.value)
         mock_db.execute.side_effect = _results(
             _result_for(project),
             _result_for(good),
+            MagicMock(),  # branch lock
             _result_for(stale),
             project=project,
         )

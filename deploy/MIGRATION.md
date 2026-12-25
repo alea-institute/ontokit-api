@@ -111,6 +111,16 @@ only through the operator's secret transfer mechanism, together with `.env`.
 `MANIFEST` records the running revisions and the alembic head, and `SHA256SUMS`
 covers every artifact.
 
+The script finds each volume by its Compose labels. A volume created outside
+Compose carries none, so the script falls back to the exact name
+`<project>_<volume>`, and only when a container of the stack mounts that volume.
+`MANIFEST` lists such volumes under `volumes_identified_by_name`; `none` means
+every volume matched by label. The script refuses, before it writes or stops
+anything, if a volume is missing, ambiguous, labelled for another project or
+unmounted, or if the stack mounts a named volume the backup would not capture.
+The script needs no exported `ONTOKIT_API_REVISION` or `ONTOKIT_WEB_REVISION`;
+Compose reads the rest from `/opt/ontokit/.env`.
+
 ## Rehearsal on the target (after the gates)
 
 1. Install Docker and Compose 2.24 or later. Copy `compose.yaml` and, for image
@@ -119,7 +129,8 @@ covers every artifact.
    value except the hostnames the staging name replaces.
 2. Build or pull the API and web images at the `MANIFEST` revisions. Image
    deploys need GHCR pull access.
-3. `sudo bash deploy/restore-dev.sh <backup-dir>`. It verifies `SHA256SUMS`,
+3. Export `ONTOKIT_API_REVISION` and `ONTOKIT_WEB_REVISION` from the `MANIFEST`,
+   then run `sudo -E bash deploy/restore-dev.sh <backup-dir>`. It verifies `SHA256SUMS`,
    creates the containers, and restores Postgres into a fresh cluster. It
    refuses unless the restored alembic revision equals `MANIFEST`. It then
    unpacks the four volumes and leaves `api`, `worker` and `web` stopped. It

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 from types import SimpleNamespace
 from unittest.mock import ANY, AsyncMock, Mock, patch
 from uuid import uuid4
@@ -219,13 +220,18 @@ async def test_entity_job_uses_und_for_provider_but_none_for_rdf_match(
 
 
 @pytest.mark.asyncio
-async def test_entity_job_holds_slot_until_terminal_retry() -> None:
+@pytest.mark.parametrize("error", [RuntimeError("provider unavailable"), asyncio.CancelledError()])
+async def test_failed_entity_job_releases_its_slot_on_the_first_attempt(
+    error: BaseException,
+) -> None:
+    """ARQ never reruns a job that raised or timed out, so no later attempt can release."""
     project_id = uuid4()
     db = AsyncMock()
-    db.scalar.side_effect = RuntimeError("provider unavailable")
+    db.scalar.side_effect = error
     redis = AsyncMock()
+    redis.set.return_value = True
 
-    with pytest.raises(RuntimeError, match="provider unavailable"):
+    with pytest.raises(type(error)):
         await run_translation_entity_job(
             {"db": db, "redis": redis, "job_id": "job-1", "job_try": 1},
             str(project_id),
@@ -239,30 +245,7 @@ async def test_entity_job_holds_slot_until_terminal_retry() -> None:
             "fast",
         )
 
-    redis.set.assert_not_awaited()
-    redis.decrby.assert_not_awaited()
-
-    redis.set.return_value = True
-    with pytest.raises(RuntimeError, match="provider unavailable"):
-        await run_translation_entity_job(
-            {
-                "db": db,
-                "redis": redis,
-                "job_id": "job-1",
-                "job_try": TRANSLATION_ENTITY_MAX_TRIES,
-            },
-            str(project_id),
-            "main",
-            str(EX.cat),
-            str(SKOS.definition),
-            "An animal",
-            "en",
-            "fr",
-            "actor-1",
-            "fast",
-        )
-
-    redis.decrby.assert_awaited_once()
+    redis.decrby.assert_awaited_once_with(f"translation:pending:{project_id}", 1)
 
 
 @pytest.mark.asyncio

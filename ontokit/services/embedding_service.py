@@ -3,15 +3,15 @@
 import asyncio
 import logging
 import math
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Iterable
 from datetime import UTC, datetime, timedelta
 from functools import partial
-from typing import Protocol, TypeVar, cast, runtime_checkable
+from typing import TYPE_CHECKING, Protocol, TypeVar, cast, runtime_checkable
 from uuid import UUID
 
 from cryptography.fernet import MultiFernet
+from rdflib import Graph, URIRef
 from rdflib import Literal as RDFLiteral
-from rdflib import URIRef
 from rdflib.namespace import OWL, RDF, RDFS
 from sqlalchemy import delete, func, select, text, update
 from sqlalchemy.dialects.postgresql import Insert
@@ -48,6 +48,9 @@ from ontokit.services.llm.budget import BudgetLimits
 from ontokit.services.llm.pricing import PricingUnavailableError, get_model_pricing
 from ontokit.services.rdf_utils import get_entity_type as _get_entity_type
 from ontokit.services.rdf_utils import is_deprecated as _is_deprecated
+
+if TYPE_CHECKING:
+    from ontokit.git.bare_repository import BareOntologyRepository
 
 logger = logging.getLogger(__name__)
 
@@ -578,49 +581,7 @@ class EmbeddingService:
         await self._db.commit()
 
         try:
-            # Load graph
-            from sqlalchemy.orm import selectinload
-
-            from ontokit.git.bare_repository import BareGitRepositoryService
-            from ontokit.models.project import Project, get_git_ontology_path
-            from ontokit.services.ontology import get_ontology_service
-            from ontokit.services.storage import get_storage_service
-
-            proj_result = await self._db.execute(
-                select(Project)
-                .options(selectinload(Project.github_integration))
-                .where(Project.id == project_id)
-            )
-            project = proj_result.scalar_one_or_none()
-            if not project:
-                raise ValueError("Project not found")
-            if not project.source_file_path and not project.github_integration:
-                raise ValueError("Project has no ontology file")
-
-            storage = get_storage_service()
-            ontology = get_ontology_service(storage)
-            git = BareGitRepositoryService()
-
-            filename = get_git_ontology_path(project)
-            repository = None
-            source_revision: str | None = None
-            try:
-                repository = git.get_repository(project_id)
-                source_revision = repository.get_branch_commit_hash(branch)
-                graph = await ontology.load_from_git(project_id, branch, filename, git)
-            except (FileNotFoundError, KeyError, ValueError):
-                # Only fall back to storage for the default branch; a specific
-                # branch that doesn't exist in git should fail the job rather
-                # than silently embedding the storage snapshot under that branch.
-                if not project.source_file_path:
-                    raise
-                default_branch = git.get_default_branch(project_id)
-                if branch and branch != default_branch:
-                    raise
-                graph = await ontology.load_from_storage(
-                    project_id, project.source_file_path, branch
-                )
-                source_revision = None
+            graph, repository, source_revision = await self._load_branch_source(project_id, branch)
 
             # Extract entities
             entities: list[tuple[URIRef, str, str]] = []  # (uri, type, text)
@@ -715,6 +676,26 @@ class EmbeddingService:
                             "Ontology branch changed during embedding refresh; retry the job"
                         )
 
+                # Changing the provider or model deletes every vector, and vectors of two
+                # models cannot be compared. Lock the settings before touching the live
+                # rows, in the order update_config takes them, and publish only if this
+                # snapshot still matches. populate_existing: the session has an old copy.
+                cfg_result = await self._db.execute(
+                    select(ProjectEmbeddingConfig)
+                    .where(ProjectEmbeddingConfig.project_id == project_id)
+                    .with_for_update()
+                    .execution_options(populate_existing=True)
+                )
+                cfg = cfg_result.scalar_one_or_none()
+                if cfg and (cfg.provider, cfg.model_name) != (
+                    provider.provider_name,
+                    provider.model_id,
+                ):
+                    raise RuntimeError(
+                        "The embedding provider or model changed during the refresh; "
+                        "generate the embeddings again"
+                    )
+
                 await self._db.execute(
                     delete(EntityEmbedding).where(
                         EntityEmbedding.project_id == project_id,
@@ -729,12 +710,6 @@ class EmbeddingService:
                 completed_at = datetime.now(UTC)
                 job.status = "completed"
                 job.completed_at = completed_at
-                cfg_result = await self._db.execute(
-                    select(ProjectEmbeddingConfig).where(
-                        ProjectEmbeddingConfig.project_id == project_id
-                    )
-                )
-                cfg = cfg_result.scalar_one_or_none()
                 if cfg:
                     cfg.last_full_embed_at = completed_at
                 await self._db.commit()
@@ -771,64 +746,137 @@ class EmbeddingService:
                 logger.exception("Could not record failure for embedding job %s", job_id)
             raise
 
-    async def embed_single_entity(self, project_id: UUID, branch: str, entity_iri: str) -> None:
-        """Re-embed one entity (for auto_embed_on_save)."""
+    async def _load_branch_source(
+        self, project_id: UUID, branch: str
+    ) -> tuple[Graph, "BareOntologyRepository | None", str | None]:
+        """Read a branch's current ontology, with its repository and commit.
+
+        The commit is None for a project that exists only in storage.
+        """
+        from sqlalchemy.orm import selectinload
+
+        from ontokit.git.bare_repository import BareGitRepositoryService
+        from ontokit.models.project import Project, get_git_ontology_path
         from ontokit.services.ontology import get_ontology_service
+        from ontokit.services.storage import get_storage_service
 
-        ontology = get_ontology_service()
-        if not ontology.is_loaded(project_id, branch):
-            logger.warning(
-                "Ontology not loaded for project %s branch %s — skipping auto-embed of %s",
-                project_id,
-                branch,
-                entity_iri,
-            )
-            return
-
-        graph = await ontology._get_graph(project_id, branch)
-        uri = URIRef(entity_iri)
-
-        etype = _get_entity_type(graph, uri)
-        if etype == "unknown":
-            return
-
-        embed_text = build_embedding_text(graph, uri, etype)
-        provider = await self._get_provider(project_id)
-        embedding = cast(
-            list[float],
-            await self._check_and_audit_embedding(
-                project_id,
-                provider,
-                embed_text,
-                "embeddings/single-entity",
-                "system:embedding-worker",
-                lambda: provider.embed_text(embed_text),
-            ),
+        proj_result = await self._db.execute(
+            select(Project)
+            .options(selectinload(Project.github_integration))
+            .where(Project.id == project_id)
         )
+        project = proj_result.scalar_one_or_none()
+        if not project:
+            raise ValueError("Project not found")
+        if not project.source_file_path and not project.github_integration:
+            raise ValueError("Project has no ontology file")
 
-        label = next(
-            (str(o) for o in graph.objects(uri, RDFS.label) if isinstance(o, RDFLiteral)),
-            None,
-        )
-        deprecated = _is_deprecated(graph, uri)
-        dimensions = provider.dimensions
-        _validate_embedding_dimensions(embedding, expected=dimensions)
-        values: dict[str, object] = {
-            "project_id": project_id,
-            "branch": branch,
-            "entity_iri": entity_iri,
-            "entity_type": etype,
-            "label": label,
-            "embedding_text": embed_text,
-            "embedding": embedding,
-            "dimensions": dimensions,
-            "provider": provider.provider_name,
-            "model_name": provider.model_id,
-            "deprecated": deprecated,
-        }
-        async with branch_write_lock(self._db, project_id, branch):
-            await self._db.execute(_active_embedding_upsert(values))
-            await self._db.commit()
+        storage = get_storage_service()
+        ontology = get_ontology_service(storage)
+        git = BareGitRepositoryService()
+
+        filename = get_git_ontology_path(project)
+        try:
+            repository = git.get_repository(project_id)
+            source_revision = repository.get_branch_commit_hash(branch)
+            graph = await ontology.load_from_git(project_id, branch, filename, git)
+            return graph, repository, source_revision
+        except (FileNotFoundError, KeyError, ValueError):
+            # Only fall back to storage for the default branch; a specific
+            # branch that doesn't exist in git should fail the job rather
+            # than silently embedding the storage snapshot under that branch.
+            if not project.source_file_path:
+                raise
+            default_branch = git.get_default_branch(project_id)
+            if branch and branch != default_branch:
+                raise
+            graph = await ontology.load_from_storage(project_id, project.source_file_path, branch)
+            return graph, None, None
+
+    async def embed_entities(
+        self, project_id: UUID, branch: str, entity_iris: Iterable[str]
+    ) -> None:
+        """Bring these entities' embeddings in line with the branch's current content.
+
+        Reads the branch itself: a graph cached in this process may be missing or
+        may predate the commit that asked for the refresh. An entity the branch no
+        longer holds loses its embedding. Each entity commits on its own, so a
+        failure keeps the ones already paid for.
+        """
+        provider: EmbeddingProviderBase | None = None
+        graph, repository, revision = await self._load_branch_source(project_id, branch)
+
+        # Removals first: they cost nothing, and an exhausted budget must not stop them.
+        for entity_iri in sorted(
+            dict.fromkeys(entity_iris),
+            key=lambda iri: _get_entity_type(graph, URIRef(iri)) != "unknown",
+        ):
+            uri = URIRef(entity_iri)
+            embedded: tuple[str, list[float]] | None = None
+            while True:
+                etype = _get_entity_type(graph, uri)
+                values: dict[str, object] | None = None
+                if etype != "unknown":
+                    embed_text = build_embedding_text(graph, uri, etype)
+                    if provider is None:
+                        provider = await self._get_provider(project_id)
+                    if embedded is None or embedded[0] != embed_text:
+                        embedding = cast(
+                            list[float],
+                            await self._check_and_audit_embedding(
+                                project_id,
+                                provider,
+                                embed_text,
+                                "embeddings/single-entity",
+                                "system:embedding-worker",
+                                partial(provider.embed_text, embed_text),
+                            ),
+                        )
+                        _validate_embedding_dimensions(embedding, expected=provider.dimensions)
+                        embedded = (embed_text, embedding)
+                    values = {
+                        "project_id": project_id,
+                        "branch": branch,
+                        "entity_iri": entity_iri,
+                        "entity_type": etype,
+                        "label": next(
+                            (
+                                str(o)
+                                for o in graph.objects(uri, RDFS.label)
+                                if isinstance(o, RDFLiteral)
+                            ),
+                            None,
+                        ),
+                        "embedding_text": embed_text,
+                        "embedding": embedded[1],
+                        "dimensions": provider.dimensions,
+                        "provider": provider.provider_name,
+                        "model_name": provider.model_id,
+                        "deprecated": _is_deprecated(graph, uri),
+                    }
+
+                async with branch_write_lock(self._db, project_id, branch):
+                    if repository is None or repository.get_branch_commit_hash(branch) == revision:
+                        await self._db.execute(
+                            _active_embedding_upsert(values)
+                            if values is not None
+                            else delete(EntityEmbedding).where(
+                                EntityEmbedding.project_id == project_id,
+                                EntityEmbedding.branch == branch,
+                                EntityEmbedding.entity_iri == entity_iri,
+                            )
+                        )
+                        await self._db.commit()
+                        break
+                    await self._db.rollback()  # releases the cross-process lock
+
+                # The branch moved while this entity was embedded. Look again; the
+                # provider is called again only if the entity's own text changed.
+                graph, repository, revision = await self._load_branch_source(project_id, branch)
+
+    async def embed_single_entity(self, project_id: UUID, branch: str, entity_iri: str) -> None:
+        """Refresh one entity's embedding."""
+        await self.embed_entities(project_id, branch, [entity_iri])
 
     async def semantic_search(
         self,

@@ -282,24 +282,27 @@ async def get_job_status(
             error="Job not found or expired",
         )
 
-    # Only try to get result if job is complete
-    result = None
+    result: dict[str, object] | None = None
+    error: str | None = None
     if mapped_status == "complete":
-        try:
-            result = await job.result(poll_delay=0, timeout=0)
-        except TimeoutError:
-            # Job result not yet available (shouldn't happen if status is complete)
-            pass
-        except Exception:
-            # Job might have failed or result expired
-            pass
+        # ARQ calls every finished job complete. Read the outcome, not
+        # job.result(): that raises the job's own exception, and a job that timed
+        # out raises the same TimeoutError as a result that is not there yet.
+        info = await job.result_info()
+        if info is None:
+            return JobStatusResponse(
+                job_id=job_id, status="not_found", error="Job not found or expired"
+            )
+        if isinstance(info.result, dict):
+            result = info.result
+            if "error" in result:
+                error = str(result["error"])
+        if not info.success:
+            error = str(info.result) or "The job was cancelled or ran out of time"
+        if error is not None:
+            mapped_status = "failed"
 
-    return JobStatusResponse(
-        job_id=job_id,
-        status=mapped_status,
-        result=result if isinstance(result, dict) else None,
-        error=result.get("error") if isinstance(result, dict) and "error" in result else None,
-    )
+    return JobStatusResponse(job_id=job_id, status=mapped_status, result=result, error=error)
 
 
 @router.get("/{project_id}/normalization/jobs", response_model=list[JobStatusResponse])

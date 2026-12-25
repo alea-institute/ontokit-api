@@ -4,13 +4,14 @@ import logging
 import secrets
 import uuid
 from collections import defaultdict
+from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from typing import Any, cast
 from uuid import UUID
 
 from fastapi import HTTPException, status
+from sqlalchemy import and_, func, or_, select, update
 from sqlalchemy import delete as sa_delete
-from sqlalchemy import func, or_, select, update
 from sqlalchemy.engine import CursorResult
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -70,6 +71,7 @@ from ontokit.schemas.pull_request import (
 from ontokit.services.branch_lock import (
     acquire_pull_request_allocation_db_lock,
     branch_write_lock,
+    branch_write_locks,
     pull_request_write_locks,
 )
 from ontokit.services.change_history_reconciler import enqueue_change_history
@@ -90,6 +92,24 @@ from ontokit.services.trust_service import SYSTEM_AUTO_ACCEPT_ACTOR
 from ontokit.services.user_service import UserService, get_user_service
 
 logger = logging.getLogger(__name__)
+
+_MAX_STORED_GITHUB_ID = 2**31 - 1
+
+
+def _storable_github_id(github_id: int | None) -> int | None:
+    """Drop a GitHub ID that its 32-bit column cannot hold.
+
+    GitHub passed that range, and writing such an ID fails the whole
+    transaction after the comment or review already exists on GitHub.
+    """
+    if github_id is None or github_id > _MAX_STORED_GITHUB_ID:
+        return None
+    return github_id
+
+
+def _github_review_key(pull_request_id: UUID, github_review_id: int) -> UUID:
+    """Name a mirrored review so its webhook echo and redeliveries find the same row."""
+    return uuid.uuid5(pull_request_id, f"github-review:{github_review_id}")
 
 
 class PullRequestService:
@@ -134,20 +154,34 @@ class PullRequestService:
         try:
             # Get revision history with merge commits
             history = self.git_service.get_history(project_id, limit=100)
+            default_branch = self.git_service.get_default_branch(project_id) if history else ""
+            landed = (
+                self.git_service.get_first_parent_hashes(project_id, default_branch, limit=100)
+                if history
+                else set()
+            )
         except Exception as e:
             logger.warning(f"Failed to get revision history for PR sync: {e}")
             return
 
         # Build a map of merge commits by source branch name
         merge_commits_by_branch: dict[str, Any] = {}
+        landed_merges_by_branch: dict[str, Any] = {}
         for commit in history:
+            if not commit.is_merge or not commit.merged_branch:
+                continue
+            # Only keep the most recent merge for each branch
+            merge_commits_by_branch.setdefault(commit.merged_branch, commit)
+            # Updating a feature branch, or pulling the default branch, also
+            # makes a merge commit. Only a merge made on the default branch
+            # landed a pull request. The name comes from a free-text commit
+            # message, so one too long to be stored is not a branch here.
             if (
-                commit.is_merge
-                and commit.merged_branch
-                and commit.merged_branch not in merge_commits_by_branch
+                commit.hash in landed
+                and commit.merged_branch != default_branch
+                and len(commit.merged_branch) <= 255
             ):
-                # Only keep the most recent merge for each branch
-                merge_commits_by_branch[commit.merged_branch] = commit
+                landed_merges_by_branch.setdefault(commit.merged_branch, commit)
 
         # This legacy import path also allocates project-scoped PR numbers.
         # Share the same transaction lock as interactive and suggestion PRs so
@@ -207,7 +241,7 @@ class PullRequestService:
         next_pr_number = (max_number_result.scalar() or 0) + 1
 
         # Create new PRs for merge commits that don't have corresponding PRs
-        for merged_branch, commit in merge_commits_by_branch.items():
+        for merged_branch, commit in landed_merges_by_branch.items():
             # Skip if we already have a PR for this branch
             if merged_branch in existing_prs:
                 continue
@@ -229,7 +263,7 @@ class PullRequestService:
                 title=f"Merge branch '{merged_branch}'",
                 description=f"Retroactively created PR for direct git merge.\n\nOriginal commit: {commit.hash}\nMessage: {commit.message}",
                 source_branch=merged_branch,
-                target_branch="main",  # Assume main as target for direct merges
+                target_branch=default_branch,
                 author_id=commit.author_email,  # Use email as author identifier
                 author_name=commit.author_name,
                 author_email=commit.author_email,
@@ -438,7 +472,11 @@ class PullRequestService:
         total = await self.db.scalar(count_query) or 0
 
         # Apply pagination and ordering
-        query = query.order_by(PullRequest.created_at.desc()).offset(skip).limit(limit)
+        query = (
+            query.order_by(PullRequest.created_at.desc(), PullRequest.pr_number.desc())
+            .offset(skip)
+            .limit(limit)
+        )
 
         result = await self.db.execute(query)
         prs = result.scalars().all()
@@ -512,52 +550,30 @@ class PullRequestService:
                 detail="Only the author or admins can close this pull request",
             )
 
-        if pr.status != PRStatus.OPEN.value:
-            raise HTTPException(
-                status_code=status.HTTP_400_BAD_REQUEST,
-                detail="Pull request is already closed or merged",
-            )
+        async with branch_write_lock(self.db, project_id, pr.source_branch):
+            # A merge may have settled this pull request while we waited.
+            await self.db.refresh(pr)
+            if pr.status != PRStatus.OPEN.value:
+                raise HTTPException(
+                    status_code=status.HTTP_400_BAD_REQUEST,
+                    detail="Pull request is already closed or merged",
+                )
 
-        pr.status = PRStatus.CLOSED.value
+            pr.status = PRStatus.CLOSED.value
 
-        # The local transition is authoritative and commits before network I/O.
-        await self.db.commit()
+            # The local transition is authoritative and commits before network I/O.
+            await self.db.commit()
         await self.db.refresh(pr)
         await self._sync_pull_request_to_github(project_id, pr)
 
         return await self._to_pr_response(pr, project_id)
 
-    async def _close_pull_request_for_suggestion(
-        self, project_id: UUID, pr_number: int, user: CurrentUser
-    ) -> None:
-        """Internal close authorized by the suggestion reviewer policy.
-
-        The interactive close endpoint retains its author/owner/admin rule.
-        A retry after a committed local close can finish the suggestion decision.
-        """
-        from ontokit.services.suggestion_service import SuggestionService
-
-        await SuggestionService(self.db, self.git_service)._verify_reviewer_access(project_id, user)
-        pr = await self._get_pr(project_id, pr_number)
-        async with branch_write_lock(self.db, project_id, pr.source_branch):
-            await self.db.refresh(pr)
-            if pr.status not in (PRStatus.OPEN.value, PRStatus.CLOSED.value):
-                raise HTTPException(status_code=400, detail="Pull request is already merged")
-            pr.status = PRStatus.CLOSED.value
-            await self.db.commit()
-        try:
-            await self._sync_pull_request_to_github(project_id, pr)
-        except Exception:
-            # The committed local close remains authoritative if its mirror fails.
-            await self.db.rollback()
-            logger.warning("Failed to sync rejected suggestion PR to GitHub", exc_info=True)
-
     async def _close_pull_request_for_discard_already_locked(
         self, project_id: UUID, pr_number: int, source_branch: str
     ) -> PullRequest:
-        """Close a discarded session's PR without changing a settled PR.
+        """Close a discarded or refused session's PR without changing a settled PR.
 
-        Internal only: SuggestionService authorizes the owner or system cleanup,
+        Internal only: SuggestionService authorizes the owner, reviewer, or system cleanup,
         holds the session branch lock, and commits the PR and session together.
         """
         pr = await self._get_pr(project_id, pr_number)
@@ -669,7 +685,7 @@ class PullRequestService:
                     skip_sync = True
                 else:
                     attempt_id = self._mark_github_sync_pending(pr, gh_result[0])
-                    intent = self._github_sync_intent(pr)
+                    intent = await self._claimed_github_sync_intent(pr)
                     pull_request_id = pr.id
                     pull_request_number = pr.pr_number
                     generation = pr.github_sync_generation
@@ -730,7 +746,7 @@ class PullRequestService:
             return
 
         attempt_id = self._mark_github_sync_pending(pr, gh_result[0])
-        intent = self._github_sync_intent(pr, desired_state=desired_state)
+        intent = await self._claimed_github_sync_intent(pr, desired_state=desired_state)
         pull_request_id = pr.id
         pull_request_number = pr.pr_number
         generation = pr.github_sync_generation
@@ -868,6 +884,34 @@ class PullRequestService:
             stored_repo_name=pr.github_repo_name,
         )
 
+    async def _claimed_github_sync_intent(
+        self,
+        pr: PullRequest,
+        *,
+        desired_state: GitHubPRIntentState | None = None,
+    ) -> GitHubPRSyncIntent:
+        """Snapshot the intent with the GitHub numbers that other records mirror."""
+        claimed = await self.db.scalars(
+            select(PullRequest.github_pr_number).where(
+                PullRequest.project_id == pr.project_id,
+                PullRequest.id != pr.id,
+                PullRequest.github_pr_number.is_not(None),
+                PullRequest.source_branch == pr.source_branch,
+                # Rows from before repository tracking carry no owner or name.
+                or_(
+                    PullRequest.github_repo_owner.is_(None),
+                    and_(
+                        PullRequest.github_repo_owner == pr.github_repo_owner,
+                        PullRequest.github_repo_name == pr.github_repo_name,
+                    ),
+                ),
+            )
+        )
+        return replace(
+            self._github_sync_intent(pr, desired_state=desired_state),
+            claimed_numbers=frozenset(number for number in claimed if number is not None),
+        )
+
     def _mark_github_sync_pending(
         self,
         pr: PullRequest,
@@ -984,7 +1028,7 @@ class PullRequestService:
             await self._refresh_pr_for_response(latest)
             return
         attempt_id = self._mark_github_sync_pending(latest, gh_result[0])
-        intent = self._github_sync_intent(latest)
+        intent = await self._claimed_github_sync_intent(latest)
         pull_request_id = latest.id
         pull_request_number = latest.pr_number
         generation = latest.github_sync_generation
@@ -1096,11 +1140,7 @@ class PullRequestService:
         """Apply the shared merge checks and effects after caller authorization."""
         project_id = project.id
         pr_number = pr.pr_number
-        if pr.status != PRStatus.OPEN.value:
-            raise HTTPException(
-                status_code=status.HTTP_400_BAD_REQUEST,
-                detail="Pull request is not open",
-            )
+        self._require_open_for_merge(pr)
 
         # Check approval requirements
         approval_count = sum(1 for r in pr.reviews if r.status == ReviewStatus.APPROVED.value)
@@ -1115,8 +1155,14 @@ class PullRequestService:
 
         # Hold the target branch from the ref move through the commit that
         # records the merge. Change-history reconciliation takes the same lock,
-        # so it attributes the merge commit to this pull request's author.
-        async with branch_write_lock(self.db, project_id, pr.target_branch):
+        # so it attributes the merge commit to this pull request's author. The
+        # source branch lock serializes this merge with close, reopen, and saves.
+        source_branch, target_branch = pr.source_branch, pr.target_branch
+        async with branch_write_locks(self.db, project_id, {source_branch, target_branch}):
+            # The object fetched before waiting for the locks may be stale.
+            await self.db.refresh(pr)
+            self._require_open_for_merge(pr)
+
             # Capture commit hashes before merge
             branches = self.git_service.list_branches(project_id)
             branch_map = {b.name: b for b in branches}
@@ -1133,14 +1179,24 @@ class PullRequestService:
                 merge_request.merge_message or f"Merge pull request #{pr_number}: {pr.title}"
             )
             author_name, author_email = await resolve_commit_author(self.db, user)
-            merge_result = self.git_service.merge_branch(
-                project_id=project_id,
-                source=pr.source_branch,
-                target=pr.target_branch,
-                message=merge_message,
-                author_name=author_name,
-                author_email=author_email,
-            )
+            try:
+                merge_result = self.git_service.merge_branch(
+                    project_id=project_id,
+                    source=source_branch,
+                    target=target_branch,
+                    message=merge_message,
+                    author_name=author_name,
+                    author_email=author_email,
+                )
+            except ValueError as e:
+                await self.db.rollback()
+                raise GuidedHTTPException(
+                    status_code=status.HTTP_409_CONFLICT,
+                    detail=f"Merge failed: {e}",
+                    code="merge_failed",
+                    message="The pull request could not be merged.",
+                    recovery="Check that the source and target branches still exist, then try again or close the pull request.",
+                ) from e
 
             if not merge_result.success:
                 # Release the transaction-scoped branch lock with the refusal.
@@ -1162,26 +1218,21 @@ class PullRequestService:
             pr.base_commit_hash = base_commit_hash
             pr.head_commit_hash = head_commit_hash
 
-            # Delete source branch if requested
-            if merge_request.delete_source_branch:
-                try:
-                    self.git_service.delete_branch(project_id, pr.source_branch)
-                    # Clean up branch metadata
-                    await self.db.execute(
-                        sa_delete(BranchMetadata).where(
-                            BranchMetadata.project_id == project_id,
-                            BranchMetadata.branch_name == pr.source_branch,
-                        )
-                    )
-                except Exception as e:
-                    logger.warning(f"Failed to delete source branch: {e}")
-
             # Persist the authoritative local merge and its replayable GitHub title
             # before the best-effort remote operation.
             pr.github_sync_merge_title = merge_message
-            await self.db.commit()
+            try:
+                await self.db.commit()
+            except Exception:
+                self._undo_unrecorded_merge(
+                    project_id, target_branch, base_commit_hash, merge_result.merge_commit_hash
+                )
+                raise
+        # Only a recorded merge may cost the source branch.
+        if merge_request.delete_source_branch:
+            await self._delete_merged_source_branch(project_id, source_branch, head_commit_hash)
         if merge_result.merge_commit_hash != base_commit_hash:
-            await enqueue_change_history(project_id, pr.target_branch)
+            await enqueue_change_history(project_id, target_branch)
         await self.db.refresh(pr)
         await self._sync_pull_request_to_github(
             project_id,
@@ -1208,6 +1259,65 @@ class PullRequestService:
             merged_at=merged_at,
             merge_commit_hash=merge_result.merge_commit_hash,
         )
+
+    @staticmethod
+    def _require_open_for_merge(pr: PullRequest) -> None:
+        if pr.status != PRStatus.OPEN.value:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="Pull request is not open",
+            )
+
+    def _undo_unrecorded_merge(
+        self,
+        project_id: UUID,
+        target_branch: str,
+        base_commit_hash: str | None,
+        merge_commit_hash: str | None,
+    ) -> None:
+        """Move the target branch back after the database refused the merge record."""
+        if not base_commit_hash or not merge_commit_hash or base_commit_hash == merge_commit_hash:
+            return
+        restored = False
+        try:
+            restored = self.git_service.restore_branch_head(
+                project_id,
+                target_branch,
+                expected_head=merge_commit_hash,
+                target_head=base_commit_hash,
+            )
+        except Exception:
+            logger.exception("Git compensation raised for project %s", project_id)
+        if not restored:
+            logger.critical(
+                "Merge commit %s on project %s branch %s has no database record and could not "
+                "be undone; operator reconciliation is required",
+                merge_commit_hash,
+                project_id,
+                target_branch,
+            )
+
+    async def _delete_merged_source_branch(
+        self, project_id: UUID, source_branch: str, merged_head: str | None
+    ) -> None:
+        """Delete a merged source branch unless someone committed to it since the merge."""
+        async with branch_write_lock(self.db, project_id, source_branch):
+            try:
+                heads = {b.name: b.commit_hash for b in self.git_service.list_branches(project_id)}
+                if heads.get(source_branch) != merged_head:
+                    logger.warning("Kept a source branch that moved after its merge")
+                else:
+                    self.git_service.delete_branch(project_id, source_branch)
+                    await self.db.execute(
+                        sa_delete(BranchMetadata).where(
+                            BranchMetadata.project_id == project_id,
+                            BranchMetadata.branch_name == source_branch,
+                        )
+                    )
+            except Exception as e:
+                logger.warning(f"Failed to delete source branch: {e}")
+            # Release the transaction-scoped branch lock.
+            await self.db.commit()
 
     # Reviews
 
@@ -1252,7 +1362,6 @@ class PullRequestService:
             status=review_create.status,
             body=review_create.body,
         )
-        self.db.add(db_review)
 
         is_reviewer = user.is_superadmin or user_role in ("owner", "admin", "editor")
         is_objection = review_create.status == ReviewStatus.CHANGES_REQUESTED.value or (
@@ -1264,6 +1373,7 @@ class PullRequestService:
             await self._halt_linked_suggestion_auto_accept(pr.id)
 
         # Sync with GitHub if integration exists
+        mirrored = False
         if pr.github_pr_number:
             gh_result = await self._get_github_token(project_id)
             if gh_result:
@@ -1286,11 +1396,21 @@ class PullRequestService:
                         event=event_map.get(review_create.status, "COMMENT"),
                         body=review_create.body,
                     )
-                    db_review.github_review_id = gh_review.id
+                    db_review.id = _github_review_key(pr.id, gh_review.id)
+                    db_review.github_review_id = _storable_github_id(gh_review.id)
+                    mirrored = True
                 except Exception as e:
                     logger.warning(f"Failed to create GitHub review: {e}")
 
-        await self.db.commit()
+        if mirrored:
+            # The webhook echo takes this lock too. If it landed first, this
+            # review replaces the placeholder it recorded.
+            async with branch_write_lock(self.db, project_id, pr.source_branch):
+                db_review = await self.db.merge(db_review)
+                await self.db.commit()
+        else:
+            self.db.add(db_review)
+            await self.db.commit()
         await self.db.refresh(db_review)
 
         # Notify PR author about the review
@@ -1405,7 +1525,7 @@ class PullRequestService:
                         pr_number=mirror.number,
                         body=comment_create.body,
                     )
-                    db_comment.github_comment_id = gh_comment.id
+                    db_comment.github_comment_id = _storable_github_id(gh_comment.id)
                 except Exception as e:
                     logger.warning(f"Failed to create GitHub comment: {e}")
 
@@ -1712,9 +1832,11 @@ class PullRequestService:
             from_ref = pr.target_branch
             to_ref = pr.source_branch
 
-        # Get diff between target and source
+        # Diff from the point where the branches diverged. Comparing the tips
+        # would show the target's newer work as if this pull request undid it.
         try:
-            diff_info = self.git_service.diff_versions(project_id, from_ref, to_ref)
+            base_ref = self.git_service.get_merge_base(project_id, from_ref, to_ref) or from_ref
+            diff_info = self.git_service.diff_versions(project_id, base_ref, to_ref)
         except ValueError as e:
             # Branch may have been deleted after merge without stored hashes
             if pr.status == PRStatus.MERGED.value:
@@ -1894,6 +2016,15 @@ class PullRequestService:
                 detail="GitHub integration not found",
             )
 
+        # The sync skips a conflicted integration until its owner acts. Turning
+        # the sync on again, or pointing it at another branch, is that action.
+        if integration.sync_status == "conflict" and (
+            integration_update.sync_enabled
+            or integration_update.default_branch not in (None, integration.default_branch)
+        ):
+            integration.sync_status = "idle"
+            integration.sync_error = None
+
         if integration_update.default_branch is not None:
             integration.default_branch = integration_update.default_branch
         if integration_update.sync_enabled is not None:
@@ -1944,7 +2075,7 @@ class PullRequestService:
 
         return {
             "webhook_secret": integration.webhook_secret,
-            "webhook_url": f"/api/v1/webhooks/github/{project_id}",
+            "webhook_url": f"/api/v1/projects/webhooks/github/{project_id}",
         }
 
     async def setup_or_detect_webhook(self, project_id: UUID, user: CurrentUser) -> dict[str, Any]:
@@ -2000,7 +2131,7 @@ class PullRequestService:
                 )
                 if existing:
                     hook_id = existing.get("id")
-                    integration.github_hook_id = hook_id
+                    integration.github_hook_id = _storable_github_id(hook_id)
                     await self.db.commit()
                     return {
                         "status": "configured",
@@ -2034,7 +2165,7 @@ class PullRequestService:
                         integration.webhook_secret,
                     )
                     hook_id = created.get("id")
-                    integration.github_hook_id = hook_id
+                    integration.github_hook_id = _storable_github_id(hook_id)
                     await self.db.commit()
                     return {
                         "status": "created",
@@ -2138,6 +2269,31 @@ class PullRequestService:
 
     # Webhook Handlers
 
+    async def _get_mirrored_pull_request(
+        self, integration: GitHubIntegration, github_pr_number: int
+    ) -> PullRequest | None:
+        """Find the local record of a pull request in the integration's repository."""
+        result = await self.db.execute(
+            select(PullRequest)
+            .where(
+                PullRequest.project_id == integration.project_id,
+                PullRequest.github_pr_number == github_pr_number,
+                # Rows from before repository tracking carry no owner or name.
+                or_(
+                    PullRequest.github_repo_owner.is_(None),
+                    and_(
+                        PullRequest.github_repo_owner == integration.repo_owner,
+                        PullRequest.github_repo_name == integration.repo_name,
+                    ),
+                ),
+            )
+            # A reused branch could leave two records on one number; the newest
+            # is the one that synchronization has kept current.
+            .order_by(PullRequest.pr_number.desc())
+            .limit(1)
+        )
+        return result.scalar_one_or_none()
+
     async def handle_github_pr_webhook(
         self, project_id: UUID, action: str, pr_data: dict[str, Any]
     ) -> None:
@@ -2149,22 +2305,21 @@ class PullRequestService:
         github_pr_number = pr_data["number"]
 
         # Find local PR by GitHub PR number
-        result = await self.db.execute(
-            select(PullRequest).where(
-                PullRequest.project_id == project_id,
-                PullRequest.github_pr_number == github_pr_number,
-            )
-        )
-        pr = result.scalar_one_or_none()
+        pr = await self._get_mirrored_pull_request(integration, github_pr_number)
 
         if action == "closed":
             if pr:
-                if pr_data.get("merged"):
-                    pr.status = PRStatus.MERGED.value
-                    pr.merged_at = datetime.now(UTC)
-                else:
-                    pr.status = PRStatus.CLOSED.value
-                await self.db.commit()
+                async with branch_write_lock(self.db, project_id, pr.source_branch):
+                    await self.db.refresh(pr)
+                    # GitHub also reports the closes and merges that OntoKit
+                    # made. A recorded merge is final and keeps its own time.
+                    if pr.status != PRStatus.MERGED.value:
+                        if pr_data.get("merged"):
+                            pr.status = PRStatus.MERGED.value
+                            pr.merged_at = datetime.now(UTC)
+                        else:
+                            pr.status = PRStatus.CLOSED.value
+                    await self.db.commit()
 
         elif action == "reopened":
             if pr:
@@ -2200,24 +2355,34 @@ class PullRequestService:
             return
 
         github_pr_number = pr_data["number"]
-        github_review_id = review_data["id"]
 
         # Find local PR
-        result = await self.db.execute(
-            select(PullRequest).where(
-                PullRequest.project_id == project_id,
-                PullRequest.github_pr_number == github_pr_number,
-            )
-        )
-        pr = result.scalar_one_or_none()
+        pr = await self._get_mirrored_pull_request(integration, github_pr_number)
         if not pr:
             return
 
-        # Check if review already exists
+        # Hold the lock that a local review takes before it records its GitHub
+        # counterpart, so the two cannot both insert this review.
+        async with branch_write_lock(self.db, project_id, pr.source_branch):
+            await self._record_github_review(pr, review_data)
+
+    async def _record_github_review(self, pr: PullRequest, review_data: dict[str, Any]) -> None:
+        """Record one GitHub review unless this pull request already has it."""
+        github_review_id = review_data["id"]
+        review_key = _github_review_key(pr.id, github_review_id)
+        stored_id = _storable_github_id(github_review_id)
+        same_review = PullRequestReview.id == review_key
+        if stored_id is not None:
+            # Reviews recorded before the key existed carry only the GitHub ID.
+            same_review = or_(same_review, PullRequestReview.github_review_id == stored_id)
         existing = await self.db.execute(
-            select(PullRequestReview).where(PullRequestReview.github_review_id == github_review_id)
+            select(PullRequestReview.id)
+            .where(PullRequestReview.pull_request_id == pr.id, same_review)
+            .limit(1)
         )
         if existing.scalar_one_or_none():
+            # Release the transaction-scoped branch lock.
+            await self.db.commit()
             return
 
         # Map GitHub state to our status
@@ -2230,11 +2395,12 @@ class PullRequestService:
 
         # Create review (we don't have the user ID from GitHub, use login as placeholder)
         db_review = PullRequestReview(
+            id=review_key,
             pull_request_id=pr.id,
             reviewer_id=f"github:{review_data['user']['login']}",
             status=status_value,
             body=review_data.get("body"),
-            github_review_id=github_review_id,
+            github_review_id=stored_id,
         )
         self.db.add(db_review)
         if status_value in (
@@ -2553,6 +2719,8 @@ class PullRequestService:
             ontology_file_path=integration.ontology_file_path,
             turtle_file_path=integration.turtle_file_path,
             sync_enabled=integration.sync_enabled,
+            sync_status=integration.sync_status or "idle",
+            sync_error=integration.sync_error,
             last_sync_at=integration.last_sync_at,
             created_at=integration.created_at,
             updated_at=integration.updated_at,

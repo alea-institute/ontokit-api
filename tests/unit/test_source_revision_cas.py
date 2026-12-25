@@ -681,6 +681,7 @@ async def test_source_save_serializes_with_normalization_writer(tmp_path: Path) 
         user_role="owner",
         source_file_path="ontology.ttl",
         git_ontology_path=None,
+        github_integration=None,
     )
     storage = InterleavingStorage()
     source_db = _db_session()
@@ -735,7 +736,6 @@ async def test_source_save_serializes_with_normalization_writer(tmp_path: Path) 
         await asyncio.sleep(0)
 
         assert not normalization_task.done()
-        assert storage.downloads == 0
 
         storage.release_source_upload.set()
         source_result, normalization_result = await asyncio.gather(
@@ -748,4 +748,57 @@ async def test_source_save_serializes_with_normalization_writer(tmp_path: Path) 
     assert history[0].hash == normalization_run.commit_hash
     assert history[0].parent_hashes == [source_result.commit_hash]
     assert history[1].parent_hashes == [initial.hash]
-    assert storage.downloads == 1
+    # The later writer started from the earlier writer's result, read from git.
+    assert storage.downloads == 0
+    final = git.get_file_from_branch(project_id, "main", "ontology.ttl")
+    assert b"ex:SourceWriter" in final and b"ex:NormalizedWriter" in final
+
+
+@pytest.mark.asyncio
+async def test_source_save_refreshes_embeddings_of_deleted_entities_too(tmp_path: Path) -> None:
+    """The refresh job drops a deleted entity's embedding, so the save must name it."""
+    project_id = uuid4()
+    git = BareGitRepositoryService(base_path=str(tmp_path))
+    initial = git.initialize_repository(project_id, BASE.encode(), "ontology.ttl")
+    project = SimpleNamespace(
+        user_role="owner", source_file_path="ontology.ttl", git_ontology_path=None
+    )
+    events = [
+        SimpleNamespace(entity_iri="https://example.test/New", event_type="create"),
+        SimpleNamespace(entity_iri="https://example.test/Gone", event_type="delete"),
+    ]
+    pool = SimpleNamespace(enqueue_job=AsyncMock())
+
+    with (
+        patch("ontokit.api.routes.projects.get_arq_pool", AsyncMock(return_value=pool)),
+        patch(
+            "ontokit.services.translation_jobs.enqueue_label_diff_after_commit",
+            AsyncMock(),
+        ),
+    ):
+        await save_source_content(
+            project_id,
+            SourceContentSave(
+                content=BASE + "ex:New a owl:Class .\n",
+                commit_message="Replace Gone with New",
+                base_revision=initial.hash,
+            ),
+            _db_session(),
+            SimpleNamespace(get=AsyncMock(return_value=project)),
+            RecordingStorage(),
+            GitBackedOntology(),
+            git,
+            SimpleNamespace(record_events_from_diff=AsyncMock(return_value=events)),
+            SimpleNamespace(
+                get_config=AsyncMock(return_value=SimpleNamespace(auto_embed_on_save=True))
+            ),
+            CurrentUser(id="owner", name="Owner", email="owner@example.test"),
+            branch="main",
+        )
+
+    pool.enqueue_job.assert_any_await(
+        "run_batch_entity_embed_task",
+        str(project_id),
+        "main",
+        ["https://example.test/New", "https://example.test/Gone"],
+    )

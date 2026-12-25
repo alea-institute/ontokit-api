@@ -2282,3 +2282,60 @@ async def test_project_metadata_git_landing_queues_history(
 
     assert (commit_hash is not None) == changed
     assert pool.enqueue_job.await_count == int(changed)
+
+
+@pytest.mark.asyncio
+async def test_repeated_renames_edit_the_same_language_title(
+    service: ProjectService, mock_db: AsyncMock, mock_git_service: MagicMock
+) -> None:
+    """A second rename replaces the first one's value, not another language's title.
+
+    The serializer reorders values between renames, so graph order alone would
+    move the edit from the French title to the English one.
+    """
+    from rdflib import Graph, Literal, URIRef
+    from rdflib.namespace import DC, OWL
+
+    ontology = URIRef("https://example.org/ontology")
+    stored = (
+        f"@prefix owl: <{OWL}> .\n@prefix dc: <{DC}> .\n"
+        f'<{ontology}> a owl:Ontology ; dc:title "Bravo"@fr, "Alpha"@en ;\n'
+        '    dc:description "Bleu"@fr, "Amber"@en .\n'
+    )
+
+    def commit(**kwargs: object) -> MagicMock:
+        nonlocal stored
+        content = kwargs["ontology_content"]
+        assert isinstance(content, bytes)
+        stored = content.decode()
+        return MagicMock(hash="c" * 40)
+
+    mock_git_service.get_file_at_version.side_effect = lambda *_args: stored
+    mock_git_service.commit_changes.side_effect = commit
+
+    project = _make_project()
+    project.name = "Bravo"
+    project.description = "Bleu"
+    project.source_file_path = "ontologies/projects/abc/ontology.ttl"
+    project.github_integration = None
+    mock_result = MagicMock()
+    mock_result.scalar_one_or_none.return_value = project
+    mock_db.execute.return_value = mock_result
+
+    for name, description in (("Zulu", "Zinc"), ("Yankee", "Yellow")):
+        await service.update(
+            PROJECT_ID,
+            ProjectUpdate(name=name, description=description),
+            _make_user(user_id=OWNER_ID),
+            storage=AsyncMock(),
+        )
+
+    graph = Graph().parse(data=stored, format="turtle")
+    assert set(graph.objects(ontology, DC.title)) == {
+        Literal("Yankee", lang="fr"),
+        Literal("Alpha", lang="en"),
+    }
+    assert set(graph.objects(ontology, DC.description)) == {
+        Literal("Yellow", lang="fr"),
+        Literal("Amber", lang="en"),
+    }

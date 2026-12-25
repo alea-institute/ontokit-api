@@ -1325,3 +1325,20 @@ def test_review_ref_refuses_aliases_of_a_branch(
     assert repo.resolve_review_ref("main")[1] is True
     with pytest.raises(ValueError, match="Cannot resolve"):
         repo.resolve_review_ref(alias)
+
+
+def test_head_naming_a_missing_branch_falls_back_to_the_default(tmp_path: Path) -> None:
+    """A mirror can delete or rename the branch that HEAD names."""
+    service = BareGitRepositoryService(str(tmp_path))
+    project_id = uuid.uuid4()
+    initial = service.initialize_repository(project_id, b"# ontology", "ontology.ttl")
+    service.create_branch(project_id, "develop", "main")
+    repo = service.get_repository(project_id)
+    repo.repo.references.create("HEAD", "refs/heads/gone", force=True)
+    repo.repo.references.delete("refs/heads/main")
+
+    created = service.create_branch(project_id, "topic")
+
+    assert created.commit_hash == initial.hash
+    assert repo.list_files() == ["ontology.ttl"]
+    assert repo.repo.references["HEAD"].target == "refs/heads/develop"
