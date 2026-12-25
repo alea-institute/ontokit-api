@@ -357,9 +357,7 @@ class OntologyLinter:
 
         owl_thing = OWL.Thing
 
-        for class_uri in graph.subjects(RDF.type, OWL.Class):
-            if not isinstance(class_uri, URIRef):
-                continue
+        for class_uri in self._declared_classes(graph):
             if class_uri == owl_thing:
                 continue
 
@@ -396,17 +394,12 @@ class OntologyLinter:
         """Find classes that reference undefined parent classes."""
         issues = []
 
-        # Build set of all defined classes
-        defined_classes = {
-            str(c) for c in graph.subjects(RDF.type, OWL.Class) if isinstance(c, URIRef)
-        }
+        declared_classes = self._declared_classes(graph)
+        defined_classes = {str(c) for c in declared_classes}
         # Add owl:Thing as it's always implicitly defined
         defined_classes.add(str(OWL.Thing))
 
-        for class_uri in graph.subjects(RDF.type, OWL.Class):
-            if not isinstance(class_uri, URIRef):
-                continue
-
+        for class_uri in declared_classes:
             # Check each parent
             for parent_uri in graph.objects(class_uri, RDFS.subClassOf):
                 if not isinstance(parent_uri, URIRef):
@@ -440,11 +433,10 @@ class OntologyLinter:
 
         # Build adjacency list for subClassOf relationships
         subclass_of: dict[str, list[str]] = defaultdict(list)
-        for class_uri in graph.subjects(RDF.type, OWL.Class):
-            if isinstance(class_uri, URIRef):
-                for parent in graph.objects(class_uri, RDFS.subClassOf):
-                    if isinstance(parent, URIRef) and parent != OWL.Thing:
-                        subclass_of[str(class_uri)].append(str(parent))
+        for class_uri in self._declared_classes(graph):
+            for parent in graph.objects(class_uri, RDFS.subClassOf):
+                if isinstance(parent, URIRef) and parent != OWL.Thing:
+                    subclass_of[str(class_uri)].append(str(parent))
 
         def find_cycle(
             start: str, current: str, visited: set[str], path: list[str]
@@ -1321,6 +1313,19 @@ class OntologyLinter:
         if "#" in iri:
             return iri.split("#")[-1]
         return iri.rsplit("/", 1)[-1]
+
+    @staticmethod
+    def _declared_classes(graph: Graph) -> set[URIRef]:
+        """Return the named classes, declared as owl:Class or rdfs:Class.
+
+        The index, the class tree, and the consistency check accept both.
+        """
+        return {
+            subject
+            for class_type in (OWL.Class, RDFS.Class)
+            for subject in graph.subjects(RDF.type, class_type)
+            if isinstance(subject, URIRef)
+        }
 
     @staticmethod
     def _get_label(graph: Graph, uri: URIRef) -> str | None:
