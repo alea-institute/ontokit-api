@@ -19,6 +19,7 @@ from ontokit.models.ontology_index import (
 )
 from ontokit.services.ontology import OntologyService
 from ontokit.services.ontology_index import (
+    IndexingInProgressError,
     OntologyIndexService,
     _extract_local_name,
 )
@@ -193,17 +194,17 @@ class TestIsIndexStale:
 
 class TestFullReindex:
     @pytest.mark.asyncio
-    async def test_skips_when_already_indexing(
+    async def test_refuses_when_already_indexing(
         self, service: OntologyIndexService, mock_db: AsyncMock, sample_graph: Graph
     ) -> None:
-        """Returns 0 when another indexing is in progress (upsert returns None)."""
+        """A reindex that did not run is an error, never a count of 0 entities."""
         # _upsert_status returns None when already indexing
         mock_upsert_result = MagicMock()
         mock_upsert_result.rowcount = 0
         mock_db.execute.return_value = mock_upsert_result
 
-        result = await service.full_reindex(PROJECT_ID, BRANCH, sample_graph, COMMIT_HASH)
-        assert result == 0
+        with pytest.raises(IndexingInProgressError):
+            await service.full_reindex(PROJECT_ID, BRANCH, sample_graph, COMMIT_HASH)
 
     @pytest.mark.asyncio
     async def test_indexes_entities_from_graph(
