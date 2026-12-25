@@ -1,0 +1,245 @@
+"""Proofs that a suggestion merged on GitHub ends as accepted once its edit is here.
+
+PostgreSQL, git, the webhook handler, and the sync are real. A bare repository on disk
+stands in for GitHub, so nothing reaches the network.
+"""
+
+from __future__ import annotations
+
+from collections.abc import AsyncIterator
+from pathlib import Path
+from unittest.mock import AsyncMock, patch
+from uuid import uuid4
+
+import pygit2
+import pytest
+import pytest_asyncio
+from sqlalchemy import delete, select
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from ontokit import worker
+from ontokit.core.config import settings
+from ontokit.git.bare_repository import BareGitRepositoryService
+from ontokit.models.notification import Notification
+from ontokit.models.project import Project, ProjectMember
+from ontokit.models.pull_request import GitHubIntegration, PullRequest
+from ontokit.models.suggestion_outcome import SuggestionOutcome
+from ontokit.models.suggestion_session import SuggestionSession
+from ontokit.services import mirror_credential
+from ontokit.services.demo_target_authorizer import integration_target_load
+from ontokit.services.pull_request_service import PullRequestService
+
+pytestmark = pytest.mark.integration
+
+BASE = b"<http://example.test/A> a <http://www.w3.org/2002/07/owl#Class> .\n"
+EDIT = BASE + b"<http://example.test/B> a <http://www.w3.org/2002/07/owl#Class> .\n"
+MORE = EDIT + b"<http://example.test/C> a <http://www.w3.org/2002/07/owl#Class> .\n"
+
+
+class Case:
+    def __init__(self, db: AsyncSession, root: Path) -> None:
+        self.db, self.git = db, BareGitRepositoryService(str(root / "repos"))
+        self.project_id, self.branch = uuid4(), f"suggest/{uuid4().hex[:8]}"
+        self.git.initialize_repository(self.project_id, BASE, "ontology.ttl")
+        self.git.create_branch(self.project_id, self.branch, "main")
+        self.save(EDIT)
+        self.local = self.git.get_repository(self.project_id).repo
+        self.github = pygit2.init_repository(str(root / "github.git"), bare=True)
+        self.local.remotes.create("origin", str(root / "github.git"))
+        self.local.remotes["origin"].push(
+            ["refs/heads/main", f"refs/heads/{self.branch}:refs/heads/{self.branch}"]
+        )
+
+    def save(self, content: bytes) -> None:
+        self.git.commit_changes(
+            self.project_id, content, "ontology.ttl", "Edit", branch_name=self.branch
+        )
+
+    async def submit(self) -> None:
+        self.db.add(Project(id=self.project_id, name="Mirror", owner_id="owner"))
+        await self.db.flush()
+        pr = PullRequest(
+            id=uuid4(),
+            project_id=self.project_id,
+            pr_number=1,
+            title="Suggestion",
+            source_branch=self.branch,
+            target_branch="main",
+            author_id="writer",
+            status="open",
+            github_pr_number=42,
+        )
+        self.db.add_all(
+            [
+                pr,
+                ProjectMember(project_id=self.project_id, user_id="owner", role="owner"),
+                GitHubIntegration(
+                    project_id=self.project_id,
+                    repo_owner="org",
+                    repo_name="repo",
+                    default_branch="main",
+                    sync_enabled=True,
+                ),
+            ]
+        )
+        await self.db.flush()
+        self.db.add(
+            SuggestionSession(
+                project_id=self.project_id,
+                user_id="writer",
+                session_id=f"s-{self.project_id.hex}",
+                branch=self.branch,
+                beacon_token="synthetic-test-token",
+                changes_count=1,
+                status="submitted",
+                pr_id=pr.id,
+                pr_number=1,
+            )
+        )
+        await self.db.commit()
+
+    def merge_on_github(self, *, squash: bool = False) -> dict[str, object]:
+        """Merge the suggestion in GitHub's repository and return its webhook payload."""
+        head = self.github.references[f"refs/heads/{self.branch}"].peel(pygit2.Commit)
+        base = self.github.references["refs/heads/main"].peel(pygit2.Commit)
+        author = pygit2.Signature("Octo Cat", "octo@example.test")
+        merge = self.github.create_commit(
+            "refs/heads/main",
+            author,
+            author,
+            "Merge on GitHub",
+            head.tree.id,
+            [base.id] if squash else [base.id, head.id],
+        )
+        return {
+            "number": 42,
+            "merged": True,
+            "merged_by": {"login": "octocat"},
+            "merge_commit_sha": str(merge),
+            "head": {"sha": str(head.id)},
+        }
+
+    async def webhook(self, payload: dict[str, object]) -> None:
+        await self.db.rollback()
+        await PullRequestService(self.db, self.git).handle_github_pr_webhook(
+            self.project_id, "closed", payload
+        )
+
+    async def sync(self) -> None:
+        await self.db.rollback()
+        integration = await self.db.scalar(
+            select(GitHubIntegration)
+            .options(integration_target_load())
+            .where(GitHubIntegration.project_id == self.project_id)
+            .execution_options(populate_existing=True)
+        )
+        assert integration is not None
+        with patch("ontokit.services.github_sync.enqueue_change_history", AsyncMock()):
+            await worker.sync_github_integration(self.db, integration, self.git)
+
+    async def state(self) -> tuple[str, str]:
+        await self.db.rollback()
+        row = (
+            await self.db.execute(
+                select(SuggestionSession.status, PullRequest.status)
+                .join(PullRequest, PullRequest.id == SuggestionSession.pr_id)
+                .where(SuggestionSession.project_id == self.project_id)
+            )
+        ).one()
+        return row[0], row[1]
+
+    async def outcomes(self) -> list[tuple[str, str | None]]:
+        rows = await self.db.execute(
+            select(SuggestionOutcome.outcome, SuggestionOutcome.decided_by).where(
+                SuggestionOutcome.project_id == self.project_id
+            )
+        )
+        return [(row[0], row[1]) for row in rows]
+
+    async def told(self) -> list[tuple[str, str]]:
+        rows = await self.db.execute(
+            select(Notification.user_id, Notification.type).where(
+                Notification.project_id == self.project_id
+            )
+        )
+        return [(row[0], row[1]) for row in rows]
+
+
+@pytest_asyncio.fixture
+async def case(
+    real_db_session: AsyncSession, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> AsyncIterator[Case]:
+    monkeypatch.setattr(settings, "github_mirror_outbound_only", False)
+    monkeypatch.setattr(
+        mirror_credential, "resolve_mirror_credential", AsyncMock(return_value="local-token")
+    )
+    result = Case(real_db_session, tmp_path)
+    await result.submit()
+    yield result
+    await real_db_session.rollback()
+    for table in (Notification, Project):
+        column = Notification.project_id if table is Notification else Project.id
+        await real_db_session.execute(delete(table).where(column == result.project_id))
+    await real_db_session.commit()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("squash", [False, True])
+@pytest.mark.parametrize("webhook_first", [True, False])
+async def test_landed_merge_accepts_the_suggestion(
+    case: Case, squash: bool, webhook_first: bool
+) -> None:
+    payload = case.merge_on_github(squash=squash)
+
+    if webhook_first:
+        await case.webhook(payload)
+        # GitHub has the edit, but this repository does not yet.
+        assert await case.state() == ("submitted", "merged")
+        await case.sync()
+    else:
+        await case.sync()
+        await case.webhook(payload)
+
+    assert await case.state() == ("merged", "merged")
+    outcomes = await case.outcomes()
+    # Without the webhook, the sync cannot name the person who merged.
+    known = webhook_first or squash
+    assert outcomes == [("accepted", "github:octocat" if known else "github")]
+    assert await case.told() == [("writer", "suggestion_approved")]
+
+
+@pytest.mark.asyncio
+async def test_repeated_events_record_one_outcome(case: Case) -> None:
+    payload = case.merge_on_github()
+    for _ in range(2):
+        await case.webhook(payload)
+        await case.sync()
+
+    assert await case.outcomes() == [("accepted", "github:octocat")]
+    assert len(await case.told()) == 1
+
+
+@pytest.mark.asyncio
+async def test_outbound_only_mirror_leaves_the_suggestion_open(
+    case: Case, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(settings, "github_mirror_outbound_only", True)
+
+    await case.webhook(case.merge_on_github())
+    await case.sync()
+
+    assert await case.state() == ("submitted", "merged")
+    assert await case.outcomes() == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("squash", [False, True])
+async def test_edits_github_never_saw_keep_the_suggestion_open(case: Case, squash: bool) -> None:
+    payload = case.merge_on_github(squash=squash)
+    case.save(MORE)
+
+    await case.webhook(payload)
+    await case.sync()
+
+    assert (await case.state())[0] == "submitted"
+    assert await case.outcomes() == []

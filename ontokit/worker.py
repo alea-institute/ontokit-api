@@ -1293,6 +1293,15 @@ async def sync_github_integration(
         )
     else:
         logger.info("GitHub sync for project %s branch %s: %s", project_id, branch, sync_result)
+
+    from ontokit.services.suggestion_service import SuggestionService
+
+    try:
+        # Also when nothing moved: the merge's webhook may have arrived after its commits.
+        await SuggestionService(db, git_service).finish_landed_suggestions(project_id, branch)
+    except Exception:
+        logger.exception("Failed to resolve suggestions merged on GitHub for %s", project_id)
+        await db.rollback()
     return GITHUB_SYNC_SYNCED
 
 

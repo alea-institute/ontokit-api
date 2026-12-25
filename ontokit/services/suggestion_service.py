@@ -14,7 +14,7 @@ from uuid import UUID
 from fastapi import HTTPException, status
 from rdflib import BNode, Graph, Literal, URIRef
 from rdflib.namespace import OWL, RDF, RDFS
-from sqlalchemy import or_, select, update
+from sqlalchemy import ColumnElement, and_, or_, select, update
 from sqlalchemy.exc import IntegrityError, InvalidRequestError
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
@@ -68,7 +68,11 @@ from ontokit.services.commit_identity import CommitIdentityService
 from ontokit.services.embedding_service import EmbeddingBudgetExceeded, EmbeddingPricingUnavailable
 from ontokit.services.notification_service import NotificationService
 from ontokit.services.project_access_policy import require_visible_project
-from ontokit.services.pull_request_service import PullRequestService, get_pull_request_service
+from ontokit.services.pull_request_service import (
+    GITHUB_ACTOR,
+    PullRequestService,
+    get_pull_request_service,
+)
 from ontokit.services.rdf_utils import get_entity_type
 from ontokit.services.trust_rate_limiter import (
     TrustLimiterRedis,
@@ -283,6 +287,33 @@ def _fit_suggestion_pr_description(
     overflow = len(body) - MAX_TEXT_BODY_LENGTH
     keep = max(len(summary_text) - overflow - 1, 0)
     return render(summary_text[:keep] + "…", lines)[:MAX_TEXT_BODY_LENGTH]
+
+
+# Statuses in which a suggestion still waits for its author or a reviewer.
+_UNRESOLVED_STATUSES = (
+    SuggestionSessionStatus.ACTIVE.value,
+    SuggestionSessionStatus.SUBMITTED.value,
+    SuggestionSessionStatus.AUTO_SUBMITTED.value,
+    SuggestionSessionStatus.CHANGES_REQUESTED.value,
+)
+
+
+def _merged_outside_ontokit() -> ColumnElement[bool]:
+    """Match pull requests that GitHub merged, or may have merged without telling us.
+
+    A merge made here names its user, and records the suggestion's outcome itself.
+    """
+    return or_(
+        PullRequest.status == PRStatus.OPEN.value,
+        and_(
+            PullRequest.status == PRStatus.MERGED.value,
+            or_(
+                PullRequest.merged_by.is_(None),
+                PullRequest.merged_by == GITHUB_ACTOR,
+                PullRequest.merged_by.like(f"{GITHUB_ACTOR}:%"),
+            ),
+        ),
+    )
 
 
 class SuggestionService:
@@ -2002,19 +2033,86 @@ class SuggestionService:
             select(SuggestionSession)
             .where(
                 SuggestionSession.pr_id == pull_request_id,
-                SuggestionSession.status.in_(
-                    [
-                        SuggestionSessionStatus.ACTIVE.value,
-                        SuggestionSessionStatus.SUBMITTED.value,
-                        SuggestionSessionStatus.AUTO_SUBMITTED.value,
-                        SuggestionSessionStatus.CHANGES_REQUESTED.value,
-                    ]
-                ),
+                SuggestionSession.status.in_(_UNRESOLVED_STATUSES),
             )
             .execution_options(populate_existing=True)
         )
         if session is not None:
             await self._mark_merged(project, session, user)
+
+    async def finish_github_merge(self, project_id: UUID, pull_request: PullRequest) -> bool:
+        """Resolve the suggestion behind a pull request that GitHub merged.
+
+        Only work that reached the canonical branch counts: an outbound-only mirror
+        never brings GitHub's merge back, and accepting it would lose the edit.
+        The caller holds the source branch lock and commits.
+        """
+        if not self._work_landed(project_id, pull_request):
+            return False
+        project = await self._get_project(project_id)
+        actor = pull_request.merged_by or GITHUB_ACTOR
+        name = actor.removeprefix(f"{GITHUB_ACTOR}:") if ":" in actor else "GitHub"
+        await self.finish_merged_suggestion(
+            project, pull_request.id, CurrentUser(id=actor, name=name)
+        )
+        return True
+
+    async def finish_landed_suggestions(self, project_id: UUID, branch: str) -> int:
+        """Resolve open suggestions whose work a sync brought into ``branch``."""
+        rows = await self.db.scalars(
+            select(PullRequest)
+            .join(SuggestionSession, SuggestionSession.pr_id == PullRequest.id)
+            .where(
+                PullRequest.project_id == project_id,
+                PullRequest.target_branch == branch,
+                SuggestionSession.status.in_(_UNRESOLVED_STATUSES),
+                SuggestionSession.changes_count > 0,
+                _merged_outside_ontokit(),
+            )
+        )
+        candidates = [(pr.id, pr.source_branch) for pr in rows if self._work_landed(project_id, pr)]
+        finished = 0
+        for pull_request_id, source_branch in candidates:
+            async with branch_write_lock(self.db, project_id, source_branch):
+                # Someone may have saved, approved, or merged since the first look.
+                pr = await self.db.scalar(
+                    select(PullRequest)
+                    .where(PullRequest.id == pull_request_id, _merged_outside_ontokit())
+                    .execution_options(populate_existing=True)
+                )
+                if pr is not None and self._work_landed(project_id, pr):
+                    if pr.status == PRStatus.OPEN.value:
+                        pr.status = PRStatus.MERGED.value
+                        pr.merged_at = datetime.now(UTC)
+                        pr.merged_by = GITHUB_ACTOR
+                    finished += await self.finish_github_merge(project_id, pr)
+                await self.db.commit()
+        return finished
+
+    def _work_landed(self, project_id: UUID, pull_request: PullRequest) -> bool:
+        """Tell whether the target branch contains a pull request's work."""
+        repository = self.git_service.get_repository(project_id)
+
+        def target_contains(commit: str) -> bool:
+            if repository.repo.get(commit) is None:
+                return False  # GitHub's commit never came here.
+            try:
+                return repository.get_merge_base(commit, pull_request.target_branch) == commit
+            except ValueError:
+                return False  # The target branch is gone.
+
+        try:
+            head = repository.get_branch_commit_hash(pull_request.source_branch)
+        except ValueError:
+            if pull_request.head_commit_hash is None:
+                return False
+            head = pull_request.head_commit_hash
+        if target_contains(head):
+            return True
+        # A squash or rebase leaves the branch behind. GitHub's own commit then proves
+        # the landing, unless the branch has gained edits that GitHub never saw.
+        merge = pull_request.merge_commit_hash
+        return bool(merge and head == pull_request.head_commit_hash and target_contains(merge))
 
     async def dismiss(
         self, project_id: UUID, session_id: str, user: CurrentUser, note: str | None = None
