@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 from unittest.mock import AsyncMock, MagicMock
 from uuid import UUID, uuid4
 
@@ -97,3 +98,25 @@ async def test_similar_entities(
     similar = await service.find_similar(small_project, "main", "http://example.org/0", limit=10)
 
     assert len(similar) == 10
+
+
+async def test_all_zero_vectors_do_not_hide_the_matches(
+    service: EmbeddingService, small_project: UUID, real_db_session: AsyncSession
+) -> None:
+    # Cosine distance to an all-zero vector is NaN, which PostgreSQL sorts above any number.
+    await real_db_session.execute(
+        text(
+            "UPDATE entity_embeddings SET embedding = CAST(:vector AS vector)"
+            " WHERE project_id = :project_id AND CAST(label AS integer) >= 900"
+        ),
+        {"vector": str([0.0] * DIMENSIONS), "project_id": small_project},
+    )
+
+    response = await service.semantic_search(small_project, "main", "lease", limit=20)
+    across = await service.semantic_search_all_branches(small_project, "lease", limit=20)
+    similar = await service.find_similar(small_project, "main", "http://example.org/0", limit=10)
+
+    assert len(response.results) == 20
+    assert len(similar) == 10
+    assert len(across) == 20
+    assert all(math.isfinite(result.score) for result in across)
