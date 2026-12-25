@@ -534,6 +534,8 @@ class BareOntologyRepository:
         to_commit = self._resolve_ref(to_version)
 
         diff = self.repo.diff(from_commit.tree, to_commit.tree)  # type: ignore[call-overload]
+        # Without this a moved file shows as one whole file removed and one added.
+        diff.find_similar()
 
         changes: list[FileChange] = []
         total_additions = 0
@@ -552,17 +554,10 @@ class BareOntologyRepository:
             }
             change_type = status_map.get(delta.status, "M")
 
-            # Get patch text and count lines
-            patch_text = patch.text if hasattr(patch, "text") else None
-            additions = 0
-            deletions = 0
-
-            if patch_text:
-                for line in patch_text.split("\n"):
-                    if line.startswith("+") and not line.startswith("+++"):
-                        additions += 1
-                    elif line.startswith("-") and not line.startswith("---"):
-                        deletions += 1
+            # Git's own counts: a changed line may itself start with "++" or "--". Old
+            # files need not be UTF-8, and the patch must still be readable.
+            _, additions, deletions = patch.line_stats
+            patch_text = patch.data.decode("utf-8", errors="replace")
 
             total_additions += additions
             total_deletions += deletions
