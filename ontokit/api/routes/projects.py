@@ -32,7 +32,7 @@ from ontokit.core.config import settings
 from ontokit.core.constants import ONTOLOGY_INDEX_UPDATES_CHANNEL
 from ontokit.core.database import get_db
 from ontokit.core.encryption import decrypt_token
-from ontokit.core.limits import MAX_TURTLE_PAYLOAD_BYTES
+from ontokit.core.limits import MAX_BRANCH_NAME_LENGTH, MAX_TURTLE_PAYLOAD_BYTES
 from ontokit.git import (
     BranchHeadMismatchError,
     BranchNotFoundError,
@@ -1183,7 +1183,11 @@ async def save_branch_preference(
     project_id: UUID,
     service: Annotated[ProjectService, Depends(get_service)],
     user: RequiredUser,
-    branch: str = Query(..., description="Branch name to save as preference"),
+    branch: str = Query(
+        ...,
+        max_length=MAX_BRANCH_NAME_LENGTH,
+        description="Branch name to save as preference",
+    ),
 ) -> None:
     """Save the user's preferred branch for a project."""
     await service.set_branch_preference(project_id, user.id, branch)
