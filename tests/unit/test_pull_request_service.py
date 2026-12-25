@@ -1987,7 +1987,7 @@ class TestHandleGitHubPRWebhook:
         gh_result.scalar_one_or_none.return_value = integration
         pr_result = MagicMock()
         pr_result.scalar_one_or_none.return_value = pr
-        mock_db.execute.side_effect = [gh_result, pr_result]
+        mock_db.execute.side_effect = [gh_result, pr_result, MagicMock()]
 
         await service.handle_github_pr_webhook(PROJECT_ID, "closed", {"number": 42, "merged": True})
         assert pr.status == "merged"
@@ -2010,7 +2010,7 @@ class TestHandleGitHubPRWebhook:
         pr_result = MagicMock()
         pr_result.scalar_one_or_none.return_value = pr
 
-        mock_db.execute.side_effect = [gh_result, pr_result]
+        mock_db.execute.side_effect = [gh_result, pr_result, MagicMock()]
 
         await service.handle_github_pr_webhook(
             PROJECT_ID, "closed", {"number": 42, "merged": False}
