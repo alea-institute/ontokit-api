@@ -261,6 +261,15 @@ def _staged_snapshot_activation(job_id: UUID) -> Insert:
     return pg_insert(EntityEmbedding).from_select(active_columns, staged_snapshot)
 
 
+def _made_by_configured_model(
+    provider: EmbeddingProviderBase, config: ProjectEmbeddingConfig | None
+) -> bool:
+    return config is None or (config.provider, config.model_name) == (
+        provider.provider_name,
+        provider.model_id,
+    )
+
+
 class EmbeddingService:
     def __init__(self, db: AsyncSession):
         self._db = db
@@ -559,6 +568,17 @@ class EmbeddingService:
         )
         await self._db.commit()
 
+    async def _lock_config(self, project_id: UUID) -> ProjectEmbeddingConfig | None:
+        """Read the current settings and keep them unchanged until this transaction ends."""
+        result = await self._db.execute(
+            select(ProjectEmbeddingConfig)
+            .where(ProjectEmbeddingConfig.project_id == project_id)
+            .with_for_update()
+            # The session has an old copy.
+            .execution_options(populate_existing=True)
+        )
+        return result.scalar_one_or_none()
+
     async def _get_provider(self, project_id: UUID) -> "EmbeddingProviderBase":
         """Get the embedding provider for a project."""
         result = await self._db.execute(
@@ -710,18 +730,9 @@ class EmbeddingService:
                 # Changing the provider or model deletes every vector, and vectors of two
                 # models cannot be compared. Lock the settings before touching the live
                 # rows, in the order update_config takes them, and publish only if this
-                # snapshot still matches. populate_existing: the session has an old copy.
-                cfg_result = await self._db.execute(
-                    select(ProjectEmbeddingConfig)
-                    .where(ProjectEmbeddingConfig.project_id == project_id)
-                    .with_for_update()
-                    .execution_options(populate_existing=True)
-                )
-                cfg = cfg_result.scalar_one_or_none()
-                if cfg and (cfg.provider, cfg.model_name) != (
-                    provider.provider_name,
-                    provider.model_id,
-                ):
+                # snapshot still matches.
+                cfg = await self._lock_config(project_id)
+                if not _made_by_configured_model(provider, cfg):
                     raise RuntimeError(
                         "The embedding provider or model changed during the refresh; "
                         "generate the embeddings again"
@@ -896,7 +907,17 @@ class EmbeddingService:
                     }
 
                 async with branch_write_lock(self._db, project_id, branch):
-                    if repository is None or repository.get_branch_commit_hash(branch) == revision:
+                    branch_moved = (
+                        repository is not None
+                        and repository.get_branch_commit_hash(branch) != revision
+                    )
+                    # A model change deletes every vector, so one of the old model must
+                    # not come back.
+                    if not branch_moved and (
+                        provider is None
+                        or values is None
+                        or _made_by_configured_model(provider, await self._lock_config(project_id))
+                    ):
                         await self._db.execute(
                             _active_embedding_upsert(values)
                             if values is not None
@@ -910,9 +931,12 @@ class EmbeddingService:
                         break
                     await self._db.rollback()  # releases the cross-process lock
 
-                # The branch moved while this entity was embedded. Look again; the
-                # provider is called again only if the entity's own text changed.
-                graph, repository, revision = await self._load_branch_source(project_id, branch)
+                if branch_moved:
+                    # The branch moved while this entity was embedded. Look again; the
+                    # provider is called again only if the entity's own text changed.
+                    graph, repository, revision = await self._load_branch_source(project_id, branch)
+                else:
+                    provider = embedded = None  # embed again with the new model
 
     async def embed_single_entity(self, project_id: UUID, branch: str, entity_iri: str) -> None:
         """Refresh one entity's embedding."""

@@ -39,6 +39,9 @@ class FakeProvider:
             await FakeProvider.during_batch()
         return [[1.0, 0.0, 0.0] for _ in texts]
 
+    async def embed_text(self, text: str) -> list[float]:
+        return (await self.embed_batch([text]))[0]
+
 
 @pytest_asyncio.fixture
 async def project_id(
@@ -97,4 +100,24 @@ async def test_model_changed_during_generation_never_publishes_old_vectors(
 
     monkeypatch.setattr(FakeProvider, "during_batch", None)
     assert await service.embed_project(project_id, "main", uuid4())
+    assert await _models(real_db_session, project_id) == ["new"]
+
+
+@pytest.mark.asyncio
+async def test_model_changed_during_an_entity_refresh_uses_the_new_model(
+    real_db_session: AsyncSession, project_id: UUID, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    async def owner_switches_model_once() -> None:
+        monkeypatch.setattr(FakeProvider, "during_batch", None)
+        async with AsyncSession(real_db_session.bind, expire_on_commit=False) as other:
+            await EmbeddingService(other).update_config(
+                project_id, EmbeddingConfigUpdate(model_name="new")
+            )
+
+    monkeypatch.setattr(FakeProvider, "during_batch", staticmethod(owner_switches_model_once))
+
+    await EmbeddingService(real_db_session).embed_entities(
+        project_id, "main", ["http://example.org/Contract"]
+    )
+
     assert await _models(real_db_session, project_id) == ["new"]
