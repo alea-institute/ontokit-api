@@ -2196,7 +2196,10 @@ class SuggestionService:
                 review.status = ReviewStatus.COMMENTED.value
         session.status = new_status
         session.revision = (session.revision or 1) + 1
-        session.summary = summary
+        # As on a first submission: the inactivity sweep's system reason is not the
+        # contributor's note, so it stays out of the review UI.
+        auto = new_status == SuggestionSessionStatus.AUTO_SUBMITTED.value
+        session.summary = None if auto else (summary or None)
         session.reviewer_feedback = None
         session.reviewed_at = None
         session.reviewer_id = None
@@ -2212,7 +2215,7 @@ class SuggestionService:
             project_id=project.id,
             project_name=project.name,
             roles=["owner", "admin", "editor"],
-            notification_type="suggestion_submitted",
+            notification_type="suggestion_auto_submitted" if auto else "suggestion_submitted",
             title=f"Suggestion resubmitted (revision {session.revision})",
             body=summary[:200] if summary else None,
             target_id=str(session.pr_id),
