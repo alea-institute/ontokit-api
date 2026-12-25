@@ -590,6 +590,8 @@ class TestMergePullRequestExtended:
             _scalar_result(None),  # _get_github_integration
         ]
 
+        mock_db.scalar.return_value = None  # No suggestion stands behind this pull request.
+
         merge_req = PRMergeRequest()
         result = await service.merge_pull_request(PROJECT_ID, 1, merge_req, user)
 
