@@ -570,6 +570,7 @@ class PullRequestService:
                 )
 
             pr.status = PRStatus.CLOSED.value
+            await self._settle_closed_suggestion(pr, user)
 
             # The local transition is authoritative and commits before network I/O.
             await self.db.commit()
@@ -577,6 +578,14 @@ class PullRequestService:
         await self._sync_pull_request_to_github(project_id, pr)
 
         return await self._to_pr_response(pr, project_id)
+
+    async def _settle_closed_suggestion(self, pr: PullRequest, user: CurrentUser) -> None:
+        """Resolve the suggestion behind a pull request that is being closed on its own."""
+        from ontokit.services.suggestion_service import SuggestionService
+
+        await SuggestionService(self.db, self.git_service).settle_closed_pull_request(
+            pr.project_id, pr.id, user
+        )
 
     async def _close_pull_request_for_discard_already_locked(
         self, project_id: UUID, pr_number: int, source_branch: str
@@ -1097,6 +1106,10 @@ class PullRequestService:
                 status_code=status.HTTP_409_CONFLICT,
                 detail="Another open pull request already exists for this source branch",
             ) from exc
+
+        from ontokit.services.suggestion_service import SuggestionService
+
+        await SuggestionService(self.db, self.git_service).restore_reopened_suggestion(pr.id)
 
     async def merge_pull_request(
         self,
@@ -2412,6 +2425,9 @@ class PullRequestService:
                             await self._record_github_merge(project_id, pr, pr_data)
                         else:
                             pr.status = PRStatus.CLOSED.value
+                            await self._settle_closed_suggestion(
+                                pr, CurrentUser(id=GITHUB_ACTOR, name="GitHub")
+                            )
                     await self.db.commit()
 
         elif action == "reopened":

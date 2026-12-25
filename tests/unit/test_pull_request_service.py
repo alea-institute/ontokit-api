@@ -191,7 +191,7 @@ def mock_db() -> AsyncMock:
     session.add = Mock()
     session.merge = AsyncMock(side_effect=lambda instance: instance)
     session.delete = AsyncMock()
-    session.scalar = AsyncMock()
+    session.scalar = AsyncMock(return_value=None)
     return session
 
 
