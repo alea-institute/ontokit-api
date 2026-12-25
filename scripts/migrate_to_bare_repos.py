@@ -41,6 +41,11 @@ def is_bare_repo(path: Path) -> bool:
     return (path / "HEAD").is_file() and not (path / ".git").exists()
 
 
+def _refs(repo: pygit2.Repository) -> dict[str, str]:
+    """Map each ref to the commit or ref it points at."""
+    return {name: str(repo.lookup_reference(name).target) for name in repo.references}
+
+
 def migrate_repo_to_bare(
     source_path: Path,
     target_path: Path,
@@ -65,15 +70,23 @@ def migrate_repo_to_bare(
         # Clone the working-directory repo to a bare repo
         logger.info(f"Cloning {source_path} to bare repo {target_path}")
 
-        # Use pygit2 to clone as bare
-        pygit2.clone_repository(
-            str(source_path),
-            str(target_path),
-            bare=True,
-        )
+        # Copy every ref under its own name. A clone would keep only the checked-out
+        # branch and file the others under refs/remotes/origin.
+        source_repo = pygit2.Repository(str(source_path))
+        bare_repo = pygit2.init_repository(str(target_path), bare=True)
+        bare_repo.remotes.create_anonymous(str(source_path)).fetch(["+refs/*:refs/*"])
+        for remote in source_repo.remotes:
+            if remote.name and remote.url:
+                bare_repo.remotes.create(remote.name, remote.url)
+        if source_repo.head_is_detached:
+            bare_repo.set_head(source_repo.head.target)
+        else:
+            bare_repo.set_head(source_repo.lookup_reference("HEAD").target)
 
-        # Verify the clone
-        bare_repo = pygit2.Repository(str(target_path))
+        # Verify the copy: the caller may delete the source next
+        lost = _refs(source_repo).items() - _refs(bare_repo).items()
+        if lost:
+            raise RuntimeError(f"Refs not copied: {sorted(name for name, _ in lost)}")
 
         # Count branches
         branch_count = sum(1 for ref in bare_repo.references if ref.startswith("refs/heads/"))
@@ -162,6 +175,12 @@ def migrate_all_repos(
 
                 # Remove old repo if not keeping
                 if not dry_run and not keep_old:
+                    if pygit2.Repository(str(item)).status():
+                        logger.warning(
+                            f"Keeping {item}: it has uncommitted changes, "
+                            "which a bare repository cannot hold"
+                        )
+                        continue
                     logger.info(f"Removing old working-directory repo: {item}")
                     shutil.rmtree(item)
             else:
