@@ -114,17 +114,16 @@ class ConsistencyCheckResult(BaseModel):
         default=None,
         description="Commit whose content was checked. Null when unknown.",
     )
+
+
+class LatestConsistencyCheck(ConsistencyCheckResult):
     is_current: bool | None = Field(
         default=None,
         description=(
             "Whether the branch still points at `commit_hash`. False means that the ontology "
-            "has changed since. Null when no check is stored, when its commit is unknown, "
-            "and in a job's own result."
+            "has changed since. Null when no check is stored or its commit is unknown."
         ),
     )
-
-
-class LatestConsistencyCheck(ConsistencyCheckResult):
     last_run: LastRun = Field(..., description=_LAST_RUN_DESCRIPTION)
 
 
@@ -164,17 +163,16 @@ class DuplicateDetectionResult(BaseModel):
         default=None,
         description="Commit whose content was checked. Null when unknown.",
     )
+
+
+class LatestDuplicateDetection(DuplicateDetectionResult):
     is_current: bool | None = Field(
         default=None,
         description=(
             "Whether the branch still points at `commit_hash`. False means that the ontology "
-            "has changed since. Null when no check is stored, when its commit is unknown, "
-            "and in a job's own result."
+            "has changed since. Null when no check is stored or its commit is unknown."
         ),
     )
-
-
-class LatestDuplicateDetection(DuplicateDetectionResult):
     last_run: LastRun = Field(..., description=_LAST_RUN_DESCRIPTION)
 
 
