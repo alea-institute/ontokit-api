@@ -737,6 +737,22 @@ class SuggestionService:
 
     # --- Public methods ---
 
+    def _create_suggestion_branch(self, project: Project, branch: str) -> None:
+        try:
+            self.git_service.create_branch(project.id, branch)
+        except Exception as e:
+            if not project.source_file_path:
+                # Nothing to branch from until someone adds an ontology.
+                raise HTTPException(
+                    status_code=status.HTTP_400_BAD_REQUEST,
+                    detail="Project does not have an ontology file",
+                ) from e
+            logger.error(f"Failed to create suggestion branch: {e}")
+            raise HTTPException(
+                status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+                detail="Failed to create suggestion branch",
+            ) from e
+
     async def create_session(
         self, project_id: UUID, user: CurrentUser
     ) -> SuggestionSessionResponse:
@@ -771,14 +787,7 @@ class SuggestionService:
         beacon_token = create_beacon_token(session_id)
 
         # Create the git branch
-        try:
-            self.git_service.create_branch(project_id, branch)
-        except Exception as e:
-            logger.error(f"Failed to create suggestion branch: {e}")
-            raise HTTPException(
-                status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-                detail="Failed to create suggestion branch",
-            ) from e
+        self._create_suggestion_branch(project, branch)
 
         # Create the database record
         db_session = SuggestionSession(
@@ -2685,14 +2694,7 @@ class SuggestionService:
         anon_user_id = f"anonymous-{secrets.token_hex(6)}"
 
         # Create the git branch
-        try:
-            self.git_service.create_branch(project_id, branch)
-        except Exception as e:
-            logger.error(f"Failed to create anonymous suggestion branch: {e}")
-            raise HTTPException(
-                status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-                detail="Failed to create suggestion branch",
-            ) from e
+        self._create_suggestion_branch(project, branch)
 
         # Create the database record
         db_session = SuggestionSession(

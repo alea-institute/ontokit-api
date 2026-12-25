@@ -2622,8 +2622,9 @@ class TestCreateSessionEdgeCases:
         mock_db: AsyncMock,
         mock_git: MagicMock,
     ) -> None:
-        """Raises 500 when git branch creation fails."""
+        """Raises 500 when git branch creation fails although there is an ontology."""
         project = _make_project()
+        project.source_file_path = "projects/ontology.ttl"
 
         mock_project_result = MagicMock()
         mock_project_result.scalar_one_or_none.return_value = project
