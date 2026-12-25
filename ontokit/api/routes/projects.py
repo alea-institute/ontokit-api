@@ -30,7 +30,12 @@ from ontokit.core.constants import ONTOLOGY_INDEX_UPDATES_CHANNEL
 from ontokit.core.database import get_db
 from ontokit.core.encryption import decrypt_token
 from ontokit.core.limits import MAX_TURTLE_PAYLOAD_BYTES
-from ontokit.git import BranchHeadMismatchError, GitRepositoryService, get_git_service
+from ontokit.git import (
+    BranchHeadMismatchError,
+    BranchNotFoundError,
+    GitRepositoryService,
+    get_git_service,
+)
 from ontokit.models.branch_metadata import BranchMetadata
 from ontokit.models.pull_request import GitHubIntegration, PRStatus, PullRequest
 from ontokit.models.user_github_token import UserGitHubToken
@@ -1200,24 +1205,38 @@ async def create_branch(
             detail="No repository found for this project",
         )
 
-    try:
-        from_ref = branch.from_branch or "HEAD"
-        result = git.create_branch(project_id, branch.name, from_ref)
-    except Exception as e:
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail=f"Could not create branch: {e}",
-        ) from e
+    async with branch_write_lock(db, project_id, branch.name):
+        try:
+            from_ref = branch.from_branch or "HEAD"
+            result = git.create_branch(project_id, branch.name, from_ref)
+        except Exception as e:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail=f"Could not create branch: {e}",
+            ) from e
 
-    # Record branch metadata (who created this branch)
-    metadata = BranchMetadata(
-        project_id=project_id,
-        branch_name=result.name,
-        created_by_id=user.id,
-        created_by_name=user.name,
-    )
-    db.add(metadata)
-    await db.commit()
+        # Record who created this branch. A branch deleted outside this API
+        # leaves its old record behind, which must not block or own the new one.
+        try:
+            await db.execute(
+                sa_delete(BranchMetadata).where(
+                    BranchMetadata.project_id == project_id,
+                    BranchMetadata.branch_name == result.name,
+                )
+            )
+            db.add(
+                BranchMetadata(
+                    project_id=project_id,
+                    branch_name=result.name,
+                    created_by_id=user.id,
+                    created_by_name=user.name,
+                )
+            )
+            await db.commit()
+        except Exception:
+            # Without its record the creator could not delete this branch.
+            git.delete_branch(project_id, result.name, force=True)
+            raise
 
     return BranchInfo(
         name=result.name,
@@ -1315,7 +1334,8 @@ async def delete_branch(
     project = await service.get(project_id, user)
 
     # Check if user has at least editor role
-    if project.user_role not in ("owner", "admin", "editor"):
+    is_privileged = project.is_superadmin or project.user_role in ("owner", "admin")
+    if not is_privileged and project.user_role != "editor":
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
             detail="Must be an editor or higher to delete branches",
@@ -1328,63 +1348,78 @@ async def delete_branch(
             detail="No repository found for this project",
         )
 
-    # Block deletion if branch has an open pull request
-    open_pr_count = await db.scalar(
-        select(sa_func.count()).where(
-            PullRequest.project_id == project_id,
-            PullRequest.source_branch == branch_name,
-            PullRequest.status == PRStatus.OPEN,
-        )
-    )
-    if open_pr_count and open_pr_count > 0:
-        raise HTTPException(
-            status_code=status.HTTP_409_CONFLICT,
-            detail="Cannot delete branch: it has an open pull request",
-        )
-
-    # Author check for editors (non-admin/non-owner)
-    is_privileged = project.is_superadmin or project.user_role in ("owner", "admin")
-    if not is_privileged:
-        meta = await db.scalar(
-            select(BranchMetadata).where(
-                BranchMetadata.project_id == project_id,
-                BranchMetadata.branch_name == branch_name,
+    # Opening a pull request takes this lock, so the check below stays true
+    # until the branch is gone.
+    async with branch_write_lock(db, project_id, branch_name):
+        # Block deletion if branch has an open pull request
+        open_pr_count = await db.scalar(
+            select(sa_func.count()).where(
+                PullRequest.project_id == project_id,
+                PullRequest.source_branch == branch_name,
+                PullRequest.status == PRStatus.OPEN,
             )
         )
-        if not meta or meta.created_by_id != user.id:
+        if open_pr_count and open_pr_count > 0:
             raise HTTPException(
-                status_code=status.HTTP_403_FORBIDDEN,
-                detail="You can only delete branches you created",
+                status_code=status.HTTP_409_CONFLICT,
+                detail="Cannot delete branch: it has an open pull request",
             )
 
-    try:
-        git.delete_branch(project_id, branch_name, force=force)
-    except ValueError as e:
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail=str(e),
-        ) from e
-    except KeyError as e:
-        raise HTTPException(
-            status_code=status.HTTP_404_NOT_FOUND,
-            detail=f"Branch not found: {branch_name}",
-        ) from e
+        # Author check for editors (non-admin/non-owner)
+        if not is_privileged:
+            meta = await db.scalar(
+                select(BranchMetadata).where(
+                    BranchMetadata.project_id == project_id,
+                    BranchMetadata.branch_name == branch_name,
+                )
+            )
+            if not meta or meta.created_by_id != user.id:
+                raise HTTPException(
+                    status_code=status.HTTP_403_FORBIDDEN,
+                    detail="You can only delete branches you created",
+                )
 
-    # Clean up branch metadata
-    await db.execute(
-        sa_delete(BranchMetadata).where(
-            BranchMetadata.project_id == project_id,
-            BranchMetadata.branch_name == branch_name,
-        )
-    )
+        head: str | None = None
+        with contextlib.suppress(ValueError):
+            head = git.get_repository(project_id).get_branch_commit_hash(branch_name)
+        try:
+            git.delete_branch(project_id, branch_name, force=force)
+        except (BranchNotFoundError, KeyError) as e:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail=f"Branch not found: {branch_name}",
+            ) from e
+        except ValueError as e:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail=str(e),
+            ) from e
 
-    # Clean up ontology index for deleted branch
-    try:
-        await index_service.delete_branch_index(project_id, branch_name, auto_commit=False)
-    except Exception:
-        logger.warning("Failed to clean up ontology index for deleted branch", exc_info=True)
+        try:
+            # Clean up branch metadata
+            await db.execute(
+                sa_delete(BranchMetadata).where(
+                    BranchMetadata.project_id == project_id,
+                    BranchMetadata.branch_name == branch_name,
+                )
+            )
 
-    await db.commit()
+            # Clean up ontology index for deleted branch
+            try:
+                async with db.begin_nested():
+                    await index_service.delete_branch_index(
+                        project_id, branch_name, auto_commit=False
+                    )
+            except Exception:
+                logger.warning(
+                    "Failed to clean up ontology index for deleted branch", exc_info=True
+                )
+
+            await db.commit()
+        except Exception:
+            if head is not None:
+                git.create_branch(project_id, branch_name, from_ref=head)
+            raise
 
 
 # Source content endpoints

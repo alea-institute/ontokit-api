@@ -10,6 +10,7 @@ from ontokit.git.bare_repository import (
     BareOntologyRepository,
     BranchHeadMismatchError,
     BranchInfo,
+    BranchNotFoundError,
     CommitInfo,
     DiffInfo,
     FileChange,
@@ -29,6 +30,7 @@ __all__ = [
     "BareGitRepositoryService",
     "BareOntologyRepository",
     "BranchHeadMismatchError",
+    "BranchNotFoundError",
     "get_bare_git_service",
     # Backward-compatible aliases
     "GitRepositoryService",
