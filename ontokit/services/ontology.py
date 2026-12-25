@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 from collections import deque
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, cast
@@ -273,6 +274,8 @@ class OntologyService:
     def __init__(self, storage: StorageService | None = None) -> None:
         self._storage = storage
         self._graphs: dict[tuple[UUID, str], Graph] = {}
+        # Branch head each cached graph was read at, so readers can spot a newer commit.
+        self._revisions: dict[tuple[UUID, str], str] = {}
 
     async def serialize(
         self, ontology_id: UUID, format: str = "turtle", branch: str = "main"
@@ -920,7 +923,11 @@ class OntologyService:
     # Helper methods
 
     async def load_from_storage(
-        self, project_id: UUID, source_file_path: str, branch: str = "main"
+        self,
+        project_id: UUID,
+        source_file_path: str,
+        branch: str = "main",
+        revision: str | None = None,
     ) -> Graph:
         """
         Load an ontology from MinIO storage.
@@ -929,6 +936,7 @@ class OntologyService:
             project_id: The project UUID (used for caching)
             source_file_path: The full path in MinIO (e.g., "ontokit/projects/{id}/ontology.owl")
             branch: The branch name (used for cache key)
+            revision: The branch head this copy stands in for, when git has one
 
         Returns:
             The parsed RDF graph
@@ -960,7 +968,7 @@ class OntologyService:
         graph.parse(data=content.decode("utf-8"), format=rdf_format)
 
         # Cache the graph with branch key
-        self._graphs[(project_id, branch)] = graph
+        self._cache(project_id, branch, graph, revision)
         return graph
 
     async def load_from_git(
@@ -988,15 +996,30 @@ class OntologyService:
         if not rdf_format:
             raise ValueError(f"Unsupported file format: {ext}")
 
-        # Read file content from git branch
+        # Take the head before the file: if a commit lands in between, the recorded
+        # head is the older one and the next reader loads the graph again.
+        revision = git_service.get_repository(project_id).get_branch_commit_hash(branch)
         content = git_service.get_file_from_branch(project_id, branch, filename)
 
-        graph = Graph()
-        graph.parse(data=content.decode("utf-8"), format=rdf_format)
+        def parse() -> Graph:
+            parsed = Graph()
+            parsed.parse(data=content.decode("utf-8"), format=rdf_format)
+            return parsed
+
+        # Parsing a large ontology takes seconds; keep other requests moving.
+        graph = await asyncio.to_thread(parse)
 
         # Cache with branch key
-        self._graphs[(project_id, branch)] = graph
+        self._cache(project_id, branch, graph, revision)
         return graph
+
+    def _cache(self, project_id: UUID, branch: str, graph: Graph, revision: str | None) -> None:
+        key = (project_id, branch)
+        self._graphs[key] = graph
+        if revision is None:
+            self._revisions.pop(key, None)
+        else:
+            self._revisions[key] = revision
 
     async def _get_graph(self, ontology_id: UUID, branch: str = "main") -> Graph:
         """Get the cached RDF graph for a project and branch."""
@@ -1010,7 +1033,7 @@ class OntologyService:
 
     def set_graph(self, project_id: UUID, branch: str, graph: Graph) -> None:
         """Inject a pre-parsed graph into the cache (for testing/benchmarks)."""
-        self._graphs[(project_id, branch)] = graph
+        self._cache(project_id, branch, graph, None)
 
     async def get_graph(self, ontology_id: UUID, branch: str = "main") -> Graph:
         """Get the cached RDF graph for a project and branch.
@@ -1019,9 +1042,19 @@ class OntologyService:
         """
         return await self._get_graph(ontology_id, branch)
 
-    def is_loaded(self, project_id: UUID, branch: str = "main") -> bool:
-        """Check if a project's ontology graph is loaded in memory for a given branch."""
-        return (project_id, branch) in self._graphs
+    def is_loaded(
+        self, project_id: UUID, branch: str = "main", revision: str | None = None
+    ) -> bool:
+        """Check if a project's ontology graph is loaded in memory for a given branch.
+
+        With ``revision``, the graph must also have been loaded at that branch head.
+        Every writer moves the head (saves, merges, suggestions, remote sync, and jobs in
+        other processes), so this is the only check that notices all of them.
+        """
+        key = (project_id, branch)
+        if key not in self._graphs:
+            return False
+        return revision is None or self._revisions.get(key) == revision
 
     def unload(self, project_id: UUID, branch: str | None = None) -> None:
         """Remove a project's ontology graph from memory.
@@ -1033,8 +1066,10 @@ class OntologyService:
             keys_to_remove = [k for k in self._graphs if k[0] == project_id]
             for k in keys_to_remove:
                 del self._graphs[k]
+                self._revisions.pop(k, None)
         else:
             self._graphs.pop((project_id, branch), None)
+            self._revisions.pop((project_id, branch), None)
 
     async def _class_to_response(
         self,
