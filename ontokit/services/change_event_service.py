@@ -1,5 +1,6 @@
 """Change event service — track entity modifications from graph diffs."""
 
+import asyncio
 import json
 import logging
 import re
@@ -19,9 +20,11 @@ from rdflib.compare import isomorphic
 from rdflib.namespace import OWL, RDF, RDFS, SKOS
 from rdflib.term import Node
 from sqlalchemy import Boolean, String, case, func, literal, or_, select
+from sqlalchemy.dialects.postgresql import ARRAY, aggregate_order_by
 from sqlalchemy.exc import CompileError
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.ext.compiler import compiles
+from sqlalchemy.orm import InstrumentedAttribute
 from sqlalchemy.sql import ColumnElement
 from sqlalchemy.sql.compiler import SQLCompiler
 from sqlalchemy.sql.functions import FunctionElement
@@ -598,6 +601,15 @@ def _item_events_query(filters: list[ColumnElement[bool]], entity_iris: list[str
     )
 
 
+def _latest(column: InstrumentedAttribute[Any]) -> ColumnElement[Any]:
+    """Aggregate a column to its newest known value within each group."""
+    ordered = aggregate_order_by(
+        column, EntityChangeEvent.created_at.desc(), EntityChangeEvent.id.desc()
+    )
+    values = func.array_agg(ordered, type_=ARRAY(String)).filter(column.is_not(None))
+    return values[1]
+
+
 def _literal_values(graph: Graph, uri: URIRef, predicate: URIRef) -> list[str]:
     return sorted(str(o) for o in graph.objects(uri, predicate) if isinstance(o, RDFLiteral))
 
@@ -682,6 +694,75 @@ def _get_declared_entities(graph: Graph) -> dict[str, str]:
     return entities
 
 
+@dataclass(frozen=True)
+class _ModifiedEntity:
+    iri: str
+    entity_type: str
+    event_type: ChangeEventType
+    changed_fields: list[str]
+    old_values: dict[str, object]
+    new_values: dict[str, object]
+
+
+@dataclass(frozen=True)
+class _GraphDiff:
+    old_entities: dict[str, str]
+    new_entities: dict[str, str]
+    modified: list[_ModifiedEntity]
+
+
+def _created_texts(graph: Graph, iris: set[str]) -> dict[str, dict[str, list[str]]]:
+    return {
+        iri: {
+            "labels": _literal_values(graph, URIRef(iri), RDFS.label),
+            "definitions": _literal_values(graph, URIRef(iri), SKOS.definition),
+        }
+        for iri in iris
+    }
+
+
+def _diff_graphs(old_graph: Graph, new_graph: Graph) -> _GraphDiff:
+    """Compare two graphs without touching the database, so a thread can run it.
+
+    Values of created and deleted entities stay out: a first import has thousands, and
+    the caller reads them one at a time to bound memory.
+    """
+    old_entities = _get_declared_entities(old_graph)
+    new_entities = _get_declared_entities(new_graph)
+    modified = []
+    for iri in old_entities.keys() & new_entities.keys():
+        uri = URIRef(iri)
+        etype = new_entities[iri]
+        old_values = _entity_values(old_graph, uri, etype)
+        new_values = _entity_values(new_graph, uri, etype)
+        changed_fields = [field for field in old_values if old_values[field] != new_values[field]]
+        old_vals: dict[str, object] = {field: old_values[field] for field in changed_fields}
+        new_vals: dict[str, object] = {field: new_values[field] for field in changed_fields}
+
+        if _other_statements_changed(old_graph, new_graph, uri, etype, changed_fields):
+            changed_fields.append("other")
+
+        if not changed_fields:
+            continue
+
+        # Determine event type
+        if "labels" in changed_fields and len(changed_fields) == 1:
+            event_type = ChangeEventType.RENAME
+        elif "parents" in changed_fields and len(changed_fields) == 1:
+            event_type = ChangeEventType.REPARENT
+        elif "deprecated" in changed_fields:
+            event_type = ChangeEventType.DEPRECATE
+        else:
+            event_type = ChangeEventType.UPDATE
+        modified.append(_ModifiedEntity(iri, etype, event_type, changed_fields, old_vals, new_vals))
+
+    return _GraphDiff(old_entities=old_entities, new_entities=new_entities, modified=modified)
+
+
+def _on_branch(branch: str | None) -> list[ColumnElement[bool]]:
+    return [] if branch is None else [EntityChangeEvent.branch == branch]
+
+
 class ChangeEventService:
     def __init__(self, db: AsyncSession):
         self._db = db
@@ -744,8 +825,9 @@ class ChangeEventService:
     ) -> list[EntityChangeEvent]:
         """Compare two RDFLib graphs and generate change events."""
         old_graph = old_graph if old_graph is not None else Graph()
-        old_entities = _get_declared_entities(old_graph)
-        new_entities = _get_declared_entities(new_graph)
+        # Comparing two large graphs takes seconds; keep other requests moving.
+        diff = await asyncio.to_thread(_diff_graphs, old_graph, new_graph)
+        old_entities, new_entities = diff.old_entities, diff.new_entities
         skipped = ChangeEventSkips() if skips is None else skips
 
         def fits_column(iri: str) -> bool:
@@ -786,13 +868,7 @@ class ChangeEventService:
         created_iris = {iri for iri in new_iris - old_iris if fits_column(iri)}
         origins: dict[str, dict[str, str | None]] = {}
         if origin_resolver is not None and created_iris:
-            created = {
-                iri: {
-                    "labels": _literal_values(new_graph, URIRef(iri), RDFS.label),
-                    "definitions": _literal_values(new_graph, URIRef(iri), SKOS.definition),
-                }
-                for iri in created_iris
-            }
+            created = await asyncio.to_thread(_created_texts, new_graph, created_iris)
             try:
                 # Roll back a failed ledger query without poisoning the event transaction.
                 async with self._db.begin_nested():
@@ -843,46 +919,22 @@ class ChangeEventService:
             )
 
         # Modified entities
-        for iri in old_iris & new_iris:
-            uri = URIRef(iri)
-            etype = new_entities[iri]
-            old_values = _entity_values(old_graph, uri, etype)
-            new_values = _entity_values(new_graph, uri, etype)
-            changed_fields = [
-                field for field in old_values if old_values[field] != new_values[field]
-            ]
-            old_vals: dict[str, object] = {field: old_values[field] for field in changed_fields}
-            new_vals: dict[str, object] = {field: new_values[field] for field in changed_fields}
-
-            if _other_statements_changed(old_graph, new_graph, uri, etype, changed_fields):
-                changed_fields.append("other")
-
-            if not changed_fields or not fits_column(iri):
+        for change in diff.modified:
+            if not fits_column(change.iri):
                 continue
-
-            # Determine event type
-            if "labels" in changed_fields and len(changed_fields) == 1:
-                event_type = ChangeEventType.RENAME
-            elif "parents" in changed_fields and len(changed_fields) == 1:
-                event_type = ChangeEventType.REPARENT
-            elif "deprecated" in changed_fields:
-                event_type = ChangeEventType.DEPRECATE
-            else:
-                event_type = ChangeEventType.UPDATE
-
             await append(
                 await self.record_event(
                     project_id,
                     branch,
-                    iri,
-                    etype,
-                    event_type,
+                    change.iri,
+                    change.entity_type,
+                    change.event_type,
                     user_id,
                     user_name,
                     commit_hash,
-                    changed_fields,
-                    old_vals or None,
-                    new_vals or None,
+                    change.changed_fields,
+                    change.old_values or None,
+                    change.new_values or None,
                     origin=default_origin,
                 )
             )
@@ -1103,7 +1155,7 @@ class ChangeEventService:
                 EntityChangeEvent.project_id == project_id,
                 EntityChangeEvent.entity_iri == entity_iri,
             )
-            .order_by(EntityChangeEvent.created_at.desc())
+            .order_by(EntityChangeEvent.created_at.desc(), EntityChangeEvent.id.desc())
             .limit(limit)
         )
         if branch:
@@ -1133,19 +1185,26 @@ class ChangeEventService:
             total=total,
         )
 
-    async def get_activity(self, project_id: UUID, days: int = 30) -> ProjectActivity:
+    async def get_activity(
+        self, project_id: UUID, days: int = 30, branch: str | None = None
+    ) -> ProjectActivity:
+        """Count changes by day and by editor.
 
+        ``branch`` limits the counts to one branch. Work done on a branch is recorded
+        there and again where it lands, so counting every branch counts it twice.
+        """
         cutoff = datetime.now(UTC) - timedelta(days=days)
 
         # Daily counts
         daily_q = (
             select(
-                func.date_trunc("day", EntityChangeEvent.created_at).label("day"),
+                func.date_trunc("day", EntityChangeEvent.created_at, "UTC").label("day"),
                 func.count().label("cnt"),
             )
             .where(
                 EntityChangeEvent.project_id == project_id,
                 EntityChangeEvent.created_at >= cutoff,
+                *_on_branch(branch),
             )
             .group_by("day")
             .order_by("day")
@@ -1162,6 +1221,7 @@ class ChangeEventService:
             .where(
                 EntityChangeEvent.project_id == project_id,
                 EntityChangeEvent.created_at >= cutoff,
+                *_on_branch(branch),
             )
         )
         total = (await self._db.execute(total_q)).scalar() or 0
@@ -1170,15 +1230,16 @@ class ChangeEventService:
         editors_q = (
             select(
                 EntityChangeEvent.user_id,
-                EntityChangeEvent.user_name,
+                _latest(EntityChangeEvent.user_name).label("user_name"),
                 func.count().label("cnt"),
             )
             .where(
                 EntityChangeEvent.project_id == project_id,
                 EntityChangeEvent.created_at >= cutoff,
+                *_on_branch(branch),
             )
-            .group_by(EntityChangeEvent.user_id, EntityChangeEvent.user_name)
-            .order_by(func.count().desc())
+            .group_by(EntityChangeEvent.user_id)
+            .order_by(func.count().desc(), EntityChangeEvent.user_id)
             .limit(10)
         )
         editors_result = await self._db.execute(editors_q)
@@ -1193,14 +1254,20 @@ class ChangeEventService:
             top_editors=top_editors,
         )
 
-    async def get_hot_entities(self, project_id: UUID, limit: int = 20) -> list[HotEntity]:
+    async def get_hot_entities(
+        self, project_id: UUID, limit: int = 20, branch: str | None = None
+    ) -> list[HotEntity]:
+        """List the entities changed most in the last 30 days.
 
+        ``branch`` limits the counts to one branch. Work done on a branch is recorded
+        there and again where it lands, so counting every branch counts it twice.
+        """
         cutoff = datetime.now(UTC) - timedelta(days=30)
 
         q = (
             select(
                 EntityChangeEvent.entity_iri,
-                EntityChangeEvent.entity_type,
+                _latest(EntityChangeEvent.entity_type).label("entity_type"),
                 func.count().label("edit_count"),
                 func.count(func.distinct(EntityChangeEvent.user_id)).label("editor_count"),
                 func.max(EntityChangeEvent.created_at).label("last_edited_at"),
@@ -1208,9 +1275,10 @@ class ChangeEventService:
             .where(
                 EntityChangeEvent.project_id == project_id,
                 EntityChangeEvent.created_at >= cutoff,
+                *_on_branch(branch),
             )
-            .group_by(EntityChangeEvent.entity_iri, EntityChangeEvent.entity_type)
-            .order_by(func.count().desc())
+            .group_by(EntityChangeEvent.entity_iri)
+            .order_by(func.count().desc(), EntityChangeEvent.entity_iri)
             .limit(limit)
         )
         result = await self._db.execute(q)
@@ -1227,14 +1295,20 @@ class ChangeEventService:
             for row in result
         ]
 
-    async def get_contributors(self, project_id: UUID, days: int = 30) -> list[ContributorStats]:
+    async def get_contributors(
+        self, project_id: UUID, days: int = 30, branch: str | None = None
+    ) -> list[ContributorStats]:
+        """Count each person's changes by kind.
 
+        ``branch`` limits the counts to one branch. Work done on a branch is recorded
+        there and again where it lands, so counting every branch counts it twice.
+        """
         cutoff = datetime.now(UTC) - timedelta(days=days)
 
         q = (
             select(
                 EntityChangeEvent.user_id,
-                EntityChangeEvent.user_name,
+                _latest(EntityChangeEvent.user_name).label("user_name"),
                 func.count().filter(EntityChangeEvent.event_type == "create").label("create_count"),
                 func.count()
                 .filter(
@@ -1248,9 +1322,10 @@ class ChangeEventService:
             .where(
                 EntityChangeEvent.project_id == project_id,
                 EntityChangeEvent.created_at >= cutoff,
+                *_on_branch(branch),
             )
-            .group_by(EntityChangeEvent.user_id, EntityChangeEvent.user_name)
-            .order_by(func.count().desc())
+            .group_by(EntityChangeEvent.user_id)
+            .order_by(func.count().desc(), EntityChangeEvent.user_id)
         )
         result = await self._db.execute(q)
 

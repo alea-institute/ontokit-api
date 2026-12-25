@@ -4,6 +4,7 @@ import logging
 import secrets
 import uuid
 from collections import defaultdict
+from collections.abc import Awaitable, Callable
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from typing import Any, cast
@@ -79,6 +80,7 @@ from ontokit.services.commit_identity import resolve_commit_author
 from ontokit.services.github_service import GitHubPR, GitHubService, get_github_service
 from ontokit.services.mirror_credential import resolve_mirror_credential
 from ontokit.services.notification_service import NotificationService
+from ontokit.services.ontology_path import keep_connection_path, repository_lacks_file
 from ontokit.services.project_access_policy import (
     require_user_managed_project,
     require_visible_project,
@@ -112,6 +114,10 @@ def _github_review_key(pull_request_id: UUID, github_review_id: int) -> UUID:
     return uuid.uuid5(pull_request_id, f"github-review:{github_review_id}")
 
 
+# Names GitHub as the actor when no OntoKit account did the work.
+GITHUB_ACTOR = "github"
+
+
 class PullRequestService:
     """Service for pull request CRUD operations, reviews, and comments."""
 
@@ -134,7 +140,11 @@ class PullRequestService:
         self.user_service = user_service or get_user_service()
 
     async def _halt_linked_suggestion_auto_accept(self, pr_id: UUID) -> None:
-        """Stop auto-accept when a reviewer objects to a linked suggestion PR."""
+        """Stop auto-accept when a reviewer objects to a linked suggestion PR.
+
+        Locks the session's row until commit, so call it last, under the branch
+        lock, and never before a network call.
+        """
         await self.db.execute(
             update(SuggestionSession)
             .where(SuggestionSession.pr_id == pr_id)
@@ -584,6 +594,19 @@ class PullRequestService:
             pr.status = PRStatus.CLOSED.value
         return pr
 
+    def _require_pull_request_branches(self, project_id: UUID, pr: PullRequest) -> None:
+        """Refuse to reopen a pull request that could not be shown or merged."""
+        for branch in (pr.source_branch, pr.target_branch):
+            try:
+                self.git_service.get_repository(project_id).resolve_review_ref(
+                    branch, branch_only=True
+                )
+            except ValueError as exc:
+                raise HTTPException(
+                    status_code=status.HTTP_409_CONFLICT,
+                    detail=f"Cannot reopen: branch '{branch}' no longer exists",
+                ) from exc
+
     async def reopen_pull_request(
         self, project_id: UUID, pr_number: int, user: CurrentUser
     ) -> PRResponse:
@@ -613,6 +636,7 @@ class PullRequestService:
                     status_code=status.HTTP_400_BAD_REQUEST,
                     detail="Only closed pull requests can be reopened",
                 )
+            self._require_pull_request_branches(project_id, pr)
             await self._mark_pull_request_open_already_locked(project_id, pr)
 
             # Make the validated local transition durable while the branch is
@@ -1082,8 +1106,12 @@ class PullRequestService:
         user: CurrentUser,
         *,
         system_auto_accept: bool = False,
+        require_mergeable: Callable[[], Awaitable[None]] | None = None,
     ) -> PRMergeResponse:
         """Merge a pull request.
+
+        ``require_mergeable`` runs once the branch locks are held and refuses the
+        merge by raising.
 
         ``system_auto_accept`` is an internal-only authorization seam for the
         quiet-period worker. It is fail-closed unless the caller also supplies
@@ -1105,7 +1133,12 @@ class PullRequestService:
                 )
 
         return await self._merge_authorized_pull_request(
-            project, pr, merge_request, user, system_auto_accept=system_auto_accept
+            project,
+            pr,
+            merge_request,
+            user,
+            system_auto_accept=system_auto_accept,
+            require_mergeable=require_mergeable,
         )
 
     async def _merge_pull_request_for_suggestion(
@@ -1114,6 +1147,8 @@ class PullRequestService:
         pr_number: int,
         merge_request: PRMergeRequest,
         user: CurrentUser,
+        *,
+        require_mergeable: Callable[[], Awaitable[None]] | None = None,
     ) -> PRMergeResponse:
         """Internal merge authorized by the suggestion reviewer policy.
 
@@ -1126,7 +1161,9 @@ class PullRequestService:
             project_id, user
         )
         pr = await self._get_pr(project_id, pr_number)
-        return await self._merge_authorized_pull_request(project, pr, merge_request, user)
+        return await self._merge_authorized_pull_request(
+            project, pr, merge_request, user, require_mergeable=require_mergeable
+        )
 
     async def _merge_authorized_pull_request(
         self,
@@ -1136,6 +1173,7 @@ class PullRequestService:
         user: CurrentUser,
         *,
         system_auto_accept: bool = False,
+        require_mergeable: Callable[[], Awaitable[None]] | None = None,
     ) -> PRMergeResponse:
         """Apply the shared merge checks and effects after caller authorization."""
         project_id = project.id
@@ -1162,6 +1200,13 @@ class PullRequestService:
             # The object fetched before waiting for the locks may be stale.
             await self.db.refresh(pr)
             self._require_open_for_merge(pr)
+            if require_mergeable is not None:
+                try:
+                    await require_mergeable()
+                except HTTPException:
+                    # Release the transaction-scoped branch lock with the refusal.
+                    await self.db.rollback()
+                    raise
 
             # Capture commit hashes before merge
             branches = self.git_service.list_branches(project_id)
@@ -1222,6 +1267,14 @@ class PullRequestService:
             # before the best-effort remote operation.
             pr.github_sync_merge_title = merge_message
             try:
+                if require_mergeable is None:
+                    # Merged from the pull request's own page, not by an approval,
+                    # which records its suggestion's outcome itself.
+                    from ontokit.services.suggestion_service import SuggestionService
+
+                    await SuggestionService(self.db, self.git_service).finish_merged_suggestion(
+                        project, pr.id, user
+                    )
                 await self.db.commit()
             except Exception:
                 self._undo_unrecorded_merge(
@@ -1369,10 +1422,9 @@ class PullRequestService:
             and is_reviewer
             and user.id != pr.author_id
         )
-        if is_objection:
-            await self._halt_linked_suggestion_auto_accept(pr.id)
 
-        # Sync with GitHub if integration exists
+        # Sync with GitHub if integration exists. Nothing is written before this
+        # call, so no row lock is held while GitHub answers.
         mirrored = False
         if pr.github_pr_number:
             gh_result = await self._get_github_token(project_id)
@@ -1402,14 +1454,17 @@ class PullRequestService:
                 except Exception as e:
                     logger.warning(f"Failed to create GitHub review: {e}")
 
-        if mirrored:
-            # The webhook echo takes this lock too. If it landed first, this
-            # review replaces the placeholder it recorded.
-            async with branch_write_lock(self.db, project_id, pr.source_branch):
+        # The webhook takes the branch lock, then the session's row. Taking them in
+        # another order here would deadlock with it.
+        async with branch_write_lock(self.db, project_id, pr.source_branch):
+            if mirrored:
+                # If the webhook echo landed first, this review replaces the
+                # placeholder it recorded.
                 db_review = await self.db.merge(db_review)
-                await self.db.commit()
-        else:
-            self.db.add(db_review)
+            else:
+                self.db.add(db_review)
+            if is_objection:
+                await self._halt_linked_suggestion_auto_accept(pr.id)
             await self.db.commit()
         await self.db.refresh(db_review)
 
@@ -1502,14 +1557,12 @@ class PullRequestService:
             body=comment_create.body,
             parent_id=comment_create.parent_id,
         )
-        self.db.add(db_comment)
-
-        if user.id != pr.author_id and (
+        is_objection = user.id != pr.author_id and (
             user.is_superadmin or self._get_user_role(project, user) in ("owner", "admin", "editor")
-        ):
-            await self._halt_linked_suggestion_auto_accept(pr.id)
+        )
 
-        # Sync with GitHub if integration exists (only for top-level comments)
+        # Sync with GitHub if integration exists (only for top-level comments).
+        # As in create_review, nothing is written before this call.
         if not comment_create.parent_id and pr.github_pr_number:
             gh_result = await self._get_github_token(project_id)
             if gh_result:
@@ -1529,7 +1582,14 @@ class PullRequestService:
                 except Exception as e:
                     logger.warning(f"Failed to create GitHub comment: {e}")
 
-        await self.db.commit()
+        if is_objection:
+            async with branch_write_lock(self.db, project_id, pr.source_branch):
+                self.db.add(db_comment)
+                await self._halt_linked_suggestion_auto_accept(pr.id)
+                await self.db.commit()
+        else:
+            self.db.add(db_comment)
+            await self.db.commit()
         await self.db.refresh(db_comment)
 
         return self._to_comment_response(db_comment)
@@ -1934,6 +1994,14 @@ class PullRequestService:
             if sync_config is not None and sync_config.frequency == "webhook":
                 sync_config.frequency = "manual"
 
+    def _require_ontology_file(self, project_id: UUID, path: str | None) -> None:
+        """Refuse a path that would leave the project unable to read its ontology."""
+        if path and repository_lacks_file(self.git_service, project_id, path):
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+                detail=f"The project's repository has no ontology file at {path}.",
+            )
+
     async def create_github_integration(
         self,
         project_id: UUID,
@@ -1957,6 +2025,10 @@ class PullRequestService:
                 status_code=status.HTTP_400_BAD_REQUEST,
                 detail="GitHub integration already exists. Delete it first to reconfigure.",
             )
+
+        self._require_ontology_file(
+            project_id, integration_create.turtle_file_path or integration_create.ontology_file_path
+        )
 
         # Generate webhook secret only if webhooks are enabled
         webhook_secret = secrets.token_urlsafe(32) if integration_create.webhooks_enabled else None
@@ -2015,6 +2087,26 @@ class PullRequestService:
                 status_code=status.HTTP_404_NOT_FOUND,
                 detail="GitHub integration not found",
             )
+
+        ontology_path = integration_update.ontology_file_path or integration.ontology_file_path
+        turtle_path = integration_update.turtle_file_path or integration.turtle_file_path
+        if (ontology_path, turtle_path) != (
+            integration.ontology_file_path,
+            integration.turtle_file_path,
+        ):
+            self._require_ontology_file(project_id, turtle_path or ontology_path)
+            if ontology_path != integration.ontology_file_path:
+                # The webhook watches its own copy of the path.
+                await self.db.execute(
+                    update(RemoteSyncConfig)
+                    .where(
+                        RemoteSyncConfig.project_id == project_id,
+                        RemoteSyncConfig.file_path == (integration.ontology_file_path or ""),
+                    )
+                    .values(file_path=ontology_path)
+                )
+            integration.ontology_file_path = ontology_path
+            integration.turtle_file_path = turtle_path
 
         # The sync skips a conflicted integration until its owner acts. Turning
         # the sync on again, or pointing it at another branch, is that action.
@@ -2214,6 +2306,8 @@ class PullRequestService:
                 detail="GitHub integration not found",
             )
 
+        # The repository keeps its layout after the connection goes.
+        keep_connection_path(project, integration, self.git_service)
         await self.db.delete(integration)
         await self.db.commit()
 
@@ -2315,8 +2409,7 @@ class PullRequestService:
                     # made. A recorded merge is final and keeps its own time.
                     if pr.status != PRStatus.MERGED.value:
                         if pr_data.get("merged"):
-                            pr.status = PRStatus.MERGED.value
-                            pr.merged_at = datetime.now(UTC)
+                            await self._record_github_merge(project_id, pr, pr_data)
                         else:
                             pr.status = PRStatus.CLOSED.value
                     await self.db.commit()
@@ -2342,6 +2435,22 @@ class PullRequestService:
             pr.title = pr_data["title"]
             pr.description = pr_data.get("body")
             await self.db.commit()
+
+    async def _record_github_merge(
+        self, project_id: UUID, pr: PullRequest, pr_data: dict[str, Any]
+    ) -> None:
+        """Record a merge that GitHub made, and resolve its suggestion if the work is here."""
+        from ontokit.services.suggestion_service import SuggestionService
+
+        login = (pr_data.get("merged_by") or {}).get("login")
+        pr.status = PRStatus.MERGED.value
+        pr.merged_at = datetime.now(UTC)
+        pr.merged_by = f"{GITHUB_ACTOR}:{login}" if login else GITHUB_ACTOR
+        # The sync usually brings the commits later, and finds them by these.
+        pr.merge_commit_hash = pr_data.get("merge_commit_sha")
+        pr.head_commit_hash = (pr_data.get("head") or {}).get("sha")
+        if self.git_service.repository_exists(project_id):
+            await SuggestionService(self.db, self.git_service).finish_github_merge(project_id, pr)
 
     async def handle_github_review_webhook(
         self, project_id: UUID, action: str, review_data: dict[str, Any], pr_data: dict[str, Any]

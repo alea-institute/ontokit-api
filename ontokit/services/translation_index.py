@@ -2,7 +2,10 @@
 
 from __future__ import annotations
 
+import logging
 import uuid
+
+logger = logging.getLogger(__name__)
 
 
 async def enqueue_ontology_index(*, project_id: uuid.UUID, branch: str, commit_hash: str) -> None:
@@ -21,4 +24,15 @@ async def enqueue_ontology_index(*, project_id: uuid.UUID, branch: str, commit_h
     )
 
 
-__all__ = ["enqueue_ontology_index"]
+async def request_ontology_index(project_id: uuid.UUID, branch: str, commit_hash: str) -> None:
+    """Queue a rebuild, and carry on without one when the queue is unavailable.
+
+    Readers compare the index with the branch head, so a lost request costs speed only.
+    """
+    try:
+        await enqueue_ontology_index(project_id=project_id, branch=branch, commit_hash=commit_hash)
+    except Exception:
+        logger.warning("Failed to queue ontology re-index", exc_info=True)
+
+
+__all__ = ["enqueue_ontology_index", "request_ontology_index"]

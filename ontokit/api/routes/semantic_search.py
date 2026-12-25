@@ -2,12 +2,12 @@
 
 import logging
 from typing import Annotated
-from urllib.parse import unquote
 from uuid import UUID
 
 from fastapi import APIRouter, Depends, HTTPException, Query, status
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from ontokit.api.utils.iri import iri_from_path
 from ontokit.core.auth import CurrentUser, RequiredUser
 from ontokit.core.database import get_db
 from ontokit.core.limits import MAX_BRANCH_NAME_LENGTH, MAX_SEMANTIC_QUERY_LENGTH
@@ -108,7 +108,7 @@ async def find_similar_entities(
         from ontokit.git import get_git_service
 
         resolved_branch = get_git_service().get_default_branch(project_id)
-    decoded_iri = unquote(iri)
+    decoded_iri = iri_from_path(iri)
     return await service.find_similar(project_id, resolved_branch, decoded_iri, limit, threshold)
 
 

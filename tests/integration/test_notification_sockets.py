@@ -285,7 +285,8 @@ async def test_auth_fanout_restart_recovery_and_revocation(
                     elif route.startswith("lint"):
                         assert payload["last_run"]["status"] == expected
                     else:
-                        assert payload == result
+                        # Stored before results named their commit
+                        assert payload == {**result, "commit_hash": None}
             await redis.publish(channel, json.dumps(event))
             assert json.loads(await asyncio.wait_for(recovered.recv(), 3)) == event
         await ready(channel, 0)

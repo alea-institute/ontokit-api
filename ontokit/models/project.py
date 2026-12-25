@@ -48,6 +48,9 @@ class Project(Base):
     # Import-related fields (optional, only set when project was created via import)
     source_file_path: Mapped[str | None] = mapped_column(String(500), nullable=True)
     ontology_iri: Mapped[str | None] = mapped_column(String(1000), nullable=True)
+    # Ontology path in the git repository, kept when a GitHub connection that named
+    # it is removed. A connection's own path wins while it exists.
+    git_file_path: Mapped[str | None] = mapped_column(String(500), nullable=True)
 
     # Label preferences for ontology display (JSON array)
     # Format: ["rdfs:label@en", "rdfs:label@it", "rdfs:label", "skos:prefLabel@en"]
@@ -121,7 +124,8 @@ def get_git_ontology_path(project: Project) -> str:
     """Get the actual file path within the git repo for a project's ontology.
 
     Checks the GitHub integration's turtle_file_path / ontology_file_path first,
-    then falls back to basename of source_file_path, and finally "ontology.ttl".
+    then the path a removed integration left behind, then the basename of
+    source_file_path, and finally "ontology.ttl".
     """
     if project.github_integration:
         path = (
@@ -130,6 +134,8 @@ def get_git_ontology_path(project: Project) -> str:
         )
         if path:
             return path
+    if project.git_file_path:
+        return project.git_file_path
     if project.source_file_path:
         return os.path.basename(project.source_file_path)
     return "ontology.ttl"

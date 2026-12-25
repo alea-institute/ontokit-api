@@ -40,6 +40,9 @@ logger = logging.getLogger(__name__)
 # Batch size for bulk inserts
 BATCH_SIZE = 1000
 
+# An index run cannot last this long, so an older "indexing" row belongs to a dead worker.
+INDEX_RUN_STALE_AFTER = timedelta(minutes=10)
+
 # Entity type constants matching the plan
 ENTITY_TYPE_CLASS = "class"
 ENTITY_TYPE_OBJECT_PROPERTY = "object_property"
@@ -117,6 +120,31 @@ class OntologyIndexService:
         if status is None:
             return True
         return status.commit_hash != current_commit_hash
+
+    async def claim_failed_rebuild(self, project_id: UUID, branch: str) -> bool:
+        """Let one caller rebuild an index whose last run failed or died.
+
+        Every read of a failed index asks, so the claim is atomic and restarts the
+        wait: an index that can never be built costs one attempt per wait.
+        """
+        now = datetime.now(UTC)
+        result = await self.db.execute(
+            update(OntologyIndexStatus)
+            .where(
+                OntologyIndexStatus.project_id == project_id,
+                OntologyIndexStatus.branch == branch,
+                OntologyIndexStatus.status.in_(
+                    (IndexingStatus.FAILED.value, IndexingStatus.INDEXING.value)
+                ),
+                (OntologyIndexStatus.updated_at < now - INDEX_RUN_STALE_AFTER)
+                | (OntologyIndexStatus.updated_at.is_(None)),
+            )
+            # A dead run's row must not stay "indexing": with a new time it would
+            # hold the index against the rebuild.
+            .values(status=IndexingStatus.FAILED.value, updated_at=now)
+        )
+        await self.db.commit()
+        return result.rowcount == 1  # type: ignore[attr-defined, no-any-return]
 
     # ──────────────────────────────────────────────
     # Full reindex
@@ -207,8 +235,7 @@ class OntologyIndexService:
         Upsert the index status row. Returns None if already indexing
         (to prevent concurrent indexing).
         """
-        # Allow reclaiming stale INDEXING locks older than 10 minutes
-        stale_threshold = datetime.now(UTC) - timedelta(minutes=10)
+        stale_threshold = datetime.now(UTC) - INDEX_RUN_STALE_AFTER
 
         insert_stmt = pg_insert(OntologyIndexStatus).values(
             id=uuid.uuid4(),

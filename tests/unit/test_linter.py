@@ -1,7 +1,10 @@
 """Tests for the ontology linter service (ontokit/services/linter.py)."""
 
+import asyncio
+import threading
 from uuid import uuid4
 
+import pytest
 from rdflib import BNode, Graph, Literal, Namespace, URIRef
 from rdflib.namespace import OWL, RDF, RDFS, SKOS, XSD
 
@@ -912,3 +915,54 @@ async def test_undefined_prefix_subject_type_reflects_entity() -> None:
     ]
     assert matches, "expected an undefined-prefix issue for the bad class IRI"
     assert matches[0].subject_type == "class"
+
+
+# ---------------------------------------------------------------------------
+# 24. The event loop keeps running during a lint
+# ---------------------------------------------------------------------------
+
+
+async def test_lint_leaves_the_event_loop_free(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The worker runs other jobs on the same loop, so rules must not hold it."""
+    loop_ran = threading.Event()
+
+    def label(*_args: object) -> None:
+        # Holds the lint until another task on the loop has run.
+        assert loop_ran.wait(timeout=5), "the event loop was blocked by the lint"
+
+    monkeypatch.setattr(OntologyLinter, "_get_label", staticmethod(label))
+    g = Graph()
+    g.add((EX.Foo, RDF.type, OWL.Class))
+
+    linting = asyncio.create_task(OntologyLinter({"orphan-class"}).lint(g, PROJECT_ID))
+    await asyncio.sleep(0)
+    loop_ran.set()
+
+    assert len(await linting) == 1
+
+
+async def test_cancelled_lint_stops_before_the_next_rule(monkeypatch: pytest.MonkeyPatch) -> None:
+    """ARQ's timeout cancels the job; the thread must not run the other rules."""
+    started, release = threading.Event(), threading.Event()
+    calls: list[int] = []
+
+    def label(*_args: object) -> None:
+        calls.append(1)
+        started.set()
+        release.wait(timeout=5)
+
+    monkeypatch.setattr(OntologyLinter, "_get_label", staticmethod(label))
+    g = Graph()
+    g.add((EX.Foo, RDF.type, OWL.Class))  # both rules below report it, and look up its label
+
+    linting = asyncio.create_task(
+        OntologyLinter({"orphan-class", "missing-comment"}).lint(g, PROJECT_ID)
+    )
+    assert await asyncio.to_thread(started.wait, 5)
+    linting.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await linting
+    release.set()
+    await asyncio.get_running_loop().shutdown_default_executor()
+
+    assert len(calls) == 1
