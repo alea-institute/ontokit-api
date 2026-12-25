@@ -43,7 +43,8 @@ class LintRuleInfo:
 # Scope constants for rule applicability
 _ALL = ["class", "property", "individual"]
 
-# Every resource belongs to these, whether or not the ontology says so.
+# Every resource belongs to these, whether or not the ontology says so. As a domain or
+# range they restrict nothing, and they lift no restriction that another class sets.
 _UNIVERSAL_CLASSES = frozenset({str(OWL.Thing), str(RDFS.Resource)})
 
 # Available lint rules with their metadata
@@ -723,13 +724,13 @@ class OntologyLinter:
         for prop in graph.subjects(RDF.type, OWL.ObjectProperty):
             if isinstance(prop, URIRef):
                 for domain in graph.objects(prop, RDFS.domain):
-                    if isinstance(domain, URIRef):
+                    if isinstance(domain, URIRef) and str(domain) not in _UNIVERSAL_CLASSES:
                         property_domains[str(prop)].add(str(domain))
 
         for prop in graph.subjects(RDF.type, OWL.DatatypeProperty):
             if isinstance(prop, URIRef):
                 for domain in graph.objects(prop, RDFS.domain):
-                    if isinstance(domain, URIRef):
+                    if isinstance(domain, URIRef) and str(domain) not in _UNIVERSAL_CLASSES:
                         property_domains[str(prop)].add(str(domain))
 
         # Check property usage
@@ -744,7 +745,7 @@ class OntologyLinter:
                 }
 
                 # Check if any subject type is in domain (or subclass of domain)
-                valid_domain = not domains.isdisjoint(_UNIVERSAL_CLASSES)
+                valid_domain = False
                 for subject_type in subject_types:
                     if subject_type in domains:
                         valid_domain = True
@@ -786,7 +787,10 @@ class OntologyLinter:
         for prop in graph.subjects(RDF.type, OWL.ObjectProperty):
             if isinstance(prop, URIRef):
                 for range_class in graph.objects(prop, RDFS.range):
-                    if isinstance(range_class, URIRef):
+                    if (
+                        isinstance(range_class, URIRef)
+                        and str(range_class) not in _UNIVERSAL_CLASSES
+                    ):
                         property_ranges[str(prop)].add(str(range_class))
 
         # Check property usage
@@ -799,7 +803,7 @@ class OntologyLinter:
                 object_types = {str(t) for t in graph.objects(o, RDF.type) if isinstance(t, URIRef)}
 
                 # Check if any object type is in range (or subclass of range)
-                valid_range = not ranges.isdisjoint(_UNIVERSAL_CLASSES)
+                valid_range = False
                 for object_type in object_types:
                     if object_type in ranges:
                         valid_range = True

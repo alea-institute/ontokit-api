@@ -29,8 +29,10 @@ async def test_a_universal_domain_or_range_accepts_every_resource(
         :p a owl:ObjectProperty ; rdfs:%s %s . :i :p :j ."""
 
     assert await _lint(f"{side}-violation", turtle % (side, universal)) == []
-    # A narrower class is still checked.
-    assert len(await _lint(f"{side}-violation", turtle % (side, ":Other"))) == 1
+    # A narrower class is still checked, also beside a universal one: RDFS requires both.
+    for narrower in (":Other", f"{universal}, :Other"):
+        assert len(await _lint(f"{side}-violation", turtle % (side, narrower))) == 1
+    assert await _lint(f"{side}-violation", turtle % (side, f"{universal}, :C")) == []
 
 
 @pytest.mark.parametrize(
