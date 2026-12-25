@@ -1880,14 +1880,7 @@ class SuggestionService:
         project_id = project.id
         session = await self._get_session(project_id, session_id)
 
-        if session.status not in (
-            SuggestionSessionStatus.SUBMITTED.value,
-            SuggestionSessionStatus.AUTO_SUBMITTED.value,
-        ):
-            raise HTTPException(
-                status_code=status.HTTP_400_BAD_REQUEST,
-                detail=f"Session is {session.status}, cannot approve",
-            )
+        self._require_awaiting_decision(session, "approve")
 
         if session.user_id == user.id and user.id != SYSTEM_AUTO_ACCEPT_ACTOR:
             raise HTTPException(status_code=403, detail="You cannot approve your own suggestion")
@@ -1912,6 +1905,12 @@ class SuggestionService:
         if session.pr_number and not pr_already_merged:
             from ontokit.schemas.pull_request import PRMergeRequest
 
+            async def still_awaiting_decision() -> None:
+                # Another reviewer may have asked for changes while this approval
+                # waited for the branch, and the contributor may be editing again.
+                await self.db.refresh(session)
+                self._require_awaiting_decision(session, "approve")
+
             pr_service = get_pull_request_service(self.db)
             try:
                 merge_req = PRMergeRequest(
@@ -1925,10 +1924,15 @@ class SuggestionService:
                         merge_req,
                         user,
                         system_auto_accept=True,
+                        require_mergeable=still_awaiting_decision,
                     )
                 else:
                     merge_response = await pr_service._merge_pull_request_for_suggestion(
-                        project_id, session.pr_number, merge_req, user
+                        project_id,
+                        session.pr_number,
+                        merge_req,
+                        user,
+                        require_mergeable=still_awaiting_decision,
                     )
                 merge_commit_hash = merge_response.merge_commit_hash
             except HTTPException:
@@ -2022,15 +2026,20 @@ class SuggestionService:
         """
         async with branch_write_lock(self.db, session.project_id, session.branch):
             await self.db.refresh(session)
-            if session.status not in (
-                SuggestionSessionStatus.SUBMITTED.value,
-                SuggestionSessionStatus.AUTO_SUBMITTED.value,
-            ):
-                raise HTTPException(
-                    status_code=status.HTTP_400_BAD_REQUEST,
-                    detail=f"Session is {session.status}, cannot {action}",
-                )
+            self._require_awaiting_decision(session, action)
             yield
+
+    @staticmethod
+    def _require_awaiting_decision(session: SuggestionSession, action: str) -> None:
+        """Refuse to decide a session that is not waiting for a reviewer."""
+        if session.status not in (
+            SuggestionSessionStatus.SUBMITTED.value,
+            SuggestionSessionStatus.AUTO_SUBMITTED.value,
+        ):
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail=f"Session is {session.status}, cannot {action}",
+            )
 
     async def _close_linked_pull_request_already_locked(
         self, session: SuggestionSession
