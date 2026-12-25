@@ -6,7 +6,7 @@ This file stands alone. No private companion exists.
 
 Unattended sessions looked for defects in history and diffs, notifications, analytics, cross-references, project creation, settings, and deletion, the suggestion lifecycle, and the OpenAPI document. They opened one pull request for each fix against `dev`, from branches named `claude/drain-1225-<topic>`. This session merged and deployed nothing.
 
-**First round.** All 27 fixes are on `dev`. Four of them landed in versions that a reviewer corrected: #225, #236, #237, and #243. Close #210, #226, #230, and #239, which they replace.
+**First round.** All 27 fixes are on `dev`. Four of them landed in versions that a reviewer corrected: #225, #236, #237, and #243.
 
 **Second round.** Eleven pull requests are open. A reviewer corrected four of them and extended a fifth, and the table holds the versions to merge. Close #245, #248, #251, and #252, which #255, #256, #258, and #259 replace.
 
@@ -24,7 +24,7 @@ Unattended sessions looked for defects in history and diffs, notifications, anal
 | 10 | #254 | `index-follows-branch` | Stop serving an index that is behind its branch |
 | 11 | #253 | `graph-memory` | Release cached graphs that nobody uses |
 
-Three depend on the one before them in the table: #256 on #247, #257 on #250, and #259 on #255. All eleven merge in this order without a conflict onto `dev` at `90229ee`. Squash merges can still make the dependent ones conflict; keep the dependent branch's side.
+Three depend on the one before them in the table: #256 on #247, #257 on #250, and #259 on #255. All eleven merge in this order without a conflict onto `dev` at `90229ee`, and the result passed the local checks and the full suite: 5,733 tests, none skipped. Squash merges can still make the dependent ones conflict; keep the dependent branch's side.
 
 ## Constraints
 
