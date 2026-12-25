@@ -9,6 +9,7 @@ from uuid import UUID
 
 from fastapi import HTTPException, status
 from sqlalchemy import and_, func, literal, or_, select
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
@@ -1024,7 +1025,15 @@ class ProjectService:
             role=role,
         )
         self.db.add(db_member)
-        await self.db.commit()
+        try:
+            await self.db.commit()
+        except IntegrityError as exc:
+            # Someone else added the same user after the check above.
+            await self.db.rollback()
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="User is already a member of this project",
+            ) from exc
         await self.db.refresh(db_member)
 
         # Fetch user info from Zitadel so the response includes name/email
@@ -1050,7 +1059,7 @@ class ProjectService:
         user: CurrentUser,
     ) -> MemberResponse:
         """Update a member's role."""
-        project = await self._get_project(project_id)
+        project = await self._get_project(project_id, for_member_change=True)
         require_user_managed_project(project)
         user_role = self._get_user_role(project, user)
 
@@ -1117,7 +1126,7 @@ class ProjectService:
 
     async def remove_member(self, project_id: UUID, member_user_id: str, user: CurrentUser) -> None:
         """Remove a member from a project."""
-        project = await self._get_project(project_id)
+        project = await self._get_project(project_id, for_member_change=True)
         require_user_managed_project(project)
         user_role = self._get_user_role(project, user)
 
@@ -1185,7 +1194,7 @@ class ProjectService:
         Raises:
             HTTPException: If validation fails or user lacks permission
         """
-        project = await self._get_project(project_id)
+        project = await self._get_project(project_id, for_member_change=True)
         require_user_managed_project(project)
 
         # Only the current owner or a superadmin can transfer ownership
@@ -1272,13 +1281,20 @@ class ProjectService:
 
     # Helper methods
 
-    async def _get_project(self, project_id: UUID) -> Project:
-        """Get a project by ID or raise 404."""
-        result = await self.db.execute(
+    async def _get_project(self, project_id: UUID, *, for_member_change: bool = False) -> Project:
+        """Get a project by ID or raise 404.
+
+        ``for_member_change`` holds the project row until the transaction ends,
+        so role changes, removals, and ownership transfers take turns.
+        """
+        query = (
             select(Project)
             .options(selectinload(Project.members), selectinload(Project.github_integration))
             .where(Project.id == project_id)
         )
+        if for_member_change:
+            query = query.with_for_update(key_share=True).execution_options(populate_existing=True)
+        result = await self.db.execute(query)
         project = result.scalar_one_or_none()
 
         if project is None:
