@@ -9,8 +9,8 @@ from typing import Any, cast
 from uuid import UUID
 
 from fastapi import HTTPException, status
+from sqlalchemy import and_, func, or_, select, update
 from sqlalchemy import delete as sa_delete
-from sqlalchemy import func, or_, select, update
 from sqlalchemy.engine import CursorResult
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -2138,6 +2138,31 @@ class PullRequestService:
 
     # Webhook Handlers
 
+    async def _get_mirrored_pull_request(
+        self, integration: GitHubIntegration, github_pr_number: int
+    ) -> PullRequest | None:
+        """Find the local record of a pull request in the integration's repository."""
+        result = await self.db.execute(
+            select(PullRequest)
+            .where(
+                PullRequest.project_id == integration.project_id,
+                PullRequest.github_pr_number == github_pr_number,
+                # Rows from before repository tracking carry no owner or name.
+                or_(
+                    PullRequest.github_repo_owner.is_(None),
+                    and_(
+                        PullRequest.github_repo_owner == integration.repo_owner,
+                        PullRequest.github_repo_name == integration.repo_name,
+                    ),
+                ),
+            )
+            # A reused branch could leave two records on one number; the newest
+            # is the one that synchronization has kept current.
+            .order_by(PullRequest.pr_number.desc())
+            .limit(1)
+        )
+        return result.scalar_one_or_none()
+
     async def handle_github_pr_webhook(
         self, project_id: UUID, action: str, pr_data: dict[str, Any]
     ) -> None:
@@ -2149,22 +2174,21 @@ class PullRequestService:
         github_pr_number = pr_data["number"]
 
         # Find local PR by GitHub PR number
-        result = await self.db.execute(
-            select(PullRequest).where(
-                PullRequest.project_id == project_id,
-                PullRequest.github_pr_number == github_pr_number,
-            )
-        )
-        pr = result.scalar_one_or_none()
+        pr = await self._get_mirrored_pull_request(integration, github_pr_number)
 
         if action == "closed":
             if pr:
-                if pr_data.get("merged"):
-                    pr.status = PRStatus.MERGED.value
-                    pr.merged_at = datetime.now(UTC)
-                else:
-                    pr.status = PRStatus.CLOSED.value
-                await self.db.commit()
+                async with branch_write_lock(self.db, project_id, pr.source_branch):
+                    await self.db.refresh(pr)
+                    # GitHub also reports the closes and merges that OntoKit
+                    # made. A recorded merge is final and keeps its own time.
+                    if pr.status != PRStatus.MERGED.value:
+                        if pr_data.get("merged"):
+                            pr.status = PRStatus.MERGED.value
+                            pr.merged_at = datetime.now(UTC)
+                        else:
+                            pr.status = PRStatus.CLOSED.value
+                    await self.db.commit()
 
         elif action == "reopened":
             if pr:
@@ -2203,13 +2227,7 @@ class PullRequestService:
         github_review_id = review_data["id"]
 
         # Find local PR
-        result = await self.db.execute(
-            select(PullRequest).where(
-                PullRequest.project_id == project_id,
-                PullRequest.github_pr_number == github_pr_number,
-            )
-        )
-        pr = result.scalar_one_or_none()
+        pr = await self._get_mirrored_pull_request(integration, github_pr_number)
         if not pr:
             return
 

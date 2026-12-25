@@ -1178,6 +1178,7 @@ class TestHandleGitHubPRWebhook:
         mock_db.execute.side_effect = [
             _scalar_result(integration),
             _scalar_result(pr),
+            _scalar_result(None),  # source branch lock
         ]
 
         await service.handle_github_pr_webhook(
@@ -1201,6 +1202,7 @@ class TestHandleGitHubPRWebhook:
         mock_db.execute.side_effect = [
             _scalar_result(integration),
             _scalar_result(pr),
+            _scalar_result(None),  # source branch lock
         ]
 
         await service.handle_github_pr_webhook(
