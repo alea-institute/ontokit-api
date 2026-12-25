@@ -23,6 +23,7 @@ from sqlalchemy import func as sa_func
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from ontokit.api.dependencies import graph_is_current, graph_load_lock
 from ontokit.api.utils.redis import get_arq_pool
 from ontokit.core.auth import OptionalUser, RequiredUser, RequiredUserWithToken
 from ontokit.core.config import settings
@@ -630,40 +631,46 @@ async def _ensure_ontology_loaded(
             detail="Project does not have an ontology file",
         )
 
-    # Load if not already loaded for this branch
-    if not ontology.is_loaded(project_id, branch):
-        import os
+    # Load unless the cached graph already matches the branch head
+    async with graph_load_lock(project_id, branch):
+        current = (
+            ontology.is_loaded(project_id, branch)
+            if git is None
+            else graph_is_current(ontology, git, project_id, branch)
+        )
+        if not current:
+            import os
 
-        filename = project.git_ontology_path or os.path.basename(project.source_file_path)
+            filename = project.git_ontology_path or os.path.basename(project.source_file_path)
 
-        # Prefer loading from git if available
-        if git is not None and git.repository_exists(project_id):
-            try:
-                await ontology.load_from_git(project_id, branch, filename, git)
-            except ValueError as e:
-                raise HTTPException(
-                    status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
-                    detail=str(e),
-                ) from e
-            except Exception as e:
-                raise HTTPException(
-                    status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
-                    detail=f"Failed to load ontology from git branch '{branch}': {e}",
-                ) from e
-        else:
-            # Fall back to storage (e.g., for default branch when no git service)
-            try:
-                await ontology.load_from_storage(project_id, project.source_file_path, branch)
-            except StorageError as e:
-                raise HTTPException(
-                    status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
-                    detail=f"Failed to load ontology from storage: {e}",
-                ) from e
-            except ValueError as e:
-                raise HTTPException(
-                    status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
-                    detail=str(e),
-                ) from e
+            # Prefer loading from git if available
+            if git is not None and git.repository_exists(project_id):
+                try:
+                    await ontology.load_from_git(project_id, branch, filename, git)
+                except ValueError as e:
+                    raise HTTPException(
+                        status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+                        detail=str(e),
+                    ) from e
+                except Exception as e:
+                    raise HTTPException(
+                        status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                        detail=f"Failed to load ontology from git branch '{branch}': {e}",
+                    ) from e
+            else:
+                # Fall back to storage (e.g., for default branch when no git service)
+                try:
+                    await ontology.load_from_storage(project_id, project.source_file_path, branch)
+                except StorageError as e:
+                    raise HTTPException(
+                        status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                        detail=f"Failed to load ontology from storage: {e}",
+                    ) from e
+                except ValueError as e:
+                    raise HTTPException(
+                        status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+                        detail=str(e),
+                    ) from e
 
     return project
 
@@ -1612,9 +1619,11 @@ async def save_source_content(
             ) from e
 
         try:
-            ontology.unload(project_id, current_branch)
+            # Parsing yields to other requests. Leave the old graph in place until the new
+            # one replaces it, because a reader past its freshness check still needs one.
             await ontology.load_from_git(project_id, current_branch, filename, git)
         except Exception as e:
+            ontology.unload(project_id, current_branch)
             logger.warning("Failed to reload ontology after save: %s", e)
 
         change_events = []
