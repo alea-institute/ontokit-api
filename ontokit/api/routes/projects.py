@@ -484,6 +484,7 @@ async def update_project(
 async def delete_project(
     project_id: UUID,
     service: Annotated[ProjectService, Depends(get_service)],
+    storage: Annotated[StorageService, Depends(get_storage)],
     user: RequiredUser,
     background_tasks: BackgroundTasks,
 ) -> None:
@@ -496,7 +497,7 @@ async def delete_project(
     project = await service.get(project_id, user)
     was_public = project.is_public
 
-    await service.delete(project_id, user)
+    await service.delete(project_id, user, storage)
 
     if was_public:
         background_tasks.add_task(notify_sitemap_remove, project_id)

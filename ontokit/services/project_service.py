@@ -875,8 +875,10 @@ class ProjectService:
             )
             return None
 
-    async def delete(self, project_id: UUID, user: CurrentUser) -> None:
-        """Delete a project (owner or superadmin only)."""
+    async def delete(
+        self, project_id: UUID, user: CurrentUser, storage: StorageService | None = None
+    ) -> None:
+        """Delete a project, its repository, and its stored files (owner or superadmin only)."""
         project = await self._get_project(project_id)
         require_user_managed_project(project)
 
@@ -886,6 +888,7 @@ class ProjectService:
                 detail="Only the owner can delete a project",
             )
 
+        source_path = project.source_file_path
         await self.db.delete(project)
         await self.db.commit()
 
@@ -895,6 +898,20 @@ class ProjectService:
             logger.info(f"Deleted git repository for project {project_id}")
         except Exception as e:
             logger.warning(f"Failed to delete git repository for project {project_id}: {e}")
+
+        # Clean up stored files. The project is gone already, so a failure is only logged.
+        if storage is not None:
+            try:
+                await storage.delete_project_files(project_id, db=self.db)
+                # Source saves keep their copy under a key that repeats the bucket name.
+                if source_path and source_path.startswith(
+                    f"{storage.bucket}/projects/{project_id}/"
+                ):
+                    await storage.delete_file(source_path)
+            except Exception:
+                logger.warning(
+                    "Failed to delete stored files for project %s", project_id, exc_info=True
+                )
 
     # Branch preference
 
