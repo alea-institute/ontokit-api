@@ -606,7 +606,7 @@ def _latest(column: InstrumentedAttribute[Any]) -> ColumnElement[Any]:
         column, EntityChangeEvent.created_at.desc(), EntityChangeEvent.id.desc()
     )
     values = func.array_agg(ordered, type_=ARRAY(String)).filter(column.is_not(None))
-    return cast(ColumnElement[Any], values[1])
+    return values[1]
 
 
 def _literal_values(graph: Graph, uri: URIRef, predicate: URIRef) -> list[str]:
