@@ -1,7 +1,7 @@
 """Consistency checking service — 12 rules for ontology quality."""
 
 import time
-from collections.abc import Iterator
+from collections.abc import Iterable, Iterator
 from datetime import UTC, datetime
 
 from rdflib import Graph, URIRef
@@ -24,6 +24,16 @@ def _iter_classes(graph: Graph) -> Iterator[URIRef]:
             if isinstance(s, URIRef) and s not in seen:
                 seen.add(s)
                 yield s
+
+
+def _iter_properties(graph: Graph, types: Iterable[URIRef]) -> Iterator[URIRef]:
+    """Yield each named property once, even when declared with several of the types."""
+    seen: set[URIRef] = set()
+    for prop_type in types:
+        for prop in graph.subjects(RDF.type, prop_type):
+            if isinstance(prop, URIRef) and prop not in seen:
+                seen.add(prop)
+                yield prop
 
 
 def _has_label(graph: Graph, uri: URIRef) -> bool:
@@ -117,22 +127,19 @@ def _check_cycle_detect(graph: Graph) -> list[ConsistencyIssue]:
 def _check_unused_property(graph: Graph) -> list[ConsistencyIssue]:
     """Property not used as predicate in any triple (excluding own declaration)."""
     issues = []
-    for prop_type in _PROPERTY_TYPES:
-        for prop in graph.subjects(RDF.type, prop_type):
-            if not isinstance(prop, URIRef):
-                continue
-            # Check if this property is used as a predicate anywhere
-            used = any(s != prop for s in graph.subjects(prop, None))
-            if not used:
-                issues.append(
-                    ConsistencyIssue(
-                        rule_id="unused_property",
-                        severity="warning",
-                        entity_iri=str(prop),
-                        entity_type="property",
-                        message="Property is declared but never used as a predicate",
-                    )
+    for prop in _iter_properties(graph, _PROPERTY_TYPES):
+        # Check if this property is used as a predicate anywhere
+        used = any(s != prop for s in graph.subjects(prop, None))
+        if not used:
+            issues.append(
+                ConsistencyIssue(
+                    rule_id="unused_property",
+                    severity="warning",
+                    entity_iri=str(prop),
+                    entity_type="property",
+                    message="Property is declared but never used as a predicate",
                 )
+            )
     return issues
 
 
@@ -212,42 +219,36 @@ def _check_orphan_individual(graph: Graph) -> list[ConsistencyIssue]:
 def _check_empty_domain(graph: Graph) -> list[ConsistencyIssue]:
     """ObjectProperty or DatatypeProperty with no rdfs:domain."""
     issues = []
-    for prop_type in (OWL.ObjectProperty, OWL.DatatypeProperty):
-        for prop in graph.subjects(RDF.type, prop_type):
-            if not isinstance(prop, URIRef):
-                continue
-            domains = list(graph.objects(prop, RDFS.domain))
-            if not domains:
-                issues.append(
-                    ConsistencyIssue(
-                        rule_id="empty_domain",
-                        severity="info",
-                        entity_iri=str(prop),
-                        entity_type="property",
-                        message="Property has no rdfs:domain",
-                    )
+    for prop in _iter_properties(graph, (OWL.ObjectProperty, OWL.DatatypeProperty)):
+        domains = list(graph.objects(prop, RDFS.domain))
+        if not domains:
+            issues.append(
+                ConsistencyIssue(
+                    rule_id="empty_domain",
+                    severity="info",
+                    entity_iri=str(prop),
+                    entity_type="property",
+                    message="Property has no rdfs:domain",
                 )
+            )
     return issues
 
 
 def _check_empty_range(graph: Graph) -> list[ConsistencyIssue]:
     """ObjectProperty or DatatypeProperty with no rdfs:range."""
     issues = []
-    for prop_type in (OWL.ObjectProperty, OWL.DatatypeProperty):
-        for prop in graph.subjects(RDF.type, prop_type):
-            if not isinstance(prop, URIRef):
-                continue
-            ranges = list(graph.objects(prop, RDFS.range))
-            if not ranges:
-                issues.append(
-                    ConsistencyIssue(
-                        rule_id="empty_range",
-                        severity="info",
-                        entity_iri=str(prop),
-                        entity_type="property",
-                        message="Property has no rdfs:range",
-                    )
+    for prop in _iter_properties(graph, (OWL.ObjectProperty, OWL.DatatypeProperty)):
+        ranges = list(graph.objects(prop, RDFS.range))
+        if not ranges:
+            issues.append(
+                ConsistencyIssue(
+                    rule_id="empty_range",
+                    severity="info",
+                    entity_iri=str(prop),
+                    entity_type="property",
+                    message="Property has no rdfs:range",
                 )
+            )
     return issues
 
 
