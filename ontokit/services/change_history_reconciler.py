@@ -5,6 +5,7 @@ import json
 import logging
 from collections import deque
 from datetime import UTC, datetime, timedelta
+from functools import partial
 from typing import Any, TypedDict, cast
 from uuid import UUID
 
@@ -282,6 +283,7 @@ class ChangeHistoryReconciler:
                             default_origin=origin,
                             auto_commit=False,
                             skips=skips,
+                            is_later_commit=partial(_is_later, repository.repo, commit),
                         )
                         result["recorded"] += len(events)
                     else:
@@ -379,6 +381,12 @@ class ChangeHistoryReconciler:
             origin = ChangeOrigin.HUMAN if normalization is None else ChangeOrigin.SYSTEM
             return mapped_id, event_display_name(author.name), origin
         return system
+
+
+def _is_later(repo: pygit2.Repository, commit: pygit2.Commit, other_hash: str) -> bool:
+    """Tell whether ``other_hash`` was committed on top of ``commit``."""
+    other = repo.get(other_hash)
+    return isinstance(other, pygit2.Commit) and repo.descendant_of(other.id, commit.id)
 
 
 def _select_history(

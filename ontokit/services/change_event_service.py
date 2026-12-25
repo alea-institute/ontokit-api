@@ -19,7 +19,7 @@ from rdflib import Literal as RDFLiteral
 from rdflib.compare import isomorphic
 from rdflib.namespace import OWL, RDF, RDFS, SKOS
 from rdflib.term import Node
-from sqlalchemy import Boolean, String, case, func, literal, or_, select
+from sqlalchemy import Boolean, String, case, func, literal, or_, select, update
 from sqlalchemy.dialects.postgresql import ARRAY, aggregate_order_by
 from sqlalchemy.exc import CompileError
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -270,10 +270,12 @@ class _Snapshot:
         return or_(recorded.is_(None), recorded < self.xmin, seen_running)
 
 
+def _as_utc(value: datetime) -> datetime:
+    return value.replace(tzinfo=UTC) if value.tzinfo is None else value.astimezone(UTC)
+
+
 def _utc_iso(value: datetime) -> str:
-    if value.tzinfo is None:
-        value = value.replace(tzinfo=UTC)
-    return value.astimezone(UTC).isoformat()
+    return _as_utc(value).isoformat()
 
 
 def _clamp_occurrence_time(value: datetime) -> datetime:
@@ -807,6 +809,65 @@ class ChangeEventService:
         self._db.add(event)
         return event
 
+    async def _place_in_history(
+        self,
+        project_id: UUID,
+        branch: str,
+        occurred_at: datetime,
+        is_later_commit: Callable[[str], bool] | None,
+    ) -> datetime:
+        """Return a time after every earlier commit's events and before every later one's.
+
+        Git times have whole seconds, so commits often share one. Inline saves and
+        reconciliation hold the same branch lock, and these queries also see events
+        already flushed in this transaction.
+        """
+        tick = timedelta(microseconds=1)
+        on_branch = (EntityChangeEvent.project_id == project_id, EntityChangeEvent.branch == branch)
+        later: dict[str, datetime] = {}
+        if is_later_commit is not None:
+            recorded = await self._db.execute(
+                select(EntityChangeEvent.commit_hash, func.min(EntityChangeEvent.created_at))
+                .where(
+                    *on_branch,
+                    EntityChangeEvent.created_at >= occurred_at,
+                    EntityChangeEvent.commit_hash.is_not(None),
+                )
+                .group_by(EntityChangeEvent.commit_hash)
+            )
+            later = {
+                commit: _as_utc(first)
+                for commit, first in recorded
+                if commit and is_later_commit(commit)
+            }
+
+        latest_query = select(EntityChangeEvent.created_at).where(*on_branch)
+        if later:
+            latest_query = latest_query.where(
+                or_(
+                    EntityChangeEvent.commit_hash.is_(None),
+                    EntityChangeEvent.commit_hash.not_in(later),
+                )
+            )
+            occurred_at = min(occurred_at, min(later.values()) - tick)
+        latest = await self._db.scalar(
+            latest_query.order_by(EntityChangeEvent.created_at.desc()).limit(1)
+        )
+        if latest is not None:
+            occurred_at = max(occurred_at, _as_utc(latest) + tick)
+        if later and occurred_at >= min(later.values()):
+            # No room in between: move the later commits up together.
+            await self._db.execute(
+                update(EntityChangeEvent)
+                .where(*on_branch, EntityChangeEvent.commit_hash.in_(later))
+                .values(
+                    created_at=EntityChangeEvent.created_at
+                    + (occurred_at - min(later.values()) + tick)
+                )
+                .execution_options(synchronize_session=False)
+            )
+        return occurred_at
+
     async def record_events_from_diff(
         self,
         project_id: UUID,
@@ -822,8 +883,13 @@ class ChangeEventService:
         occurred_at: datetime | None = None,
         auto_commit: bool = True,
         skips: ChangeEventSkips | None = None,
+        is_later_commit: Callable[[str], bool] | None = None,
     ) -> list[EntityChangeEvent]:
-        """Compare two RDFLib graphs and generate change events."""
+        """Compare two RDFLib graphs and generate change events.
+
+        ``is_later_commit`` says whether a commit that already has events comes after
+        this one, so that a commit recorded late still takes its place before them.
+        """
         old_graph = old_graph if old_graph is not None else Graph()
         # Comparing two large graphs takes seconds; keep other requests moving.
         diff = await asyncio.to_thread(_diff_graphs, old_graph, new_graph)
@@ -837,21 +903,9 @@ class ChangeEventService:
             return False
 
         if occurred_at is not None:
-            occurred_at = _clamp_occurrence_time(occurred_at)
-            # Inline saves and reconciliation hold the same branch lock. The
-            # query also sees earlier commits already flushed in this transaction.
-            latest = await self._db.scalar(
-                select(EntityChangeEvent.created_at)
-                .where(
-                    EntityChangeEvent.project_id == project_id, EntityChangeEvent.branch == branch
-                )
-                .order_by(EntityChangeEvent.created_at.desc())
-                .limit(1)
+            occurred_at = await self._place_in_history(
+                project_id, branch, _clamp_occurrence_time(occurred_at), is_later_commit
             )
-            if latest is not None:
-                if latest.tzinfo is None:
-                    latest = latest.replace(tzinfo=UTC)
-                occurred_at = max(occurred_at, latest + timedelta(microseconds=1))
 
         events: list[EntityChangeEvent] = []
 
