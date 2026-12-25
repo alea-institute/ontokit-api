@@ -5,7 +5,7 @@ import logging
 import os
 import secrets
 import unicodedata
-from collections.abc import AsyncIterator, Callable, Mapping
+from collections.abc import AsyncIterator, Callable, Mapping, Sequence
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
@@ -1722,8 +1722,19 @@ class SuggestionService:
         )
         sessions = result.scalars().all()
 
-        items = [await self._build_summary(s) for s in sessions]
+        pull_requests = await self._linked_pull_requests(sessions)
+        items = [await self._build_summary(s, pull_requests=pull_requests) for s in sessions]
         return SuggestionSessionListResponse(items=items)
+
+    async def _linked_pull_requests(
+        self, sessions: Sequence[SuggestionSession]
+    ) -> dict[UUID, PullRequest]:
+        """Load the pull requests of many suggestions in one query."""
+        pr_ids = [session.pr_id for session in sessions if session.pr_id is not None]
+        if not pr_ids:
+            return {}
+        result = await self.db.execute(select(PullRequest).where(PullRequest.id.in_(pr_ids)))
+        return {pr.id: pr for pr in result.scalars().all()}
 
     async def list_pending(
         self,
@@ -1772,11 +1783,7 @@ class SuggestionService:
                 if tiers_by_session_id[session.id] in (TrustTier.TRUSTED, TrustTier.REVIEWER)
             ]
 
-        pull_requests: dict[UUID, PullRequest] = {}
-        pr_ids = [session.pr_id for session in sessions if session.pr_id is not None]
-        if pr_ids:
-            pr_result = await self.db.execute(select(PullRequest).where(PullRequest.id.in_(pr_ids)))
-            pull_requests = {pr.id: pr for pr in pr_result.scalars().all()}
+        pull_requests = await self._linked_pull_requests(sessions)
 
         items = [
             await self._build_summary(
