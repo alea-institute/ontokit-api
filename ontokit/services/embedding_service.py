@@ -331,6 +331,9 @@ class EmbeddingService:
             raise EmbeddingBudgetExceeded(str(reason))
 
         async def finalize(*, succeeded: bool) -> None:
+            # The reservation is a guess from the text length. Once the provider says
+            # what it billed, the budget counts that.
+            billed = getattr(provider, "billed_tokens", None) if succeeded else None
             try:
                 async with async_session_maker() as audit_db:
                     await finalize_llm_call(
@@ -338,6 +341,8 @@ class EmbeddingService:
                         reservation_id,
                         endpoint,
                         succeeded=succeeded,
+                        input_tokens=billed,
+                        cost_estimate_usd=None if billed is None else billed * input_price,
                     )
             except Exception as exc:
                 # The committed reservation remains budget-visible and explicitly
