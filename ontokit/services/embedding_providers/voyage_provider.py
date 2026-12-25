@@ -9,7 +9,7 @@ from ontokit.services.embedding_providers.base import EmbeddingProvider
 logger = logging.getLogger(__name__)
 
 _MODEL_DIMS = {
-    "voyage-3-lite": 1024,
+    "voyage-3-lite": 512,
     "voyage-3": 1024,
     "voyage-code-3": 1024,
 }
