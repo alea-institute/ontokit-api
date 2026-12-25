@@ -3624,9 +3624,11 @@ async def test_bulk_self_approval_does_not_poison_following_item(
         nonlocal expired
         expired = True
 
-    async def refresh(project: object) -> None:
+    async def refresh(row: object) -> None:
         nonlocal expired
-        assert project is lifecycle.project
+        if row is other:  # The approval reads its session again under the branch lock.
+            return
+        assert row is lifecycle.project
         expired = False
 
     monkeypatch.setattr(

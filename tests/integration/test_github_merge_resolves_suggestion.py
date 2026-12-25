@@ -8,15 +8,16 @@ from __future__ import annotations
 
 from collections.abc import AsyncIterator
 from pathlib import Path
+from typing import Any
 from unittest.mock import AsyncMock, patch
-from uuid import uuid4
+from uuid import UUID, uuid4
 
 import pygit2
 import pytest
 import pytest_asyncio
 from fastapi import HTTPException
 from sqlalchemy import delete, select
-from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from ontokit import worker
 from ontokit.core.auth import CurrentUser
@@ -309,3 +310,59 @@ async def test_conflict_leaves_an_unlanded_merge_open_for_review(
     assert refused.value.status_code == 409
     assert await case.state() == ("submitted", "open")
     assert await case.outcomes() == []
+
+
+@pytest.mark.asyncio
+async def test_sync_that_overtakes_an_approval_leaves_one_outcome(case: Case) -> None:
+    """The approval finds the merge unrecorded, then the sync records it first."""
+    await case.webhook(case.merge_on_github())
+    with patch.object(SuggestionService, "finish_landed_suggestions", AsyncMock()):
+        await case.sync()
+    look = SuggestionService._reopen_unlanded_merge
+    sessions = async_sessionmaker(case.db.bind, expire_on_commit=False)
+
+    async def overtaken(service: SuggestionService, project_id: UUID, pr: PullRequest) -> bool:
+        reopened = await look(service, project_id, pr)
+        async with sessions() as other:
+            assert await SuggestionService(other, case.git).finish_landed_suggestions(
+                project_id, "main"
+            )
+        return reopened
+
+    with (
+        patch.object(SuggestionService, "_reopen_unlanded_merge", overtaken),
+        pytest.raises(HTTPException) as refused,
+    ):
+        await case.approve()
+
+    assert (refused.value.status_code, refused.value.detail) == (
+        400,
+        "Session is merged, cannot approve",
+    )
+    assert await case.outcomes() == [("accepted", "github:octocat")]
+    assert len(await case.told()) == 1
+
+
+@pytest.mark.asyncio
+async def test_approval_whose_merge_another_reviewer_recorded_still_succeeds(case: Case) -> None:
+    """The second approval sees the first one's merge before the first records it."""
+    other_reviewer = CurrentUser(id="second", name="Second", email="second@example.test")
+    case.db.add(ProjectMember(project_id=case.project_id, user_id="second", role="editor"))
+    await case.db.commit()
+    merge = PullRequestService._merge_pull_request_for_suggestion
+    sessions = async_sessionmaker(case.db.bind, expire_on_commit=False)
+
+    async def overtaken(service: PullRequestService, *args: Any, **kwargs: Any) -> Any:
+        response = await merge(service, *args, **kwargs)
+        async with sessions() as other:
+            await SuggestionService(other, case.git).approve(
+                case.project_id, f"s-{case.project_id.hex}", other_reviewer
+            )
+        return response
+
+    with patch.object(PullRequestService, "_merge_pull_request_for_suggestion", overtaken):
+        await case.approve()
+
+    assert await case.state() == ("merged", "merged")
+    assert await case.outcomes() == [("accepted", "second")]
+    assert [kind for _, kind in await case.told()].count("suggestion_approved") == 1

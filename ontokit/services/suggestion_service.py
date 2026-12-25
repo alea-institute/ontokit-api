@@ -1982,8 +1982,14 @@ class SuggestionService:
                 logger.warning("PR merge failed for suggestion session %s", session_id)
                 raise
 
-        await self._mark_merged(project, session, user, decided_by)
-        await self.db.commit()
+        # The sync, GitHub's webhook, or another approval may record the same merge now.
+        async with branch_write_lock(self.db, project_id, session.branch):
+            await self.db.refresh(session)
+            if pr_already_merged:
+                self._require_awaiting_decision(session, "approve")
+            if session.status != SuggestionSessionStatus.MERGED.value:
+                await self._mark_merged(project, session, user, decided_by)
+            await self.db.commit()
         default_branch = self.git_service.get_default_branch(project_id)
         if merge_commit_hash:
             try:
