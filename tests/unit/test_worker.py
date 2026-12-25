@@ -617,7 +617,11 @@ class TestStartupShutdown:
     async def test_startup_creates_engine_and_factory(self) -> None:
         """startup populates ctx with engine and session_factory."""
         ctx: dict[str, Any] = {}
-        with patch("ontokit.worker.create_async_engine") as mock_engine_fn:
+        with (
+            patch("ontokit.worker.create_async_engine") as mock_engine_fn,
+            # Startup changes this process-wide service; keep other tests' own.
+            patch("ontokit.worker.get_ontology_service"),
+        ):
             mock_engine = Mock()
             mock_engine_fn.return_value = mock_engine
 
