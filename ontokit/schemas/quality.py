@@ -110,7 +110,10 @@ class ConsistencyCheckResult(BaseModel):
         ),
     )
     duration_ms: float
-    last_run: LastRun = Field(default="finished", description=_LAST_RUN_DESCRIPTION)
+
+
+class LatestConsistencyCheck(ConsistencyCheckResult):
+    last_run: LastRun = Field(..., description=_LAST_RUN_DESCRIPTION)
 
 
 class ConsistencyCheckTriggerResponse(BaseModel):
@@ -145,7 +148,10 @@ class DuplicateDetectionResult(BaseModel):
             "it never ran, or its result expired after ten minutes."
         ),
     )
-    last_run: LastRun = Field(default="finished", description=_LAST_RUN_DESCRIPTION)
+
+
+class LatestDuplicateDetection(DuplicateDetectionResult):
+    last_run: LastRun = Field(..., description=_LAST_RUN_DESCRIPTION)
 
 
 # --- Shared job status ---

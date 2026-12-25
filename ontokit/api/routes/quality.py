@@ -25,6 +25,8 @@ from ontokit.schemas.quality import (
     CrossReferencesResponse,
     DuplicateDetectionResult,
     DuplicateDetectionTriggerResponse,
+    LatestConsistencyCheck,
+    LatestDuplicateDetection,
     QualityJobPendingResponse,
 )
 from ontokit.services.cross_reference_service import get_cross_references
@@ -201,14 +203,14 @@ async def get_quality_job_result(
 
 @router.get(
     "/{project_id}/quality/issues",
-    response_model=ConsistencyCheckResult,
+    response_model=LatestConsistencyCheck,
 )
 async def get_consistency_issues(
     project_id: UUID,
     db: Annotated[AsyncSession, Depends(get_db)],
     user: OptionalUser,
     branch: str | None = Query(default=None, description="Branch name"),
-) -> ConsistencyCheckResult:
+) -> LatestConsistencyCheck:
     """Get the branch's latest consistency check.
 
     ``checked_at`` is null, with no issues, when no finished check is stored for the branch.
@@ -225,7 +227,7 @@ async def get_consistency_issues(
     if cached is not None:
         try:
             result = ConsistencyCheckResult.model_validate_json(cached)
-            return result.model_copy(update={"last_run": unfinished or "finished"})
+            return LatestConsistencyCheck(**result.model_dump(), last_run=unfinished or "finished")
         except pydantic.ValidationError as e:
             logger.error("Corrupt cached consistency result: %s", e)
             raise HTTPException(
@@ -234,7 +236,7 @@ async def get_consistency_issues(
             ) from e
 
     # An empty list with a time would read as a clean result.
-    return ConsistencyCheckResult(
+    return LatestConsistencyCheck(
         project_id=str(project_id),
         branch=resolved_branch,
         issues=[],
@@ -342,14 +344,14 @@ async def get_duplicate_job_result(
 
 @router.get(
     "/{project_id}/quality/duplicates/latest",
-    response_model=DuplicateDetectionResult,
+    response_model=LatestDuplicateDetection,
 )
 async def get_latest_duplicates(
     project_id: UUID,
     db: Annotated[AsyncSession, Depends(get_db)],
     user: OptionalUser,
     branch: str | None = Query(default=None, description="Branch name"),
-) -> DuplicateDetectionResult:
+) -> LatestDuplicateDetection:
     """Get the branch's latest duplicate detection run.
 
     ``checked_at`` is null, with no clusters, when no finished run is stored for the branch.
@@ -364,7 +366,9 @@ async def get_latest_duplicates(
     if cached is not None:
         try:
             result = DuplicateDetectionResult.model_validate_json(cached)
-            return result.model_copy(update={"last_run": unfinished or "finished"})
+            return LatestDuplicateDetection(
+                **result.model_dump(), last_run=unfinished or "finished"
+            )
         except pydantic.ValidationError as e:
             logger.error("Corrupt cached duplicates result: %s", e)
             raise HTTPException(
@@ -372,7 +376,7 @@ async def get_latest_duplicates(
                 detail="Cached result is corrupt",
             ) from e
 
-    return DuplicateDetectionResult(
+    return LatestDuplicateDetection(
         clusters=[],
         threshold=0.85,
         checked_at=None,
