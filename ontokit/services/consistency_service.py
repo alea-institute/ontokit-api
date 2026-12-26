@@ -16,6 +16,10 @@ _CLASS_TYPES = {OWL.Class, RDFS.Class}
 _PROPERTY_TYPES = {OWL.ObjectProperty, OWL.DatatypeProperty, OWL.AnnotationProperty, RDF.Property}
 
 
+# Vocabularies that no ontology declares for itself.
+_WELL_KNOWN_NAMESPACES = (str(RDF), str(RDFS), str(OWL), str(XSD), str(SKOS), str(DCTERMS))
+
+
 def _iter_classes(graph: Graph) -> Iterator[URIRef]:
     """Yield all URIRef subjects declared as any class type."""
     seen: set[URIRef] = set()
@@ -202,7 +206,7 @@ def _check_orphan_individual(graph: Graph) -> list[ConsistencyIssue]:
             if isinstance(t, URIRef) and t != OWL.NamedIndividual
         ]
         for t in types:
-            if t not in declared_classes:
+            if t not in declared_classes and not str(t).startswith(_WELL_KNOWN_NAMESPACES):
                 issues.append(
                     ConsistencyIssue(
                         rule_id="orphan_individual",
@@ -319,17 +323,10 @@ def _check_dangling_ref(graph: Graph) -> list[ConsistencyIssue]:
     all_subjects = {s for s in graph.subjects(None, None) if isinstance(s, URIRef)}
     known = declared | all_subjects
 
-    # Skip well-known vocabulary namespaces and explicitly imported ontologies.
+    # Skip well-known vocabularies and explicitly imported ontologies.
     # Do NOT skip graph-registered prefixes, as those include the project's own
     # namespace and would hide dangling references within local terms.
-    well_known_ns = {
-        str(RDF),
-        str(RDFS),
-        str(OWL),
-        str(XSD),
-        str(SKOS),
-        str(DCTERMS),
-    }
+    well_known_ns = set(_WELL_KNOWN_NAMESPACES)
     # Derive imported namespaces from owl:imports triples
     imported_ns = set()
     for _ontology, _pred, imported in graph.triples((None, OWL.imports, None)):
