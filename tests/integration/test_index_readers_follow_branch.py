@@ -20,7 +20,7 @@ from arq import Retry
 from fastapi import FastAPI
 from rdflib import Graph
 from rdflib.namespace import RDFS
-from sqlalchemy import delete, update
+from sqlalchemy import delete, select, update
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from ontokit import worker
@@ -30,6 +30,7 @@ from ontokit.core.config import settings
 from ontokit.core.database import get_db
 from ontokit.git.bare_repository import BareGitRepositoryService
 from ontokit.models.llm_config import ProjectLLMConfig
+from ontokit.models.llm_generated_entity import LLMGeneratedEntity
 from ontokit.models.ontology_index import OntologyIndexStatus
 from ontokit.models.project import Project, ProjectMember
 from ontokit.models.translation import ProjectTranslationConfig
@@ -244,6 +245,35 @@ async def test_validation_follows_every_parent(case: Case, indexed: bool) -> Non
     }
     assert await codes("Shared", "Shared") == ["VALID-03"]
     assert await codes("Shared", "Root") == []
+
+
+@pytest.mark.asyncio
+async def test_without_a_branch_both_read_the_default_one(case: Case, model: AsyncMock) -> None:
+    """An imported repository may call its default branch anything."""
+    case.commit(AFTER)
+    repo = case.git.get_repository(case.project_id).repo
+    repo.references["refs/heads/main"].rename("refs/heads/trunk")
+    repo.set_head("refs/heads/trunk")
+
+    answer = await case.post(
+        "llm/validate-entity",
+        {
+            "entity_iri": f"{NS}Root",
+            "label": "Root",
+            "parent_iris": [f"{NS}New"],
+            "labels": [{"value": "Root", "lang": "en"}],
+        },
+    )
+    await case.post(
+        "llm/generate-suggestions", {"class_iri": f"{NS}Root", "suggestion_type": "children"}
+    )
+
+    assert "VALID-03" in [error["code"] for error in answer["errors"]]
+    assert "Payment duty" in json.dumps(model.chat.await_args.args[0])
+    branch = await case.db.scalar(
+        select(LLMGeneratedEntity.branch).where(LLMGeneratedEntity.project_id == case.project_id)
+    )
+    assert branch == "trunk"
 
 
 @pytest.mark.asyncio

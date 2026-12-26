@@ -123,6 +123,17 @@ async def _require_project_member(
     return role or "admin"
 
 
+async def _branch_or_default(project_id: UUID, branch: str) -> str:
+    """Return the branch, or the project's default branch when none is given."""
+    if branch:
+        return branch
+    git = get_bare_git_service()
+    # Without a repository there is no default branch to look up.
+    if not await asyncio.to_thread(git.repository_exists, project_id):
+        return "main"
+    return await asyncio.to_thread(git.get_default_branch, project_id)
+
+
 async def _get_llm_config(db: AsyncSession, project_id: UUID) -> ProjectLLMConfig | None:
     result = await db.execute(
         select(ProjectLLMConfig).where(ProjectLLMConfig.project_id == project_id)
@@ -253,6 +264,9 @@ async def generate_suggestions(
             status_code=status.HTTP_403_FORBIDDEN,
             detail=f"LLM features are not available for your role ({role})",
         )
+    request = request.model_copy(
+        update={"branch": await _branch_or_default(project_id, request.branch)}
+    )
 
     # 3. Load LLM config — 400 if not configured
     config = await _get_llm_config(db, project_id)
@@ -494,7 +508,7 @@ async def validate_entity(
     await _require_project_member(db, project_id, user.id, user.is_superadmin)
 
     # Detect or derive project namespace
-    branch = "main"  # validate-entity doesn't require a branch param; default to main
+    branch = await _branch_or_default(project_id, "")
     reader = await current_class_reader(db, get_bare_git_service(), project_id, branch)
     project_namespace = request.namespace or await detect_project_namespace(
         project.ontology_iri, db, project_id, branch, reader

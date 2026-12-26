@@ -183,12 +183,12 @@ def test_annotation_suggestion_requires_property_and_value():
 
 
 def test_generate_request_defaults():
-    """GenerateSuggestionsRequest branch defaults to 'main', batch_size to 5."""
+    """GenerateSuggestionsRequest branch defaults to the project's own, batch_size to 5."""
     req = GenerateSuggestionsRequest(
         class_iri="http://example.org#LegalConcept",
         suggestion_type="siblings",
     )
-    assert req.branch == "main"
+    assert req.branch == ""
     assert req.batch_size == 5
 
 
