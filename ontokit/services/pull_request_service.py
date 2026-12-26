@@ -2418,6 +2418,11 @@ class PullRequestService:
             if pr:
                 async with branch_write_lock(self.db, project_id, pr.source_branch):
                     await self.db.refresh(pr)
+                    # GitHub cannot reopen a merged pull request, so this event was
+                    # sent before the merge. A recorded merge is final.
+                    if pr.status != PRStatus.CLOSED.value:
+                        await self.db.commit()
+                        return
                     try:
                         await self._mark_pull_request_open_already_locked(project_id, pr)
                     except HTTPException:
