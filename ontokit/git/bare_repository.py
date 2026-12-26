@@ -646,6 +646,10 @@ class BareOntologyRepository:
 
         return "main"
 
+    def has_branch(self, name: str) -> bool:
+        """Tell whether a branch of exactly this name exists."""
+        return f"refs/heads/{name}" in self.repo.references
+
     def get_branch_commit_hash(self, ref: str) -> str:
         """Get the commit hash for a branch name or ref.
 
