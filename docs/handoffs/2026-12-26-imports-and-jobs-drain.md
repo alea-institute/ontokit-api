@@ -4,7 +4,7 @@
 
 Eleven fixes, one pull request each. Nothing here is merged or deployed. Two reviews replaced three of the first versions: #305 replaces #298, #309 replaces #307, and #312 replaces both #306 and #308. Close the replaced ones without merging.
 
-In the order below, all merge cleanly into `dev` at `248433e` with merge commits. With squash merges, #297 and then #305 conflict in `ontokit/services/ontology_extractor.py`, because `dev` already holds the earlier half of each. Take the pull request's side of the conflicting hunks (`git merge --squash -X theirs`), not its whole file.
+In the order below, all merge cleanly into `dev` at `248433e` with merge commits. With squash merges, #297 and then #305 conflict in `ontokit/services/ontology_extractor.py`, and #312 conflicts in `ontokit/services/ontology_index.py`, because `dev` already holds the earlier half of each. Take the pull request's side of the conflicting hunks (`git merge --squash -X theirs`), not its whole file.
 
 | Order | Pull request | What it fixes |
 |---|---|---|
