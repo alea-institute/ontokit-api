@@ -43,11 +43,13 @@ from ontokit.services.commit_identity import resolve_commit_author
 from ontokit.services.demo_project_provisioning import resolve_current_demo_project
 from ontokit.services.join_request_service import JoinRequestService
 from ontokit.services.ontology_extractor import (
+    ExtractedMetadata,
     NormalizationReport,
     OntologyMetadataExtractor,
     OntologyMetadataUpdater,
     OntologyParseError,
     UnsupportedFormatError,
+    decode_ontology,
 )
 from ontokit.services.ontology_path import keep_connection_path
 from ontokit.services.project_access_policy import (
@@ -95,6 +97,19 @@ def _repository_not_created() -> HTTPException:
         status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
         detail="The project could not be created. Please try again.",
     )
+
+
+def _unnormalized_turtle(
+    file_content: bytes, metadata: ExtractedMetadata, error: Exception
+) -> bytes:
+    """Return a Turtle file's own text; no other format can be stored as .ttl."""
+    if metadata.format_detected == "turtle":
+        # Every later reader expects UTF-8 without a byte order mark.
+        return decode_ontology(file_content, "turtle").encode("utf-8")
+    raise HTTPException(
+        status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+        detail=str(error),
+    ) from error
 
 
 class ProjectService:
@@ -186,9 +201,8 @@ class ProjectService:
             normalization_report = report
             normalization_report_json = json.dumps(report.to_dict())
         except (UnsupportedFormatError, OntologyParseError) as e:
-            # Should not happen since extract_metadata already succeeded, but handle gracefully
             logger.warning(f"Failed to normalize ontology to Turtle: {e}")
-            normalized_content = file_content
+            normalized_content = _unnormalized_turtle(file_content, metadata, e)
 
         project_name = _new_project_name(name_override, metadata.title, filename)
 
@@ -369,7 +383,7 @@ class ProjectService:
             normalization_report_json = json.dumps(report.to_dict())
         except (UnsupportedFormatError, OntologyParseError) as e:
             logger.warning(f"Failed to normalize ontology to Turtle: {e}")
-            normalized_content = file_content
+            normalized_content = _unnormalized_turtle(file_content, metadata, e)
 
         project_name = _new_project_name(name_override, metadata.title, filename)
         project_description = description_override or metadata.description

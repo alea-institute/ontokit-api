@@ -18,7 +18,7 @@ def _read_graph(content: bytes, rdf_format: str) -> Graph:
     """Parse an ontology file, with the statements of every graph it holds."""
     graph = Graph()
     # RDFLib reads bytes as UTF-8, whatever the file says.
-    text = _decode(content, rdf_format)
+    text = decode_ontology(content, rdf_format)
     if rdf_format == "xml" and _is_owl_xml(content):
         raise OntologyParseError(OWL_XML_MESSAGE)
     if rdf_format != "json-ld":
@@ -88,7 +88,7 @@ _BYTE_ORDER_MARKS = (
 _XML_ENCODING = re.compile(rb"""\A\s*<\?xml[^>]*?\sencoding\s*=\s*["']([A-Za-z][\w.-]*)["']""")
 
 
-def _decode(content: bytes, rdf_format: str) -> str:
+def decode_ontology(content: bytes, rdf_format: str) -> str:
     """Decode a file by its byte order mark or XML declaration, else as UTF-8."""
     for mark, encoding in _BYTE_ORDER_MARKS:
         if content.startswith(mark):
@@ -273,7 +273,7 @@ class OntologyMetadataExtractor:
 
         Raises:
             UnsupportedFormatError: If the file format is not supported
-            OntologyParseError: If the file cannot be parsed
+            OntologyParseError: If the file cannot be parsed, or not written as Turtle
         """
         extension = Path(filename).suffix.lower()
 
@@ -335,12 +335,13 @@ class OntologyMetadataExtractor:
         # Detect ontology IRI to preserve as @base directive
         base_iri = self._find_ontology_iri(output_graph)
 
-        # Serialize to Turtle (canonical format)
-        normalized = serialize_graph(output_graph, base=base_iri).encode("utf-8")
-
-        # Parse the normalized output to get actual prefixes used
-        normalized_graph = Graph()
-        normalized_graph.parse(data=normalized, format="turtle")
+        # Serialize to Turtle (canonical format), and read it back for the prefixes in use
+        try:
+            normalized = serialize_graph(output_graph, base=base_iri).encode("utf-8")
+            normalized_graph = Graph()
+            normalized_graph.parse(data=normalized, format="turtle")
+        except Exception as e:
+            raise OntologyParseError(f"Turtle cannot hold this ontology: {e}") from e
         prefixes_after = sorted([prefix for prefix, _ in normalized_graph.namespaces() if prefix])
 
         # Calculate prefix changes
