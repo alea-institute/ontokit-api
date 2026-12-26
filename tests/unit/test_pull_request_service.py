@@ -191,7 +191,7 @@ def mock_db() -> AsyncMock:
     session.add = Mock()
     session.merge = AsyncMock(side_effect=lambda instance: instance)
     session.delete = AsyncMock()
-    session.scalar = AsyncMock()
+    session.scalar = AsyncMock(return_value=None)
     return session
 
 
@@ -1980,6 +1980,8 @@ class TestHandleGitHubPRWebhook:
         mock_db: AsyncMock,
     ) -> None:
         """Webhook with action=closed and merged=true sets PR to merged."""
+        # Without a repository there is no work to look for.
+        service.git_service.repository_exists.return_value = False
         integration = MagicMock()
         integration.sync_enabled = True
 

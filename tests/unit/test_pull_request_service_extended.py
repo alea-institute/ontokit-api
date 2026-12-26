@@ -178,7 +178,7 @@ def mock_db() -> AsyncMock:
     session.add = Mock()
     session.merge = AsyncMock(side_effect=lambda instance: instance)
     session.delete = AsyncMock()
-    session.scalar = AsyncMock()
+    session.scalar = AsyncMock(return_value=None)
     return session
 
 
@@ -1181,6 +1181,8 @@ class TestHandleGitHubPRWebhook:
     @pytest.mark.asyncio
     async def test_closed_merged_pr(self, service: PullRequestService, mock_db: AsyncMock) -> None:
         """Sets status to MERGED when action=closed and merged=True."""
+        # Without a repository there is no work to look for.
+        service.git_service.repository_exists.return_value = False
         integration = MagicMock()
         integration.sync_enabled = True
 
