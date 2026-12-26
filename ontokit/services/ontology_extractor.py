@@ -9,6 +9,26 @@ from rdflib.compare import to_canonical_graph
 from rdflib.namespace import DC, DCTERMS, OWL, RDF, RDFS
 from rdflib.term import Node
 
+
+def _read_graph(content: bytes, rdf_format: str) -> Graph:
+    """Parse an ontology file, with the statements of every graph it holds."""
+    graph = Graph()
+    if rdf_format == "xml" and _is_owl_xml(content):
+        raise OntologyParseError(OWL_XML_MESSAGE)
+    if rdf_format != "json-ld":
+        graph.parse(data=content, format=rdf_format)
+        return graph
+
+    # JSON-LD can name its graphs. A plain Graph drops those statements without a word.
+    dataset = Dataset()
+    dataset.parse(data=content, format=rdf_format)
+    for prefix, namespace in dataset.namespaces():
+        graph.bind(prefix, namespace)
+    for s, p, o, _ in dataset.quads():
+        graph.add((s, p, o))
+    return graph
+
+
 OWL_XML_MESSAGE = (
     "This file is in OWL/XML format, which OntoKit cannot read. "
     "Save it as RDF/XML or Turtle, then import it again."
@@ -37,25 +57,6 @@ def _is_owl_xml(content: bytes) -> bool:
     name, attributes = root[0]
     # RDF/XML may start with owl:Ontology too, and then names it with rdf:about.
     return name == f"{OWL} Ontology" and not any(key.startswith(f"{RDF} ") for key in attributes)
-
-
-def _read_graph(content: bytes, rdf_format: str) -> Graph:
-    """Parse an ontology file, with the statements of every graph it holds."""
-    graph = Graph()
-    if rdf_format == "xml" and _is_owl_xml(content):
-        raise OntologyParseError(OWL_XML_MESSAGE)
-    if rdf_format != "json-ld":
-        graph.parse(data=content, format=rdf_format)
-        return graph
-
-    # JSON-LD can name its graphs. A plain Graph drops those statements without a word.
-    dataset = Dataset()
-    dataset.parse(data=content, format=rdf_format)
-    for prefix, namespace in dataset.namespaces():
-        graph.bind(prefix, namespace)
-    for s, p, o, _ in dataset.quads():
-        graph.add((s, p, o))
-    return graph
 
 
 @dataclass
