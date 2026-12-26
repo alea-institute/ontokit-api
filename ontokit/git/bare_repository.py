@@ -33,6 +33,12 @@ from ontokit.core.rdf_serialization import serialize_graph
 
 logger = logging.getLogger(__name__)
 
+# libgit2 waits forever by default, so one silent connection would hold its caller for
+# good. The second limit counts silence only: a long transfer that keeps moving may
+# take as long as it needs. Both are in milliseconds and apply to the whole process.
+pygit2.settings.server_connect_timeout = 30_000
+pygit2.settings.server_timeout = 120_000
+
 
 def git_author_name(name: str) -> str:
     """Drop what git refuses in a name: angle brackets, controls, and blank names.
