@@ -42,27 +42,39 @@ OWL_XML_MESSAGE = (
 
 
 def _is_owl_xml(content: bytes) -> bool:
-    """Tell OWL/XML from RDF/XML, whose parser can accept it and read it as nonsense."""
+    """Tell OWL/XML from RDF/XML, whose parser can accept it and read it as nonsense.
+
+    Both may start with owl:Ontology, and in both the ontology may lack a name. OWL/XML
+    names it with ontologyIRI, and its elements are types, such as Declaration. The
+    elements in RDF/XML there are properties, such as owl:imports, and start in lower case.
+    """
     parser = expat.ParserCreate(namespace_separator=" ")
-    root: list[tuple[str, dict[str, str]]] = []
+    # The answer, once the root or its first child has given it.
+    found: list[bool] = []
+    inside_root = False
 
-    def note_root(name: str, attributes: dict[str, str]) -> None:
-        if not root:
-            root.append((name, attributes))
+    def look(name: str, attributes: dict[str, str]) -> None:
+        nonlocal inside_root
+        if found:
+            return
+        namespace, _, local_name = name.rpartition(" ")
+        if inside_root:
+            found.append(namespace == str(OWL) and local_name[:1].isupper())
+        elif name != f"{OWL} Ontology":
+            found.append(False)
+        elif "ontologyIRI" in attributes:
+            found.append(True)
+        inside_root = True
 
-    parser.StartElementHandler = note_root
+    parser.StartElementHandler = look
     try:
         for start in range(0, len(content), 65_536):
             parser.Parse(content[start : start + 65_536])
-            if root:
+            if found:
                 break
     except expat.ExpatError:
         pass  # The RDF/XML parser reports a damaged file itself.
-    if not root:
-        return False
-    name, attributes = root[0]
-    # RDF/XML may start with owl:Ontology too, and then names it with rdf:about.
-    return name == f"{OWL} Ontology" and not any(key.startswith(f"{RDF} ") for key in attributes)
+    return found == [True]
 
 
 # Longest first: the UTF-32 mark starts with the UTF-16 one.
