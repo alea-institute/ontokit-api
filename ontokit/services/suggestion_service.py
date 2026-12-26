@@ -2063,16 +2063,24 @@ class SuggestionService:
             outcome_actor_name,
         )
         if session.user_id != user.id:
+            pr_title = await self.db.scalar(
+                select(PullRequest.title).where(PullRequest.id == session.pr_id)
+            )
             await self._notify_decision(
-                project, session, "approved", "Your suggestion was approved"
+                project,
+                session,
+                "approved",
+                "Your suggestion was approved and merged",
+                f"PR #{session.pr_number}: {pr_title}",
             )
 
     async def finish_merged_suggestion(
         self, project: Project, pull_request_id: UUID, user: CurrentUser
-    ) -> None:
+    ) -> bool:
         """Resolve the suggestion behind a pull request merged from its own page.
 
-        The caller holds the branch lock and commits this with the merge.
+        Returns whether there was one to resolve, and so whether its contributor has
+        been told. The caller holds the branch lock and commits this with the merge.
         """
         session = await self.db.scalar(
             select(SuggestionSession)
@@ -2084,6 +2092,7 @@ class SuggestionService:
         )
         if session is not None:
             await self._mark_merged(project, session, user)
+        return session is not None
 
     async def has_unresolved_session(self, pull_request_id: UUID) -> bool:
         """Tell whether a suggestion behind this pull request still waits for a decision."""

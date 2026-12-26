@@ -1296,15 +1296,17 @@ class PullRequestService:
             # Persist the authoritative local merge and its replayable GitHub title
             # before the best-effort remote operation.
             pr.github_sync_merge_title = merge_message
+            # An approval tells the contributor itself that the suggestion was merged.
+            suggestion_answered = require_mergeable is not None
             try:
                 if require_mergeable is None:
                     # Merged from the pull request's own page, not by an approval,
                     # which records its suggestion's outcome itself.
                     from ontokit.services.suggestion_service import SuggestionService
 
-                    await SuggestionService(self.db, self.git_service).finish_merged_suggestion(
-                        project, pr.id, user
-                    )
+                    suggestion_answered = await SuggestionService(
+                        self.db, self.git_service
+                    ).finish_merged_suggestion(project, pr.id, user)
                 await self.db.commit()
             except Exception:
                 self._undo_unrecorded_merge(
@@ -1323,8 +1325,8 @@ class PullRequestService:
             merge_title=merge_message,
         )
 
-        # Notify PR author that their PR was merged
-        if pr.author_id != user.id:
+        # Notify PR author that their PR was merged, unless their suggestion's answer says so
+        if pr.author_id != user.id and not suggestion_answered:
             notif = NotificationService(self.db)
             await notif.create_notification(
                 user_id=pr.author_id,
