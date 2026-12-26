@@ -1,5 +1,7 @@
 """Ontology metadata extraction and update service using RDFLib."""
 
+import codecs
+import re
 from dataclasses import dataclass
 from pathlib import Path
 from xml.parsers import expat
@@ -15,15 +17,17 @@ from ontokit.core.rdf_serialization import serialize_graph
 def _read_graph(content: bytes, rdf_format: str) -> Graph:
     """Parse an ontology file, with the statements of every graph it holds."""
     graph = Graph()
+    # RDFLib reads bytes as UTF-8, whatever the file says.
+    text = _decode(content, rdf_format)
     if rdf_format == "xml" and _is_owl_xml(content):
         raise OntologyParseError(OWL_XML_MESSAGE)
     if rdf_format != "json-ld":
-        graph.parse(data=content, format=rdf_format)
+        graph.parse(data=text, format=rdf_format)
         return graph
 
     # JSON-LD can name its graphs. A plain Graph drops those statements without a word.
     dataset = Dataset()
-    dataset.parse(data=content, format=rdf_format)
+    dataset.parse(data=text, format=rdf_format)
     for prefix, namespace in dataset.namespaces():
         graph.bind(prefix, namespace)
     for s, p, o, _ in dataset.quads():
@@ -71,6 +75,29 @@ def _is_owl_xml(content: bytes) -> bool:
     except expat.ExpatError:
         pass  # The RDF/XML parser reports a damaged file itself.
     return found == [True]
+
+
+# Longest first: the UTF-32 mark starts with the UTF-16 one.
+_BYTE_ORDER_MARKS = (
+    (codecs.BOM_UTF32_LE, "utf-32"),
+    (codecs.BOM_UTF32_BE, "utf-32"),
+    (codecs.BOM_UTF8, "utf-8-sig"),
+    (codecs.BOM_UTF16_LE, "utf-16"),
+    (codecs.BOM_UTF16_BE, "utf-16"),
+)
+_XML_ENCODING = re.compile(rb"""\A\s*<\?xml[^>]*?\sencoding\s*=\s*["']([A-Za-z][\w.-]*)["']""")
+
+
+def _decode(content: bytes, rdf_format: str) -> str:
+    """Decode a file by its byte order mark or XML declaration, else as UTF-8."""
+    for mark, encoding in _BYTE_ORDER_MARKS:
+        if content.startswith(mark):
+            return content.decode(encoding)
+    declared = _XML_ENCODING.match(content) if rdf_format == "xml" else None
+    encoding = codecs.lookup(declared[1].decode("ascii")).name if declared else "utf-8"
+    if encoding in ("idna", "punycode"):
+        raise LookupError(f"unknown encoding: {encoding}")  # These encode domain names.
+    return content.decode(encoding)
 
 
 @dataclass
