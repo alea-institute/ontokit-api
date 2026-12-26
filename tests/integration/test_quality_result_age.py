@@ -130,12 +130,11 @@ async def test_result_says_when_its_branch_has_moved(case: Case, path: str) -> N
 
 
 @pytest.mark.asyncio
-async def test_duplicates_found_in_an_old_index_are_not_current(case: Case) -> None:
-    """Detection reads the index, which can lag behind the branch."""
-    indexed = case.head()
+async def test_duplicates_name_the_commit_that_detection_read(case: Case) -> None:
+    """Detection updates an index that lags behind the branch before it reads it."""
     case.commit(AFTER)
 
     await case.check("duplicates/latest")
 
     result = await case.read("duplicates/latest")
-    assert (result["commit_hash"], result["is_current"]) == (indexed, False)
+    assert (result["commit_hash"], result["is_current"]) == (case.head(), True)

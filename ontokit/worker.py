@@ -1,6 +1,7 @@
 """ARQ worker for background task processing."""
 
 import asyncio
+import contextlib
 import json
 import logging
 from collections.abc import AsyncIterator
@@ -964,7 +965,7 @@ async def run_duplicate_detection_task(
 
         # Run duplicate detection via PostgreSQL trigram similarity
         from ontokit.services.duplicate_detection_service import find_duplicates_sql
-        from ontokit.services.ontology_index import OntologyIndexService
+        from ontokit.services.ontology_index import IndexingInProgressError, OntologyIndexService
 
         # Detection reads the index. Without one it would find nothing and report
         # "no duplicates". An index that was ready once keeps its rows through a
@@ -977,6 +978,23 @@ async def run_duplicate_detection_task(
                 f"The index of branch {branch} is not ready yet; "
                 "run duplicate detection again once indexing finishes"
             )
+
+        # Rows of an older commit would report entities that are gone and miss new ones.
+        git_service = BareGitRepositoryService()
+        head = None
+        if git_service.repository_exists(project_uuid):
+            with contextlib.suppress(ValueError):
+                head = git_service.get_repository(project_uuid).get_branch_commit_hash(branch)
+        if head is not None and index_status.commit_hash != head:
+            try:
+                # Raises Retry, for this job too, while another run holds the index.
+                await run_ontology_index_task(ctx, project_id, branch, head)
+            except IndexingInProgressError:
+                raise ValueError(
+                    f"The index of branch {branch} is still being updated; "
+                    "run duplicate detection again once indexing finishes"
+                ) from None
+            await db.refresh(index_status)
 
         detection_result = await find_duplicates_sql(db, project_uuid, branch, threshold)
 
@@ -1018,6 +1036,10 @@ async def run_duplicate_detection_task(
             "clusters_found": len(detection_result.clusters),
             "status": "completed",
         }
+
+    except Retry:
+        # The job runs again, so its status stays "pending".
+        raise
 
     except BaseException as e:
         # BaseException: ARQ's timeout arrives as CancelledError.
@@ -1872,7 +1894,11 @@ class WorkerSettings:
         func(run_ontology_index_task, max_tries=ONTOLOGY_INDEX_MAX_TRIES),
         run_lint_task,
         func(run_consistency_check_task, timeout=QUALITY_JOB_TIMEOUT_SECONDS),
-        func(run_duplicate_detection_task, timeout=QUALITY_JOB_TIMEOUT_SECONDS),
+        func(
+            run_duplicate_detection_task,
+            timeout=QUALITY_JOB_TIMEOUT_SECONDS,
+            max_tries=ONTOLOGY_INDEX_MAX_TRIES,
+        ),
         check_normalization_status_task,
         run_normalization_task,
         check_all_projects_normalization,

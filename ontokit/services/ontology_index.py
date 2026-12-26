@@ -85,6 +85,28 @@ def _extract_local_name(iri: str) -> str:
     return iri.rsplit("/", 1)[-1]
 
 
+def labels_in_graph(
+    graph: Graph, entity_iri: str | None = None
+) -> list[tuple[str, str, str | None, str]]:
+    """Return the (entity, property, language, value) rows that the index would hold."""
+    wanted = URIRef(entity_iri) if entity_iri is not None else None
+    subjects = {
+        subject
+        for rdf_type, _ in RDF_TYPE_MAP
+        for subject in ([wanted] if wanted is not None else graph.subjects(RDF.type, rdf_type))
+        if isinstance(subject, URIRef)
+        and subject != OWL.Thing
+        and (wanted is None or (subject, RDF.type, rdf_type) in graph)
+    }
+    return [
+        (str(subject), prop_iri, obj.language, str(obj))
+        for subject in subjects
+        for prop_iri, prop in LABEL_PROPERTIES
+        for obj in graph.objects(subject, prop)
+        if isinstance(obj, RDFLiteral)
+    ]
+
+
 class IndexingInProgressError(RuntimeError):
     """Another run holds this branch's index, so the requested reindex did not happen."""
 
