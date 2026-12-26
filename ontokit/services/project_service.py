@@ -160,7 +160,8 @@ class ProjectService:
 
         # Extract metadata from the ontology file
         try:
-            metadata = extractor.extract_metadata(file_content, filename)
+            # Parsing takes seconds on a large ontology; keep other requests moving.
+            metadata = await asyncio.to_thread(extractor.extract_metadata, file_content, filename)
         except UnsupportedFormatError as e:
             raise HTTPException(
                 status_code=status.HTTP_400_BAD_REQUEST,
@@ -178,10 +179,11 @@ class ProjectService:
         normalization_report_json: str | None = None
         normalization_report: NormalizationReport | None = None
         try:
-            normalized_content, normalization_report = extractor.normalize_to_turtle(
-                file_content, filename, use_canonical=False
+            normalized_content, report = await asyncio.to_thread(
+                extractor.normalize_to_turtle, file_content, filename, use_canonical=False
             )
-            normalization_report_json = json.dumps(normalization_report.to_dict())
+            normalization_report = report
+            normalization_report_json = json.dumps(report.to_dict())
         except (UnsupportedFormatError, OntologyParseError) as e:
             # Should not happen since extract_metadata already succeeded, but handle gracefully
             logger.warning(f"Failed to normalize ontology to Turtle: {e}")
@@ -342,7 +344,8 @@ class ProjectService:
 
         # Extract metadata
         try:
-            metadata = extractor.extract_metadata(file_content, filename)
+            # Parsing takes seconds on a large ontology; keep other requests moving.
+            metadata = await asyncio.to_thread(extractor.extract_metadata, file_content, filename)
         except UnsupportedFormatError as e:
             raise HTTPException(
                 status_code=status.HTTP_400_BAD_REQUEST,
@@ -358,10 +361,11 @@ class ProjectService:
         normalization_report_json: str | None = None
         normalization_report: NormalizationReport | None = None
         try:
-            normalized_content, normalization_report = extractor.normalize_to_turtle(
-                file_content, filename, use_canonical=False
+            normalized_content, report = await asyncio.to_thread(
+                extractor.normalize_to_turtle, file_content, filename, use_canonical=False
             )
-            normalization_report_json = json.dumps(normalization_report.to_dict())
+            normalization_report = report
+            normalization_report_json = json.dumps(report.to_dict())
         except (UnsupportedFormatError, OntologyParseError) as e:
             logger.warning(f"Failed to normalize ontology to Turtle: {e}")
             normalized_content = file_content
