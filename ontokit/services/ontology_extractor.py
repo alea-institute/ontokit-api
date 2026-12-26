@@ -2,16 +2,48 @@
 
 from dataclasses import dataclass
 from pathlib import Path
+from xml.parsers import expat
 
 from rdflib import Dataset, Graph, Literal, Namespace, URIRef
 from rdflib.compare import to_canonical_graph
 from rdflib.namespace import DC, DCTERMS, OWL, RDF, RDFS
 from rdflib.term import Node
 
+OWL_XML_MESSAGE = (
+    "This file is in OWL/XML format, which OntoKit cannot read. "
+    "Save it as RDF/XML or Turtle, then import it again."
+)
+
+
+def _is_owl_xml(content: bytes) -> bool:
+    """Tell OWL/XML from RDF/XML, whose parser can accept it and read it as nonsense."""
+    parser = expat.ParserCreate(namespace_separator=" ")
+    root: list[tuple[str, dict[str, str]]] = []
+
+    def note_root(name: str, attributes: dict[str, str]) -> None:
+        if not root:
+            root.append((name, attributes))
+
+    parser.StartElementHandler = note_root
+    try:
+        for start in range(0, len(content), 65_536):
+            parser.Parse(content[start : start + 65_536])
+            if root:
+                break
+    except expat.ExpatError:
+        pass  # The RDF/XML parser reports a damaged file itself.
+    if not root:
+        return False
+    name, attributes = root[0]
+    # RDF/XML may start with owl:Ontology too, and then names it with rdf:about.
+    return name == f"{OWL} Ontology" and not any(key.startswith(f"{RDF} ") for key in attributes)
+
 
 def _read_graph(content: bytes, rdf_format: str) -> Graph:
     """Parse an ontology file, with the statements of every graph it holds."""
     graph = Graph()
+    if rdf_format == "xml" and _is_owl_xml(content):
+        raise OntologyParseError(OWL_XML_MESSAGE)
     if rdf_format != "json-ld":
         graph.parse(data=content, format=rdf_format)
         return graph
@@ -160,6 +192,8 @@ class OntologyMetadataExtractor:
 
         try:
             graph = _read_graph(content, rdf_format)
+        except OntologyParseError:
+            raise
         except Exception as e:
             raise OntologyParseError(f"Failed to parse ontology: {e}") from e
 
@@ -222,6 +256,8 @@ class OntologyMetadataExtractor:
 
         try:
             graph = _read_graph(content, rdf_format)
+        except OntologyParseError:
+            raise
         except Exception as e:
             raise OntologyParseError(f"Failed to parse ontology: {e}") from e
 
@@ -610,6 +646,8 @@ class OntologyMetadataUpdater:
         # Parse the graph
         try:
             graph = _read_graph(content, rdf_format)
+        except OntologyParseError:
+            raise
         except Exception as e:
             raise OntologyParseError(f"Failed to parse ontology: {e}") from e
 
