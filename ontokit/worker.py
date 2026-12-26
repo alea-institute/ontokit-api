@@ -13,7 +13,7 @@ from uuid import UUID
 
 import pygit2
 from arq import ArqRedis, Retry, cron, func
-from sqlalchemy import select
+from sqlalchemy import inspect, select
 from sqlalchemy.exc import ProgrammingError, SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
 from sqlalchemy.orm import selectinload
@@ -1320,6 +1320,16 @@ async def sync_github_integration(
     return GITHUB_SYNC_SYNCED
 
 
+async def _load_github_integration(db: AsyncSession, project_id: UUID) -> GitHubIntegration | None:
+    """Load one project's integration with everything that its sync reads."""
+    result = await db.execute(
+        select(GitHubIntegration)
+        .options(integration_target_load())
+        .where(GitHubIntegration.project_id == project_id)
+    )
+    return result.scalar_one_or_none()
+
+
 async def sync_github_projects(ctx: dict[str, Any]) -> dict[str, Any]:
     """Periodic task: pull from remote + push local commits for all GitHub-connected projects."""
     db: AsyncSession = ctx["db"]
@@ -1334,13 +1344,21 @@ async def sync_github_projects(ctx: dict[str, Any]) -> dict[str, Any]:
                 GitHubIntegration.sync_status != "conflict",
             )
         )
-        integrations = result.scalars().all()
+        integrations = [(row.project_id, row) for row in result.scalars().all()]
 
         git_service = BareGitRepositoryService()
         synced = 0
         errors = 0
 
-        for integration in integrations:
+        for project_id, loaded in integrations:
+            integration = loaded
+            if isinstance(loaded, GitHubIntegration) and inspect(loaded).expired:
+                # An earlier project's failure rolled the session back, which expires
+                # every row it holds, and reading an expired row here would fail.
+                reloaded = await _load_github_integration(db, project_id)
+                if reloaded is None:
+                    continue  # Disconnected since the sweep began.
+                integration = reloaded
             outcome = await sync_github_integration(db, integration, git_service)
             if outcome == GITHUB_SYNC_SYNCED:
                 synced += 1
@@ -1371,12 +1389,7 @@ async def sync_github_project_task(ctx: dict[str, Any], project_id: str) -> dict
     """
     db: AsyncSession = ctx["db"]
     pid = UUID(project_id)
-    result = await db.execute(
-        select(GitHubIntegration)
-        .options(integration_target_load())
-        .where(GitHubIntegration.project_id == pid)
-    )
-    integration = result.scalar_one_or_none()
+    integration = await _load_github_integration(db, pid)
     if integration is None:
         logger.info("GitHub push sync for project %s skipped: no integration", project_id)
         return {"project_id": project_id, "status": GITHUB_SYNC_SKIPPED}
