@@ -1092,6 +1092,14 @@ class OntologyService:
         self._used[key] = time.monotonic()
         return revision is None or self._revisions.get(key) in (revision, _PINNED)
 
+    def graph_at(self, project_id: UUID, branch: str, revision: str) -> Graph | None:
+        """Return the cached graph if it was read at exactly this commit.
+
+        Other requests may be reading it, so the caller must not change it.
+        """
+        key = (project_id, branch)
+        return self._graphs.get(key) if self._revisions.get(key) == revision else None
+
     def unload(self, project_id: UUID, branch: str | None = None) -> None:
         """Remove a project's ontology graph from memory.
 
