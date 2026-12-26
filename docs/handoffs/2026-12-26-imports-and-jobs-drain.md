@@ -24,7 +24,7 @@ No migrations, dependencies, or settings change.
 
 - **Migrations.** All 60 run up and down on an empty database, and up with rows in every table except `entity_embedding_staging`. Going down with rows works until a migration that refuses on purpose to drop recorded data.
 - **Concurrent edits.** Parallel source saves, merges, closes, branch deletions, and branch creations lost no edit and left no half-finished state.
-- **Job retries and cancellation.** The index, lint, normalization, consistency, duplicate, embedding, and translation jobs were read, not run under cancellation. Each cleans up after a cancel or a second run.
+- **Job retries and cancellation.** The index, lint, normalization, consistency, and duplicate jobs were each cancelled at ten different moments and then run again. Every one recorded its failure or finished in time, and every second run gave the full result. The normalization had nothing to change, so a cancel in the middle of its commit is not covered. The embedding and translation jobs were only read.
 - **Circular hierarchies.** #263, now on `dev`, visits each class once.
 
 ## Known and left alone
