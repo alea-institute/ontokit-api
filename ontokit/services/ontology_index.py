@@ -14,7 +14,7 @@ from uuid import UUID
 from rdflib import Graph, URIRef
 from rdflib import Literal as RDFLiteral
 from rdflib.namespace import OWL, RDF, RDFS, SKOS
-from sqlalchemy import delete, func, select, text, update
+from sqlalchemy import ARRAY, String, any_, bindparam, delete, func, select, text, update
 from sqlalchemy import insert as sa_insert
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -1183,7 +1183,8 @@ class OntologyIndexService:
             select(IndexedEntity.id, IndexedEntity.iri).where(
                 IndexedEntity.project_id == project_id,
                 IndexedEntity.branch == branch,
-                IndexedEntity.iri.in_(iris),
+                # One array each. PostgreSQL takes at most 32,767 separate parameters.
+                IndexedEntity.iri == any_(bindparam("iris", iris, type_=ARRAY(String))),
             )
         )
         iri_to_entity_id: dict[str, uuid.UUID] = {}
@@ -1197,7 +1198,12 @@ class OntologyIndexService:
 
         # Bulk fetch all labels
         labels_result = await self.db.execute(
-            select(IndexedLabel).where(IndexedLabel.entity_id.in_(entity_ids))
+            select(IndexedLabel).where(
+                IndexedLabel.entity_id
+                == any_(
+                    bindparam("entity_ids", entity_ids, type_=ARRAY(IndexedLabel.entity_id.type))
+                )
+            )
         )
         labels_by_entity: dict[uuid.UUID, list[Any]] = {}
         for lbl in labels_result.scalars().all():
