@@ -627,7 +627,6 @@ class TestGetRootClasses:
         root_row.iri = "http://example.org/Animal"
         root_row.local_name = "Animal"
         root_row.deprecated = False
-        root_row.child_count = 2
 
         mock_roots_result = MagicMock()
         mock_roots_result.all.return_value = [root_row]
@@ -647,7 +646,11 @@ class TestGetRootClasses:
         mock_labels = MagicMock()
         mock_labels.scalars.return_value.all.return_value = [mock_label]
 
-        mock_db.execute.side_effect = [mock_roots_result, mock_entities, mock_labels]
+        count_row = MagicMock(parent_iri="http://example.org/Animal", child_count=2)
+        mock_counts = MagicMock()
+        mock_counts.all.return_value = [count_row]
+
+        mock_db.execute.side_effect = [mock_roots_result, mock_entities, mock_labels, mock_counts]
 
         result = await service.get_root_classes(PROJECT_ID, BRANCH)
         assert len(result) == 1
@@ -683,7 +686,6 @@ class TestGetClassChildren:
         child_row.iri = "http://example.org/Dog"
         child_row.local_name = "Dog"
         child_row.deprecated = False
-        child_row.child_count = 0
 
         mock_children_result = MagicMock()
         mock_children_result.all.return_value = [child_row]
@@ -698,12 +700,21 @@ class TestGetClassChildren:
         mock_labels = MagicMock()
         mock_labels.scalars.return_value.all.return_value = []
 
-        mock_db.execute.side_effect = [mock_children_result, mock_entities, mock_labels]
+        mock_counts = MagicMock()
+        mock_counts.all.return_value = []
+
+        mock_db.execute.side_effect = [
+            mock_children_result,
+            mock_entities,
+            mock_labels,
+            mock_counts,
+        ]
 
         result = await service.get_class_children(PROJECT_ID, BRANCH, "http://example.org/Animal")
         assert len(result) == 1
         assert result[0]["iri"] == "http://example.org/Dog"
         assert result[0]["label"] == "Dog"  # falls back to local_name
+        assert result[0]["child_count"] == 0
 
     @pytest.mark.asyncio
     async def test_returns_empty_for_leaf(

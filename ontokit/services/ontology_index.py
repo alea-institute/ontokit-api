@@ -14,7 +14,7 @@ from uuid import UUID
 from rdflib import Graph, URIRef
 from rdflib import Literal as RDFLiteral
 from rdflib.namespace import OWL, RDF, RDFS, SKOS
-from sqlalchemy import delete, func, select, text, update
+from sqlalchemy import ARRAY, String, any_, bindparam, delete, func, select, text, update
 from sqlalchemy import insert as sa_insert
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -534,6 +534,33 @@ class OntologyIndexService:
     # Query methods
     # ──────────────────────────────────────────────
 
+    async def _child_counts(
+        self, project_id: UUID, branch: str, parent_iris: list[str]
+    ) -> dict[str, int]:
+        """Count the direct children of each listed class that has any.
+
+        This is its own statement, joined to the list itself. Inside the listing,
+        PostgreSQL has to guess how many classes the listing returns, and it reads the
+        hierarchy once per class where it guesses too low.
+        """
+        if not parent_iris:
+            return {}
+        listed = (
+            func.unnest(bindparam("parent_iris", parent_iris, type_=ARRAY(String)))
+            .table_valued("iri")
+            .render_derived(name="listed")
+        )
+        result = await self.db.execute(
+            select(IndexedHierarchy.parent_iri, func.count().label("child_count"))
+            .join(listed, listed.c.iri == IndexedHierarchy.parent_iri)
+            .where(
+                IndexedHierarchy.project_id == project_id,
+                IndexedHierarchy.branch == branch,
+            )
+            .group_by(IndexedHierarchy.parent_iri)
+        )
+        return {row.parent_iri: row.child_count for row in result.all()}
+
     async def get_root_classes(
         self,
         project_id: UUID,
@@ -560,25 +587,11 @@ class OntologyIndexService:
             .exists()
         )
 
-        # Count children for each root class
-        child_count_sub = (
-            select(func.count())
-            .select_from(IndexedHierarchy)
-            .where(
-                IndexedHierarchy.project_id == project_id,
-                IndexedHierarchy.branch == branch,
-                IndexedHierarchy.parent_iri == IndexedEntity.iri,
-            )
-            .correlate(IndexedEntity)
-            .scalar_subquery()
-        )
-
         stmt = (
             select(
                 IndexedEntity.iri,
                 IndexedEntity.local_name,
                 IndexedEntity.deprecated,
-                child_count_sub.label("child_count"),
             )
             .where(
                 IndexedEntity.project_id == project_id,
@@ -596,12 +609,13 @@ class OntologyIndexService:
         # Bulk-resolve labels for all root classes
         iris = [row.iri for row in rows]
         label_map = await self._resolve_labels_bulk(project_id, branch, iris, label_preferences)
+        child_counts = await self._child_counts(project_id, branch, iris)
 
         nodes = [
             {
                 "iri": row.iri,
                 "label": label_map.get(row.iri) or row.local_name,
-                "child_count": row.child_count or 0,
+                "child_count": child_counts.get(row.iri, 0),
                 "deprecated": row.deprecated,
             }
             for row in rows
@@ -619,25 +633,11 @@ class OntologyIndexService:
         label_preferences: list[str] | None = None,
     ) -> list[dict[str, Any]]:
         """Get direct children of a class."""
-        # Sub-count of grandchildren
-        grandchild_count = (
-            select(func.count())
-            .select_from(IndexedHierarchy)
-            .where(
-                IndexedHierarchy.project_id == project_id,
-                IndexedHierarchy.branch == branch,
-                IndexedHierarchy.parent_iri == IndexedEntity.iri,
-            )
-            .correlate(IndexedEntity)
-            .scalar_subquery()
-        )
-
         stmt = (
             select(
                 IndexedEntity.iri,
                 IndexedEntity.local_name,
                 IndexedEntity.deprecated,
-                grandchild_count.label("child_count"),
             )
             .join(
                 IndexedHierarchy,
@@ -660,12 +660,13 @@ class OntologyIndexService:
         # Bulk-resolve labels for all children
         iris = [row.iri for row in rows]
         label_map = await self._resolve_labels_bulk(project_id, branch, iris, label_preferences)
+        child_counts = await self._child_counts(project_id, branch, iris)
 
         nodes = [
             {
                 "iri": row.iri,
                 "label": label_map.get(row.iri) or row.local_name,
-                "child_count": row.child_count or 0,
+                "child_count": child_counts.get(row.iri, 0),
                 "deprecated": row.deprecated,
             }
             for row in rows
@@ -1207,7 +1208,8 @@ class OntologyIndexService:
             select(IndexedEntity.id, IndexedEntity.iri).where(
                 IndexedEntity.project_id == project_id,
                 IndexedEntity.branch == branch,
-                IndexedEntity.iri.in_(iris),
+                # One array each. PostgreSQL takes at most 32,767 separate parameters.
+                IndexedEntity.iri == any_(bindparam("iris", iris, type_=ARRAY(String))),
             )
         )
         iri_to_entity_id: dict[str, uuid.UUID] = {}
@@ -1221,7 +1223,12 @@ class OntologyIndexService:
 
         # Bulk fetch all labels
         labels_result = await self.db.execute(
-            select(IndexedLabel).where(IndexedLabel.entity_id.in_(entity_ids))
+            select(IndexedLabel).where(
+                IndexedLabel.entity_id
+                == any_(
+                    bindparam("entity_ids", entity_ids, type_=ARRAY(IndexedLabel.entity_id.type))
+                )
+            )
         )
         labels_by_entity: dict[uuid.UUID, list[Any]] = {}
         for lbl in labels_result.scalars().all():
