@@ -465,8 +465,9 @@ class OntologyIndexService:
         all while the new rows are a small share of a large table.
         """
         # One order for every run, since each lock lasts until the commit.
-        for model in (IndexedEntity, IndexedLabel, IndexedHierarchy, IndexedAnnotation):
-            await self.db.execute(text(f"ANALYZE {model.__tablename__}"))
+        await self.db.execute(
+            text("ANALYZE indexed_entities, indexed_labels, indexed_hierarchy, indexed_annotations")
+        )
 
     async def _flush_buffer(self, model: type[Base], rows: list[dict[str, Any]]) -> None:
         """Insert all rows in the buffer and clear it."""
