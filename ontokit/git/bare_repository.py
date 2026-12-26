@@ -29,6 +29,7 @@ from ontokit.core.demo_targets import (
     is_demo_repository,
     repository_from_remote_url,
 )
+from ontokit.core.rdf_serialization import serialize_graph
 
 logger = logging.getLogger(__name__)
 
@@ -1677,7 +1678,7 @@ def serialize_deterministic(graph: Graph) -> str:
     # RDFLib allocates generated prefixes in the order it visits predicates.
     for triple in sorted(source, key=lambda t: (str(t[0]), str(t[1]), t[2].n3())):
         ordered.add(triple)
-    return ordered.serialize(format="turtle", base=base)
+    return serialize_graph(ordered, base=base)
 
 
 def semantic_diff(old_graph: Graph, new_graph: Graph) -> dict[str, Any]:
