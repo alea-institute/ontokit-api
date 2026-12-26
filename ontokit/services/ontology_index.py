@@ -505,16 +505,18 @@ class OntologyIndexService:
         """
         owl_thing_iri = str(OWL.Thing)
 
-        # Subquery: IRIs that appear as children with a non-owl:Thing parent
+        # NOT EXISTS, never NOT IN: PostgreSQL compares every class with every child
+        # once the list of children outgrows its memory for one step.
         has_real_parent = (
-            select(IndexedHierarchy.child_iri)
+            select(IndexedHierarchy.id)
             .where(
                 IndexedHierarchy.project_id == project_id,
                 IndexedHierarchy.branch == branch,
+                IndexedHierarchy.child_iri == IndexedEntity.iri,
                 IndexedHierarchy.parent_iri != owl_thing_iri,
             )
-            .correlate(None)
-            .scalar_subquery()
+            .correlate(IndexedEntity)
+            .exists()
         )
 
         # Count children for each root class
@@ -541,7 +543,7 @@ class OntologyIndexService:
                 IndexedEntity.project_id == project_id,
                 IndexedEntity.branch == branch,
                 IndexedEntity.entity_type == ENTITY_TYPE_CLASS,
-                IndexedEntity.iri.notin_(has_real_parent),
+                ~has_real_parent,
                 IndexedEntity.iri != owl_thing_iri,
             )
             .order_by(IndexedEntity.local_name)
