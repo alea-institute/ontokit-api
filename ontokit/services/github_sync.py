@@ -1,5 +1,6 @@
 """GitHub sync service for periodic pull/push of GitHub-connected projects."""
 
+import asyncio
 import logging
 import secrets
 from datetime import UTC, datetime
@@ -103,8 +104,9 @@ async def sync_github_project(
 
         repo = git_service.get_repository(project_id)
 
-        # Fetch from remote
-        if not repo.fetch(token=pat):
+        # Fetch from remote. Network calls run in a thread: they block, and the worker's
+        # other jobs share this event loop.
+        if not await asyncio.to_thread(repo.fetch, token=pat):
             integration.sync_status = "error"
             integration.sync_error = "Failed to fetch from remote"
             await db.commit()
@@ -136,7 +138,8 @@ async def sync_github_project(
             except KeyError:
                 # Remote branch doesn't exist yet — push local
                 await db.commit()  # Release the branch lock; a push moves no local ref.
-                if repo.push(
+                if await asyncio.to_thread(
+                    repo.push,
                     branch=branch,
                     token=pat,
                     target_authorization=authorization.capability,
@@ -194,7 +197,8 @@ async def sync_github_project(
             elif ahead > 0 and behind == 0:
                 # Local is ahead — push
                 await db.commit()  # Release the branch lock; a push moves no local ref.
-                if repo.push(
+                if await asyncio.to_thread(
+                    repo.push,
                     branch=branch,
                     token=pat,
                     target_authorization=authorization.capability,
@@ -226,7 +230,8 @@ async def sync_github_project(
                 await enqueue_change_history(project_id, branch)
                 # Merge succeeded — push the merge commit
                 await db.commit()  # Release the branch lock; a push moves no local ref.
-                if repo.push(
+                if await asyncio.to_thread(
+                    repo.push,
                     branch=branch,
                     token=pat,
                     target_authorization=authorization.capability,
