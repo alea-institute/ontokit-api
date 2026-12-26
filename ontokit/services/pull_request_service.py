@@ -11,7 +11,7 @@ from typing import Any, cast
 from uuid import UUID
 
 from fastapi import HTTPException, status
-from sqlalchemy import and_, func, or_, select, update
+from sqlalchemy import ColumnElement, and_, func, or_, select, update
 from sqlalchemy import delete as sa_delete
 from sqlalchemy.engine import CursorResult
 from sqlalchemy.exc import IntegrityError
@@ -116,6 +116,21 @@ def _github_review_key(pull_request_id: UUID, github_review_id: int) -> UUID:
 
 # Names GitHub as the actor when no OntoKit account did the work.
 GITHUB_ACTOR = "github"
+
+
+def is_github_actor(merged_by: str | None) -> bool:
+    """Tell whether GitHub, not an OntoKit user, made a merge."""
+    return merged_by is not None and (
+        merged_by == GITHUB_ACTOR or merged_by.startswith(f"{GITHUB_ACTOR}:")
+    )
+
+
+def merged_by_github() -> ColumnElement[bool]:
+    """The same test as :func:`is_github_actor`, for a query."""
+    return or_(
+        PullRequest.merged_by == GITHUB_ACTOR,
+        PullRequest.merged_by.like(f"{GITHUB_ACTOR}:%"),
+    )
 
 
 class PullRequestService:
@@ -607,6 +622,25 @@ class PullRequestService:
                     detail=f"Cannot reopen: branch '{branch}' no longer exists",
                 ) from exc
 
+    def _require_reopenable(self, project_id: UUID, pr: PullRequest) -> None:
+        """Allow closed pull requests, and those that only GitHub merged."""
+        from ontokit.services.suggestion_service import SuggestionService
+
+        if pr.status == PRStatus.CLOSED.value:
+            return
+        if (
+            pr.status == PRStatus.MERGED.value
+            # Older records of GitHub's merges name nobody.
+            and (pr.merged_by is None or is_github_actor(pr.merged_by))
+            and self.git_service.repository_exists(project_id)
+            and not SuggestionService(self.db, self.git_service)._work_landed(project_id, pr)
+        ):
+            return
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Only closed pull requests can be reopened",
+        )
+
     async def reopen_pull_request(
         self, project_id: UUID, pr_number: int, user: CurrentUser
     ) -> PRResponse:
@@ -622,21 +656,16 @@ class PullRequestService:
                 detail="Only the author or admins can reopen this pull request",
             )
 
-        if pr.status != PRStatus.CLOSED.value:
-            raise HTTPException(
-                status_code=status.HTTP_400_BAD_REQUEST,
-                detail="Only closed pull requests can be reopened",
-            )
+        self._require_reopenable(project_id, pr)
 
         async with branch_write_lock(self.db, project_id, pr.source_branch):
             # The object fetched before waiting for the lock may be stale.
             await self.db.refresh(pr)
-            if pr.status != PRStatus.CLOSED.value:
-                raise HTTPException(
-                    status_code=status.HTTP_400_BAD_REQUEST,
-                    detail="Only closed pull requests can be reopened",
-                )
+            self._require_reopenable(project_id, pr)
             self._require_pull_request_branches(project_id, pr)
+            if pr.status == PRStatus.MERGED.value:
+                pr.merged_by = pr.merged_by or GITHUB_ACTOR
+                pr.merged_at = None
             await self._mark_pull_request_open_already_locked(project_id, pr)
 
             # Make the validated local transition durable while the branch is
@@ -906,6 +935,7 @@ class PullRequestService:
             stored_number=pr.github_pr_number,
             stored_repo_owner=pr.github_repo_owner,
             stored_repo_name=pr.github_repo_name,
+            merged_on_github=is_github_actor(pr.merged_by),
         )
 
     async def _claimed_github_sync_intent(
@@ -2410,7 +2440,9 @@ class PullRequestService:
                     if pr.status != PRStatus.MERGED.value:
                         if pr_data.get("merged"):
                             await self._record_github_merge(project_id, pr, pr_data)
-                        else:
+                        # GitHub cannot close a merged pull request without a merge, so
+                        # such an event is out of date. It must not hide a missing edit.
+                        elif not is_github_actor(pr.merged_by):
                             pr.status = PRStatus.CLOSED.value
                     await self.db.commit()
 
@@ -2444,18 +2476,62 @@ class PullRequestService:
     async def _record_github_merge(
         self, project_id: UUID, pr: PullRequest, pr_data: dict[str, Any]
     ) -> None:
-        """Record a merge that GitHub made, and resolve its suggestion if the work is here."""
+        """Record a merge that GitHub made, and resolve its suggestion if the work is here.
+
+        Without the work, the pull request keeps its status: calling it merged would
+        hide that the edit is missing. An owner can still merge it here.
+        """
         from ontokit.services.suggestion_service import SuggestionService
 
         login = (pr_data.get("merged_by") or {}).get("login")
-        pr.status = PRStatus.MERGED.value
-        pr.merged_at = datetime.now(UTC)
         pr.merged_by = f"{GITHUB_ACTOR}:{login}" if login else GITHUB_ACTOR
         # The sync usually brings the commits later, and finds them by these.
         pr.merge_commit_hash = pr_data.get("merge_commit_sha")
         pr.head_commit_hash = (pr_data.get("head") or {}).get("sha")
         if self.git_service.repository_exists(project_id):
-            await SuggestionService(self.db, self.git_service).finish_github_merge(project_id, pr)
+            suggestions = SuggestionService(self.db, self.git_service)
+            landed = await suggestions.finish_github_merge(project_id, pr)
+            # Approving an open suggestion brings its edit in, whatever the status here.
+            if not landed and not await suggestions.has_unresolved_session(pr.id):
+                logger.info(
+                    "GitHub merged pull request %s of project %s, but its work is not here",
+                    pr.pr_number,
+                    project_id,
+                )
+                return
+        pr.status = PRStatus.MERGED.value
+        pr.merged_at = datetime.now(UTC)
+
+    async def finish_landed_merges(self, project_id: UUID, branch: str) -> int:
+        """Mark pull requests merged once a sync brings GitHub's merge into ``branch``."""
+        from ontokit.services.suggestion_service import SuggestionService
+
+        suggestions = SuggestionService(self.db, self.git_service)
+        waiting = (
+            PullRequest.status != PRStatus.MERGED.value,
+            merged_by_github(),
+        )
+        rows = await self.db.scalars(
+            select(PullRequest).where(
+                PullRequest.project_id == project_id, PullRequest.target_branch == branch, *waiting
+            )
+        )
+        candidates = [(pr.id, pr.source_branch) for pr in rows]
+        finished = 0
+        for pull_request_id, source_branch in candidates:
+            async with branch_write_lock(self.db, project_id, source_branch):
+                # Someone may have merged it here since the first look.
+                pr = await self.db.scalar(
+                    select(PullRequest)
+                    .where(PullRequest.id == pull_request_id, *waiting)
+                    .execution_options(populate_existing=True)
+                )
+                if pr is not None and suggestions._work_landed(project_id, pr):
+                    pr.status = PRStatus.MERGED.value
+                    pr.merged_at = datetime.now(UTC)
+                    finished += 1
+                await self.db.commit()
+        return finished
 
     async def handle_github_review_webhook(
         self, project_id: UUID, action: str, review_data: dict[str, Any], pr_data: dict[str, Any]
@@ -2771,6 +2847,7 @@ class PullRequestService:
             comment_count=comment_count,
             commits_ahead=commits_ahead,
             can_merge=can_merge,
+            merged_on_github=pr.status != PRStatus.MERGED.value and is_github_actor(pr.merged_by),
         )
 
     def _to_review_response(self, review: PullRequestReview) -> ReviewResponse:

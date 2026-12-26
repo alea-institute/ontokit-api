@@ -30,6 +30,8 @@ class GitHubPRSyncIntent:
     stored_repo_owner: str | None
     stored_repo_name: str | None
     claimed_numbers: frozenset[int] = frozenset()
+    # GitHub merged it, so its state there is settled whatever ``state`` asks.
+    merged_on_github: bool = False
 
 
 class GitHubPullRequestReconciler:
@@ -63,16 +65,17 @@ class GitHubPullRequestReconciler:
                 body=intent.body,
             )
 
+        if mirror.merged and (intent.state == "merged" or intent.merged_on_github):
+            return await self.github.update_pull_request(
+                token=token,
+                owner=owner,
+                repo=repo,
+                pr_number=mirror.number,
+                title=intent.title,
+                body=intent.body,
+            )
+
         if intent.state == "merged":
-            if mirror.merged:
-                return await self.github.update_pull_request(
-                    token=token,
-                    owner=owner,
-                    repo=repo,
-                    pr_number=mirror.number,
-                    title=intent.title,
-                    body=intent.body,
-                )
             # A locally merged PR may have been closed remotely. Reopening and
             # updating metadata makes the subsequent merge replayable.
             await self.github.update_pull_request(

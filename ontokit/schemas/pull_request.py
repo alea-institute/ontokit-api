@@ -78,6 +78,13 @@ class PRResponse(PRBase):
     comment_count: int = 0
     commits_ahead: int = 0
     can_merge: bool = False
+    merged_on_github: bool = Field(
+        default=False,
+        description=(
+            "True when GitHub merged this pull request but its edit is not in this project. "
+            "Merging it here brings the edit in."
+        ),
+    )
 
     model_config = ConfigDict(from_attributes=True)
 
