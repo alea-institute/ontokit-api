@@ -8,6 +8,8 @@ from rdflib.compare import to_canonical_graph
 from rdflib.namespace import DC, DCTERMS, OWL, RDF, RDFS
 from rdflib.term import Node
 
+from ontokit.core.rdf_serialization import serialize_graph
+
 
 @dataclass
 class ExtractedMetadata:
@@ -244,12 +246,7 @@ class OntologyMetadataExtractor:
 
         # Serialize to Turtle (canonical format), and read it back for the prefixes in use
         try:
-            normalized_raw = output_graph.serialize(format="turtle", base=base_iri)
-            normalized: bytes = (
-                normalized_raw.encode("utf-8")
-                if isinstance(normalized_raw, str)
-                else normalized_raw
-            )
+            normalized = serialize_graph(output_graph, base=base_iri).encode("utf-8")
             normalized_graph = Graph()
             normalized_graph.parse(data=normalized, format="turtle")
         except Exception as e:
@@ -652,10 +649,7 @@ class OntologyMetadataUpdater:
                 changes.append("Description (dc:description): added")
 
         # Serialize to Turtle (canonical format), preserving @base directive
-        updated_raw = graph.serialize(format="turtle", base=str(ontology_iri))
-        updated_content: bytes = (
-            updated_raw.encode("utf-8") if isinstance(updated_raw, str) else updated_raw
-        )
+        updated_content = serialize_graph(graph, base=str(ontology_iri)).encode("utf-8")
 
         return updated_content, changes
 
