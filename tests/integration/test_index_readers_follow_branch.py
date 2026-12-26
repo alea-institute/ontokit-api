@@ -211,6 +211,41 @@ async def test_validation_sees_a_cycle_that_the_branch_would_close(case: Case) -
     assert "VALID-03" in [error["code"] for error in answer["errors"]]
 
 
+PARENTS = [f"P{number}" for number in range(6)]
+MANY_PARENTS = (
+    BEFORE
+    + "".join(f":{name} a owl:Class .\n" for name in PARENTS)
+    + f":Shared a owl:Class ; rdfs:subClassOf {', '.join(f':{name}' for name in PARENTS)} .\n"
+)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("indexed", [True, False], ids=["index", "graph"])
+async def test_validation_follows_every_parent(case: Case, indexed: bool) -> None:
+    """Whichever parent a cycle runs through, the proposal is refused."""
+    case.commit(MANY_PARENTS)
+    if indexed:
+        await case.index(MANY_PARENTS)
+
+    async def codes(entity: str, parent: str) -> list[str]:
+        answer = await case.post(
+            "llm/validate-entity",
+            {
+                "entity_iri": f"{NS}{entity}",
+                "label": entity,
+                "parent_iris": [f"{NS}{parent}"],
+                "labels": [{"value": entity, "lang": "en"}],
+            },
+        )
+        return [error["code"] for error in answer["errors"]]
+
+    assert {name: await codes(name, "Shared") for name in PARENTS} == {
+        name: ["VALID-03"] for name in PARENTS
+    }
+    assert await codes("Shared", "Shared") == ["VALID-03"]
+    assert await codes("Shared", "Root") == []
+
+
 @pytest.mark.asyncio
 async def test_translation_coverage_counts_the_branch_head(case: Case) -> None:
     assert (await case.get("translation/coverage"))["total_entities"] == 2
