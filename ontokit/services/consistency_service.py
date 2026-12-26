@@ -332,10 +332,11 @@ def _check_dangling_ref(graph: Graph) -> list[ConsistencyIssue]:
     for _ontology, _pred, imported in graph.triples((None, OWL.imports, None)):
         if isinstance(imported, URIRef):
             imp_str = str(imported)
-            # Ensure namespace ends with separator
-            if not imp_str.endswith(("/", "#")):
-                imp_str += "/"
-            imported_ns.add(imp_str)
+            if imp_str.endswith(("/", "#")):
+                imported_ns.add(imp_str)
+            else:
+                # The IRI does not say which of the two its terms use.
+                imported_ns.update((imp_str + "#", imp_str + "/"))
     external_ns = well_known_ns | imported_ns
 
     predicates = [RDFS.subClassOf, RDFS.domain, RDFS.range]
