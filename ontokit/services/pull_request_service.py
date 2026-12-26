@@ -307,7 +307,9 @@ class PullRequestService:
         """Create a new pull request."""
         project = await self._get_project(project_id)
         self._require_pull_request_author(project, user)
-        if pr_create.source_branch == pr_create.target_branch:
+        target_branch = pr_create.target_branch or self.git_service.get_default_branch(project_id)
+        pr_create = pr_create.model_copy(update={"target_branch": target_branch})
+        if pr_create.source_branch == target_branch:
             raise HTTPException(
                 status_code=status.HTTP_400_BAD_REQUEST,
                 detail="Source and target branches must be different",
@@ -316,7 +318,7 @@ class PullRequestService:
         async with pull_request_write_locks(
             self.db,
             project_id,
-            {pr_create.source_branch, pr_create.target_branch},
+            {pr_create.source_branch, target_branch},
         ):
             db_pr, project = await self._claim_pull_request_already_locked(
                 project_id, pr_create, user, project=project

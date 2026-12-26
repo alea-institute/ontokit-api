@@ -39,7 +39,12 @@ class PRCreate(PRBase):
     # Bounded here, not on PRBase, so responses still read longer legacy rows.
     description: str | None = Field(default=None, max_length=MAX_TEXT_BODY_LENGTH)
     source_branch: str = Field(..., min_length=1, max_length=255)
-    target_branch: str = Field(default="main", min_length=1, max_length=255)
+    target_branch: str | None = Field(
+        default=None,
+        min_length=1,
+        max_length=255,
+        description="Branch to merge into. Defaults to the project's default branch.",
+    )
 
 
 class PRUpdate(BaseModel):
