@@ -585,6 +585,7 @@ class PullRequestService:
                 )
 
             pr.status = PRStatus.CLOSED.value
+            await self._settle_closed_suggestion(pr, user)
 
             # The local transition is authoritative and commits before network I/O.
             await self.db.commit()
@@ -592,6 +593,14 @@ class PullRequestService:
         await self._sync_pull_request_to_github(project_id, pr)
 
         return await self._to_pr_response(pr, project_id)
+
+    async def _settle_closed_suggestion(self, pr: PullRequest, user: CurrentUser) -> None:
+        """Resolve the suggestion behind a pull request that is being closed on its own."""
+        from ontokit.services.suggestion_service import SuggestionService
+
+        await SuggestionService(self.db, self.git_service).settle_closed_pull_request(
+            pr.project_id, pr.id, user
+        )
 
     async def _close_pull_request_for_discard_already_locked(
         self, project_id: UUID, pr_number: int, source_branch: str
@@ -1127,6 +1136,10 @@ class PullRequestService:
                 status_code=status.HTTP_409_CONFLICT,
                 detail="Another open pull request already exists for this source branch",
             ) from exc
+
+        from ontokit.services.suggestion_service import SuggestionService
+
+        await SuggestionService(self.db, self.git_service).restore_reopened_suggestion(pr.id)
 
     async def merge_pull_request(
         self,
@@ -2444,8 +2457,13 @@ class PullRequestService:
                             await self._record_github_merge(project_id, pr, pr_data)
                         # GitHub cannot close a merged pull request without a merge, so
                         # such an event is out of date. It must not hide a missing edit.
-                        elif not is_github_actor(pr.merged_by):
+                        elif not is_github_actor(pr.merged_by) and not self._is_superseded(
+                            pr, pr_data
+                        ):
                             pr.status = PRStatus.CLOSED.value
+                            await self._settle_closed_suggestion(
+                                pr, CurrentUser(id=GITHUB_ACTOR, name="GitHub")
+                            )
                     await self.db.commit()
 
         elif action == "reopened":
@@ -2454,7 +2472,7 @@ class PullRequestService:
                     await self.db.refresh(pr)
                     # GitHub cannot reopen a merged pull request, so this event was
                     # sent before the merge. A recorded merge is final.
-                    if pr.status != PRStatus.CLOSED.value:
+                    if pr.status != PRStatus.CLOSED.value or self._is_superseded(pr, pr_data):
                         await self.db.commit()
                         return
                     try:
@@ -2474,6 +2492,24 @@ class PullRequestService:
             pr.title = pr_data["title"]
             pr.description = pr_data.get("body")
             await self.db.commit()
+
+    @staticmethod
+    def _is_superseded(pr: PullRequest, pr_data: dict[str, Any]) -> bool:
+        """Tell whether a close or reopen on GitHub is older than our last push.
+
+        That push gave GitHub our own state, so the event reports one that is gone.
+        GitHub can deliver events late, and obeying this one would undo a decision
+        that was made here in the meantime.
+        """
+        sent = pr_data.get("updated_at")
+        if not sent or pr.github_sync_status not in (
+            GitHubSyncStatus.PENDING.value,
+            GitHubSyncStatus.SYNCED.value,
+        ):
+            return False
+        pushed = pr.github_sync_last_attempted_at
+        # GitHub's times carry whole seconds. Within one, the event may be the newer.
+        return pushed is not None and datetime.fromisoformat(sent) < pushed.replace(microsecond=0)
 
     async def _record_github_merge(
         self, project_id: UUID, pr: PullRequest, pr_data: dict[str, Any]
