@@ -43,6 +43,10 @@ BATCH_SIZE = 1000
 # An index run cannot last this long, so an older "indexing" row belongs to a dead worker.
 INDEX_RUN_STALE_AFTER = timedelta(minutes=10)
 
+# From this size on, a reindex refreshes the planner's statistics. A smaller index
+# answers quickly even with a poor plan.
+ANALYZE_FROM_ENTITIES = 1000
+
 # Entity type constants matching the plan
 ENTITY_TYPE_CLASS = "class"
 ENTITY_TYPE_OBJECT_PROPERTY = "object_property"
@@ -198,6 +202,8 @@ class OntologyIndexService:
 
             # Extract and insert entities
             entity_count = await self._index_graph(project_id, branch, graph)
+            if entity_count >= ANALYZE_FROM_ENTITIES:
+                await self._refresh_statistics()
 
             # Update status to ready
             await self.db.execute(
@@ -471,6 +477,19 @@ class OntologyIndexService:
         await self._flush_buffer(IndexedAnnotation, annotation_rows)
 
         return entity_count
+
+    async def _refresh_statistics(self) -> None:
+        """
+        Tell PostgreSQL how many rows the project now has.
+
+        Until then it expects about one row, and it opens a tree node by comparing every
+        class with every parent link. Its own refresh comes a minute later, and not at
+        all while the new rows are a small share of a large table.
+        """
+        # One order for every run, since each lock lasts until the commit.
+        await self.db.execute(
+            text("ANALYZE indexed_entities, indexed_labels, indexed_hierarchy, indexed_annotations")
+        )
 
     async def _flush_buffer(self, model: type[Base], rows: list[dict[str, Any]]) -> None:
         """Insert all rows in the buffer and clear it."""
