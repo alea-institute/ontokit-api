@@ -3,13 +3,14 @@
 from __future__ import annotations
 
 from collections.abc import AsyncIterator, Iterator
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from unittest.mock import AsyncMock, patch
 from uuid import uuid4
 
 import pytest
 import pytest_asyncio
-from sqlalchemy import delete, select
+from sqlalchemy import delete, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from ontokit.core.auth import CurrentUser
@@ -90,16 +91,30 @@ class Case:
     async def merge(self) -> None:
         await self.pull_requests.merge_pull_request(self.project_id, 1, PRMergeRequest(), OWNER)
 
-    async def github(self, action: str) -> None:
-        """Deliver GitHub's own report of a close or a reopen."""
-        if action == "closed":
+    async def pushed(self, status: str = "synced") -> None:
+        """Record a push of this pull request's state to GitHub, made just now."""
+        await self.db.execute(
+            update(PullRequest)
+            .where(PullRequest.project_id == self.project_id)
+            .values(github_sync_status=status, github_sync_last_attempted_at=datetime.now(UTC))
+        )
+        await self.db.commit()
+
+    async def github(self, action: str, sent: timedelta | None = None) -> None:
+        """Deliver GitHub's own report of a close or a reopen, sent that long from now."""
+        if not await self.db.scalar(
+            select(GitHubIntegration.id).where(GitHubIntegration.project_id == self.project_id)
+        ):
             self.db.add(
                 GitHubIntegration(
                     project_id=self.project_id, repo_owner="example", repo_name="mirror"
                 )
             )
             await self.db.commit()
-        await self.pull_requests.handle_github_pr_webhook(self.project_id, action, {"number": 7})
+        event: dict[str, object] = {"number": 7}
+        if sent is not None:
+            event["updated_at"] = (datetime.now(UTC) + sent).strftime("%Y-%m-%dT%H:%M:%SZ")
+        await self.pull_requests.handle_github_pr_webhook(self.project_id, action, event)
 
     async def state(self) -> tuple[str, str]:
         """Return the suggestion's status and its pull request's status."""
@@ -243,3 +258,54 @@ async def test_githubs_report_of_our_own_rejection_changes_nothing(case: Case) -
 
     assert await case.state() == ("rejected", "closed")
     assert await case.outcomes() == [("rejected", "owner")]
+
+
+EARLIER, LATER = timedelta(minutes=-5), timedelta(minutes=5)
+
+
+@pytest.mark.asyncio
+async def test_late_reopen_does_not_undo_a_newer_rejection(case: Case) -> None:
+    await case.suggest()
+    await case.suggestions.reject(
+        case.project_id, case.session_id, SuggestionRejectRequest(reason="No"), OWNER
+    )
+    await case.pushed()
+
+    await case.github("reopened", EARLIER)
+
+    assert await case.state() == ("rejected", "closed")
+    linked = await case.db.scalar(
+        select(SuggestionOutcome.outcome).where(
+            SuggestionOutcome.project_id == case.project_id,
+            SuggestionOutcome.session_id.is_not(None),
+        )
+    )
+    assert linked == "rejected"
+
+
+@pytest.mark.asyncio
+async def test_late_close_does_not_dismiss_a_reopened_suggestion(case: Case) -> None:
+    await case.suggest()
+    await case.close(WRITER)
+    await case.reopen()
+    await case.pushed()
+
+    await case.github("closed", EARLIER)
+
+    assert await case.state() == ("submitted", "open")
+    assert await case.outcomes() == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("status", "sent"), [("synced", LATER), ("failed", EARLIER)], ids=["newer", "push-failed"]
+)
+async def test_event_that_no_push_replaced_still_counts(
+    case: Case, status: str, sent: timedelta
+) -> None:
+    await case.suggest()
+    await case.pushed(status)
+
+    await case.github("closed", sent)
+
+    assert await case.state() == ("discarded", "closed")
