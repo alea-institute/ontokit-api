@@ -5,6 +5,8 @@ import logging
 import secrets
 from datetime import UTC, datetime
 from typing import cast
+from uuid import UUID
+from weakref import WeakValueDictionary
 
 import pygit2
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -23,6 +25,9 @@ logger = logging.getLogger(__name__)
 
 # arq task that syncs one project after a default-branch push webhook.
 GITHUB_PROJECT_SYNC_TASK = "sync_github_project_task"
+
+# One lock per project with a sync under way. A lock leaves with its last user.
+_running_syncs: WeakValueDictionary[UUID, asyncio.Lock] = WeakValueDictionary()
 
 
 def github_project_sync_job_id(project_id: object) -> str:
@@ -71,6 +76,24 @@ async def sync_github_project(
     Returns:
         Dict with sync result details
     """
+    # The five-minute sweep and a push webhook can both sync one project. Their network
+    # calls run in threads, and git refuses one of two that move the same ref at once,
+    # which would show a healthy mirror as failed. Let the second wait instead.
+    lock = _running_syncs.setdefault(integration.project_id, asyncio.Lock())
+    async with lock:
+        # The sync before this one may have stored a result after this row was loaded.
+        await db.refresh(integration, ["sync_status", "sync_error"])
+        return await _sync_alone(integration, pat, git_service, db, outbound_only)
+
+
+async def _sync_alone(
+    integration: GitHubIntegration,
+    pat: str,
+    git_service: BareGitRepositoryService,
+    db: AsyncSession,
+    outbound_only: bool | None,
+) -> dict[str, str | int | bool]:
+    """Sync one project that no other sync in this process is working on."""
     project_id = integration.project_id
     branch = integration.default_branch or "main"
     if outbound_only is None:
