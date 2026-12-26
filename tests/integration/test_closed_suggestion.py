@@ -298,7 +298,9 @@ async def test_late_close_does_not_dismiss_a_reopened_suggestion(case: Case) -> 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    ("status", "sent"), [("synced", LATER), ("failed", EARLIER)], ids=["newer", "push-failed"]
+    ("status", "sent"),
+    [("synced", LATER), ("synced", timedelta(0)), ("failed", EARLIER)],
+    ids=["newer", "same-second", "push-failed"],
 )
 async def test_event_that_no_push_replaced_still_counts(
     case: Case, status: str, sent: timedelta

@@ -2506,7 +2506,8 @@ class PullRequestService:
         ):
             return False
         pushed = pr.github_sync_last_attempted_at
-        return pushed is not None and datetime.fromisoformat(sent) < pushed
+        # GitHub's times carry whole seconds. Within one, the event may be the newer.
+        return pushed is not None and datetime.fromisoformat(sent) < pushed.replace(microsecond=0)
 
     async def _record_github_merge(
         self, project_id: UUID, pr: PullRequest, pr_data: dict[str, Any]
