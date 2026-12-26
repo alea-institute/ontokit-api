@@ -14,6 +14,7 @@ from rdflib import Graph, URIRef
 from rdflib import Literal as RDFLiteral
 from rdflib.namespace import OWL, RDF, RDFS, SKOS
 
+from ontokit.core.rdf_serialization import serialize_graph
 from ontokit.schemas.owl_class import (
     AnnotationProperty,
     EntitySearchResponse,
@@ -296,7 +297,7 @@ class OntologyService:
         """Serialize ontology to string in specified format."""
         graph = await self._get_graph(ontology_id, branch)
         base = self._find_ontology_iri(graph)
-        return graph.serialize(format=format, base=base)
+        return serialize_graph(graph, format, base)
 
     @staticmethod
     def _find_ontology_iri(graph: Graph) -> str | None:
