@@ -3,8 +3,9 @@
 import asyncio
 import logging
 import secrets
+from collections.abc import Callable
 from datetime import UTC, datetime
-from typing import cast
+from typing import Any, cast
 from uuid import UUID
 from weakref import WeakValueDictionary
 
@@ -26,8 +27,41 @@ logger = logging.getLogger(__name__)
 # arq task that syncs one project after a default-branch push webhook.
 GITHUB_PROJECT_SYNC_TASK = "sync_github_project_task"
 
-# One lock per project with a sync under way. A lock leaves with its last user.
-_running_syncs: WeakValueDictionary[UUID, asyncio.Lock] = WeakValueDictionary()
+
+class _Turn:
+    """Lets one sync at a time work on a project, and runs its network calls in threads."""
+
+    def __init__(self) -> None:
+        self._lock = asyncio.Lock()
+        self._transfer: asyncio.Future[bool] | None = None
+
+    async def __aenter__(self) -> None:
+        await self._lock.acquire()
+        try:
+            if self._transfer is not None:
+                # The sync before this one was cancelled, for example at the worker's job
+                # limit. That ends its wait, but not the thread that moves its data.
+                await asyncio.wait([self._transfer])
+        except BaseException:
+            self._lock.release()
+            raise
+
+    async def __aexit__(self, *_exc: object) -> None:
+        self._lock.release()
+
+    async def run(self, call: Callable[..., bool], **options: Any) -> bool:
+        """Run one blocking git call in a thread, and remember it until it ends."""
+        self._transfer = asyncio.ensure_future(asyncio.to_thread(call, **options))
+        self._transfer.add_done_callback(self._ended)
+        return await asyncio.shield(self._transfer)
+
+    def _ended(self, transfer: "asyncio.Future[bool]") -> None:
+        if self._transfer is transfer:
+            self._transfer = None
+
+
+# One turn per project with a sync under way. It leaves with its last user.
+_turns: WeakValueDictionary[UUID, _Turn] = WeakValueDictionary()
 
 
 def github_project_sync_job_id(project_id: object) -> str:
@@ -79,11 +113,11 @@ async def sync_github_project(
     # The five-minute sweep and a push webhook can both sync one project. Their network
     # calls run in threads, and git refuses one of two that move the same ref at once,
     # which would show a healthy mirror as failed. Let the second wait instead.
-    lock = _running_syncs.setdefault(integration.project_id, asyncio.Lock())
-    async with lock:
+    turn = _turns.setdefault(integration.project_id, _Turn())
+    async with turn:
         # The sync before this one may have stored a result after this row was loaded.
         await db.refresh(integration, ["sync_status", "sync_error"])
-        return await _sync_alone(integration, pat, git_service, db, outbound_only)
+        return await _sync_alone(integration, pat, git_service, db, outbound_only, turn)
 
 
 async def _sync_alone(
@@ -92,6 +126,7 @@ async def _sync_alone(
     git_service: BareGitRepositoryService,
     db: AsyncSession,
     outbound_only: bool | None,
+    turn: _Turn,
 ) -> dict[str, str | int | bool]:
     """Sync one project that no other sync in this process is working on."""
     project_id = integration.project_id
@@ -129,7 +164,7 @@ async def _sync_alone(
 
         # Fetch from remote. Network calls run in a thread: they block, and the worker's
         # other jobs share this event loop.
-        if not await asyncio.to_thread(repo.fetch, token=pat):
+        if not await turn.run(repo.fetch, token=pat):
             integration.sync_status = "error"
             integration.sync_error = "Failed to fetch from remote"
             await db.commit()
@@ -163,7 +198,7 @@ async def _sync_alone(
             except KeyError:
                 # Remote branch doesn't exist yet — push local
                 await db.commit()  # Release the branch lock; a push moves no local ref.
-                if await asyncio.to_thread(
+                if await turn.run(
                     repo.push,
                     branch=branch,
                     token=pat,
@@ -224,7 +259,7 @@ async def _sync_alone(
             elif ahead > 0 and behind == 0:
                 # Local is ahead — push
                 await db.commit()  # Release the branch lock; a push moves no local ref.
-                if await asyncio.to_thread(
+                if await turn.run(
                     repo.push,
                     branch=branch,
                     token=pat,
@@ -257,7 +292,7 @@ async def _sync_alone(
                 await enqueue_change_history(project_id, branch)
                 # Merge succeeded — push the merge commit
                 await db.commit()  # Release the branch lock; a push moves no local ref.
-                if await asyncio.to_thread(
+                if await turn.run(
                     repo.push,
                     branch=branch,
                     token=pat,
