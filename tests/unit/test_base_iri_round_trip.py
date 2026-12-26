@@ -93,3 +93,16 @@ def test_short_names_that_resolve_stay_short() -> None:
     assert "@base <http://example.org/onto/> ." in turtle
     assert "<> a owl:Ontology" in turtle
     assert "<Unit> a owl:Class" in turtle
+
+
+@pytest.mark.parametrize("name", ["author's", "x?y=1", "a&b", "a,b", "a~b", "a=b", "caf%C3%A9"])
+def test_property_with_an_unusual_name_stays_readable(name: str) -> None:
+    source = ontology("http://example.org/onto/", ["Unit"], prefix=False)
+    source.add(
+        (URIRef("http://example.org/A"), URIRef(f"http://example.org/onto/{name}"), OWL.Thing)
+    )
+
+    turtle = serialize_deterministic(source)
+
+    assert f"<{name}> owl:Thing" in turtle
+    assert isomorphic(read(turtle), source)

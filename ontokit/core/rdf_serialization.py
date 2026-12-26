@@ -10,12 +10,13 @@ from io import BytesIO
 from typing import Any
 from urllib.parse import urljoin
 
-from rdflib import Graph, plugin
+from rdflib import Graph, URIRef, plugin
 from rdflib.plugins.parsers.notation3 import join
 from rdflib.plugins.serializers.turtle import TurtleSerializer
 from rdflib.serializer import Serializer
 
 _NAME = re.compile(r"[\w-]+")
+_SCHEME = re.compile(r"[A-Za-z][A-Za-z0-9+.-]*:")
 
 
 def _resolves_back(base: str, short: str, iri: str) -> bool:
@@ -67,3 +68,13 @@ def _check_short_iris(serializer: Any, base: str) -> None:
                 serializer.get_pname(predicate, gen_prefix=True)
 
         serializer.preprocessTriple = preprocess_triple  # type: ignore[method-assign]
+        get_pname = serializer.get_pname
+
+        def get_pname_of_whole_iri(uri: Any, gen_prefix: bool = True) -> str | None:
+            # RDFLib would cut a shortened predicate such as <author's> once more, and
+            # invent a prefix for it after it has written the file's prefixes.
+            if isinstance(uri, URIRef) and not _SCHEME.match(uri):
+                return None
+            return get_pname(uri, gen_prefix)
+
+        serializer.get_pname = get_pname_of_whole_iri  # type: ignore[method-assign]
