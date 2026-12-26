@@ -2,12 +2,14 @@
 
 from __future__ import annotations
 
+import codecs
 from pathlib import Path
 from unittest.mock import AsyncMock, patch
 from uuid import uuid4
 
 import pytest
 from fastapi import HTTPException
+from rdflib import Graph
 from sqlalchemy import delete, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -85,19 +87,31 @@ async def test_content_that_turtle_cannot_hold_answers_422(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("source", ["upload", "github"])
+@pytest.mark.parametrize(
+    "content",
+    [
+        SPACE_IN_TURTLE,
+        codecs.BOM_UTF8 + SPACE_IN_TURTLE,
+        SPACE_IN_TURTLE.decode().encode("utf-16"),
+    ],
+    ids=["plain", "utf-8-mark", "utf-16"],
+)
 async def test_turtle_file_is_kept_as_it_is(
-    real_db_session: AsyncSession, tmp_path: Path, source: str
+    real_db_session: AsyncSession, tmp_path: Path, source: str, content: bytes
 ) -> None:
     """The person can open such a file and correct it in the source editor."""
     db, git = real_db_session, BareGitRepositoryService(str(tmp_path))
 
-    owner, storage = await _create(db, git, source, "o.ttl", SPACE_IN_TURTLE)
+    owner, storage = await _create(db, git, source, "o.ttl", content)
 
     try:
         (project_id,) = (
             await db.scalars(select(Project.id).where(Project.owner_id == owner))
         ).all()
         assert git.repository_exists(project_id)
+        committed = git.get_file_from_branch(project_id, "main", "ontology.ttl")
+        assert committed == SPACE_IN_TURTLE
+        Graph().parse(data=committed.decode("utf-8"), format="turtle")
         assert storage.upload_file.await_args.args[1] == SPACE_IN_TURTLE
     finally:
         await db.rollback()

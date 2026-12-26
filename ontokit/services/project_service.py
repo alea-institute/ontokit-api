@@ -48,6 +48,7 @@ from ontokit.services.ontology_extractor import (
     OntologyMetadataUpdater,
     OntologyParseError,
     UnsupportedFormatError,
+    decode_ontology,
 )
 from ontokit.services.ontology_path import keep_connection_path
 from ontokit.services.project_access_policy import (
@@ -100,9 +101,10 @@ def _repository_not_created() -> HTTPException:
 def _unnormalized_turtle(
     file_content: bytes, metadata: ExtractedMetadata, error: Exception
 ) -> bytes:
-    """Return the file itself when it is Turtle; no other format can be stored as .ttl."""
+    """Return a Turtle file's own text; no other format can be stored as .ttl."""
     if metadata.format_detected == "turtle":
-        return file_content
+        # Every later reader expects UTF-8 without a byte order mark.
+        return decode_ontology(file_content, "turtle").encode("utf-8")
     raise HTTPException(
         status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
         detail=str(error),

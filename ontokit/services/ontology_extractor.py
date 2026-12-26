@@ -18,7 +18,7 @@ def _read_graph(content: bytes, rdf_format: str) -> Graph:
     """Parse an ontology file, with the statements of every graph it holds."""
     graph = Graph()
     # RDFLib reads bytes as UTF-8, whatever the file says.
-    text = _decode(content, rdf_format)
+    text = decode_ontology(content, rdf_format)
     if rdf_format == "xml" and _is_owl_xml(content):
         raise OntologyParseError(OWL_XML_MESSAGE)
     if rdf_format != "json-ld":
@@ -76,7 +76,7 @@ _BYTE_ORDER_MARKS = (
 _XML_ENCODING = re.compile(rb"""\A\s*<\?xml[^>]*?\sencoding\s*=\s*["']([A-Za-z][\w.-]*)["']""")
 
 
-def _decode(content: bytes, rdf_format: str) -> str:
+def decode_ontology(content: bytes, rdf_format: str) -> str:
     """Decode a file by its byte order mark or XML declaration, else as UTF-8."""
     for mark, encoding in _BYTE_ORDER_MARKS:
         if content.startswith(mark):
