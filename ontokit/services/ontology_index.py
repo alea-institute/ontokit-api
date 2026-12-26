@@ -18,6 +18,8 @@ from sqlalchemy import ARRAY, String, any_, bindparam, delete, func, select, tex
 from sqlalchemy import insert as sa_insert
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.orm import aliased
+from sqlalchemy.sql.selectable import Subquery
 
 from ontokit.core.database import Base
 from ontokit.models.ontology_index import (
@@ -512,6 +514,30 @@ class OntologyIndexService:
     # Query methods
     # ──────────────────────────────────────────────
 
+    @staticmethod
+    def _child_counts(project_id: UUID, branch: str, *, below: str | None = None) -> Subquery:
+        """Count the children of every parent, or only of the classes right below one parent.
+
+        Join this instead of counting once per listed class: where most classes share one
+        parent, PostgreSQL reads the whole hierarchy for each of those counts.
+        """
+        link = aliased(IndexedHierarchy)
+        counts = select(link.parent_iri, func.count().label("child_count")).where(
+            link.project_id == project_id, link.branch == branch
+        )
+        if below is not None:
+            sibling = aliased(IndexedHierarchy)
+            counts = counts.where(
+                link.parent_iri.in_(
+                    select(sibling.child_iri).where(
+                        sibling.project_id == project_id,
+                        sibling.branch == branch,
+                        sibling.parent_iri == below,
+                    )
+                )
+            )
+        return counts.group_by(link.parent_iri).subquery()
+
     async def get_root_classes(
         self,
         project_id: UUID,
@@ -538,26 +564,16 @@ class OntologyIndexService:
             .exists()
         )
 
-        # Count children for each root class
-        child_count_sub = (
-            select(func.count())
-            .select_from(IndexedHierarchy)
-            .where(
-                IndexedHierarchy.project_id == project_id,
-                IndexedHierarchy.branch == branch,
-                IndexedHierarchy.parent_iri == IndexedEntity.iri,
-            )
-            .correlate(IndexedEntity)
-            .scalar_subquery()
-        )
+        child_counts = self._child_counts(project_id, branch)
 
         stmt = (
             select(
                 IndexedEntity.iri,
                 IndexedEntity.local_name,
                 IndexedEntity.deprecated,
-                child_count_sub.label("child_count"),
+                child_counts.c.child_count,
             )
+            .outerjoin(child_counts, child_counts.c.parent_iri == IndexedEntity.iri)
             .where(
                 IndexedEntity.project_id == project_id,
                 IndexedEntity.branch == branch,
@@ -597,25 +613,14 @@ class OntologyIndexService:
         label_preferences: list[str] | None = None,
     ) -> list[dict[str, Any]]:
         """Get direct children of a class."""
-        # Sub-count of grandchildren
-        grandchild_count = (
-            select(func.count())
-            .select_from(IndexedHierarchy)
-            .where(
-                IndexedHierarchy.project_id == project_id,
-                IndexedHierarchy.branch == branch,
-                IndexedHierarchy.parent_iri == IndexedEntity.iri,
-            )
-            .correlate(IndexedEntity)
-            .scalar_subquery()
-        )
+        grandchild_counts = self._child_counts(project_id, branch, below=parent_iri)
 
         stmt = (
             select(
                 IndexedEntity.iri,
                 IndexedEntity.local_name,
                 IndexedEntity.deprecated,
-                grandchild_count.label("child_count"),
+                grandchild_counts.c.child_count,
             )
             .join(
                 IndexedHierarchy,
@@ -623,6 +628,7 @@ class OntologyIndexService:
                 & (IndexedHierarchy.project_id == IndexedEntity.project_id)
                 & (IndexedHierarchy.branch == IndexedEntity.branch),
             )
+            .outerjoin(grandchild_counts, grandchild_counts.c.parent_iri == IndexedEntity.iri)
             .where(
                 IndexedEntity.project_id == project_id,
                 IndexedEntity.branch == branch,

@@ -76,3 +76,34 @@ async def test_every_class_comes_with_its_label(
 
     assert len(nodes) == CHILDREN
     assert {node["label"] for node in nodes} == {f"Label C{i}" for i in range(1, CHILDREN + 1)}
+
+
+@pytest.mark.asyncio
+async def test_child_counts_of_a_wide_parent_come_in_one_pass(
+    real_db_session: AsyncSession, project_id: UUID
+) -> None:
+    """With one parent for all, a count per listed class reads all links 32,768 times."""
+    db = real_db_session
+    await _put_all_under_the_parent(db, project_id)
+    for table in ("indexed_entities", "indexed_labels", "indexed_hierarchy"):
+        await db.execute(text(f"ANALYZE {table}"))  # As the index job does.
+    # Right after an import PostgreSQL reads the table instead of its index. A vacuum
+    # can change that at any moment, so the test makes the choice itself.
+    for scan in ("indexscan", "indexonlyscan", "bitmapscan"):
+        await db.execute(text(f"SET LOCAL enable_{scan} = off"))
+    await db.execute(text("SET LOCAL statement_timeout = '10s'"))
+
+    nodes = await OntologyIndexService(db).get_class_children(project_id, "main", PARENT)
+
+    assert {node["child_count"] for node in nodes} == {0}
+    await db.execute(
+        text(
+            "INSERT INTO indexed_hierarchy (project_id, branch, child_iri, parent_iri) "
+            "SELECT CAST(:pid AS uuid), 'main', 'http://example.test/below/' || i, :child "
+            "FROM generate_series(1, 3) i"
+        ),
+        {"pid": project_id, "child": f"{IRI}1"},
+    )
+    nodes = await OntologyIndexService(db).get_class_children(project_id, "main", PARENT)
+    counts = {node["iri"]: node["child_count"] for node in nodes if node["child_count"]}
+    assert counts == {f"{IRI}1": 3}
