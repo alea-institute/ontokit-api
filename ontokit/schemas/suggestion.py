@@ -2,8 +2,9 @@
 
 from datetime import datetime
 from enum import StrEnum
+from typing import Annotated
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import AfterValidator, BaseModel, ConfigDict, Field
 
 from ontokit.core.limits import MAX_TEXT_BODY_LENGTH, MAX_TURTLE_PAYLOAD_BYTES
 from ontokit.schemas.trust import TrustTier
@@ -11,6 +12,13 @@ from ontokit.schemas.trust import TrustTier
 # Match the String(2000) IRI columns and the distinct-decision label bound.
 MAX_IRI_LENGTH = 2000
 MAX_LABEL_LENGTH = 2000
+
+
+CommitHash = Annotated[
+    str,
+    Field(min_length=40, max_length=40, pattern=r"^[0-9a-fA-F]{40}$"),
+    AfterValidator(str.lower),
+]
 
 
 class SuggestionSessionResponse(BaseModel):
@@ -43,6 +51,14 @@ class SuggestionSaveRequest(BaseModel):
         description=(
             "Legacy UI hint indicating a new class or property. The server independently "
             "derives minting from the branch diff and does not trust this value."
+        ),
+    )
+    base_revision: CommitHash | None = Field(
+        default=None,
+        description=(
+            "Commit this edit started from: the revision of the file read, or the commit_hash "
+            "of the last save. When the branch has moved since, the save answers 409 instead "
+            "of overwriting the newer edit. Without it, the save always overwrites."
         ),
     )
 
@@ -120,6 +136,13 @@ class SuggestionBeaconRequest(BaseModel):
 
     session_id: str
     content: str = Field(..., max_length=MAX_TURTLE_PAYLOAD_BYTES)
+    base_revision: CommitHash | None = Field(
+        default=None,
+        description=(
+            "Commit this edit started from. When the branch has moved since, "
+            "the flush is dropped instead of overwriting the newer edit."
+        ),
+    )
 
 
 # --- Review request schemas ---

@@ -22,6 +22,7 @@ from ontokit.schemas.anonymous_suggestion import (
     AnonymousSubmitResponse,
 )
 from ontokit.schemas.errors import HTTPErrorResponse
+from ontokit.schemas.project import SourceRevisionConflictResponse
 from ontokit.schemas.suggestion import (
     SuggestionBeaconRequest,
     SuggestionSaveRequest,
@@ -89,6 +90,12 @@ async def create_anonymous_session(
 @router.put(
     ANONYMOUS_SAVE_PATH,
     response_model=SuggestionSaveResponse,
+    responses={
+        status.HTTP_409_CONFLICT: {
+            "model": SourceRevisionConflictResponse | HTTPErrorResponse,
+            "description": "The base revision is stale, or the suggestion's branch is gone.",
+        }
+    },
 )
 async def save_anonymous_session(
     project_id: UUID,

@@ -12,6 +12,7 @@ from ontokit.core.auth import OptionalUser, RequiredUser
 from ontokit.core.client_ip import get_client_ip
 from ontokit.core.database import get_db
 from ontokit.schemas.errors import HTTPErrorResponse
+from ontokit.schemas.project import SourceRevisionConflictResponse
 from ontokit.schemas.suggestion import (
     BulkReviewRequest,
     BulkReviewResponse,
@@ -72,6 +73,12 @@ async def reopen_session(
 @router.put(
     "/{project_id}/suggestions/sessions/{session_id}/save",
     response_model=SuggestionSaveResponse,
+    responses={
+        status.HTTP_409_CONFLICT: {
+            "model": SourceRevisionConflictResponse | HTTPErrorResponse,
+            "description": "The base revision is stale, or the suggestion's branch is gone.",
+        }
+    },
 )
 async def save_to_session(
     project_id: UUID,

@@ -42,6 +42,7 @@ from ontokit.schemas.anonymous_suggestion import (
     AnonymousSubmitRequest,
     AnonymousSubmitResponse,
 )
+from ontokit.schemas.project import SourceRevisionConflictDetail
 from ontokit.schemas.pull_request import PRCreate
 from ontokit.schemas.suggestion import (
     BulkReviewAction,
@@ -931,6 +932,28 @@ class SuggestionService:
             beacon_token=session.beacon_token,
         )
 
+    def _require_base_revision(
+        self, project_id: UUID, branch: str, base_revision: str | None
+    ) -> None:
+        """Refuse an edit that started before the branch's newest commit.
+
+        A contributor has one active session per project, so two open tabs save to the
+        same branch, each with the whole file. The caller holds the branch's write lock.
+        """
+        if base_revision is None:
+            return
+        head = self.git_service.get_repository(project_id).get_branch_commit_hash(branch)
+        if head != base_revision:
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail=SourceRevisionConflictDetail(
+                    message="This suggestion changed after you loaded it; reload before saving.",
+                    base_revision=base_revision,
+                    current_revision=head,
+                    branch=branch,
+                ).model_dump(),
+            )
+
     async def save(
         self,
         project_id: UUID,
@@ -966,6 +989,7 @@ class SuggestionService:
                     detail=f"Session is {session.status}, cannot save",
                 )
             self._require_suggestion_branch(project_id, session.branch)
+            self._require_base_revision(project_id, session.branch, data.base_revision)
             current_content = self.git_service.get_file_from_branch(
                 project_id, session.branch, filename
             )
@@ -2599,6 +2623,11 @@ class SuggestionService:
             if not self._branch_exists(project_id, session.branch):
                 logger.info("Beacon save skipped; branch %s is gone", session.branch)
                 return
+            try:
+                self._require_base_revision(project_id, session.branch, data.base_revision)
+            except HTTPException:
+                logger.info("Beacon save skipped; branch %s has a newer edit", session.branch)
+                return
             current_content = self.git_service.get_file_from_branch(
                 project_id, session.branch, filename
             )
@@ -2787,6 +2816,7 @@ class SuggestionService:
                 )
             content_bytes = self._check_anonymous_write_budget(session, content)
             self._require_suggestion_branch(project_id, session.branch)
+            self._require_base_revision(project_id, session.branch, data.base_revision)
             current_content = self.git_service.get_file_from_branch(
                 project_id, session.branch, filename
             )
