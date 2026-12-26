@@ -42,6 +42,7 @@ from ontokit.services.change_history_reconciler import enqueue_change_history
 from ontokit.services.commit_identity import resolve_commit_author
 from ontokit.services.demo_project_provisioning import resolve_current_demo_project
 from ontokit.services.ontology_extractor import (
+    ExtractedMetadata,
     NormalizationReport,
     OntologyMetadataExtractor,
     OntologyMetadataUpdater,
@@ -94,6 +95,18 @@ def _repository_not_created() -> HTTPException:
         status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
         detail="The project could not be created. Please try again.",
     )
+
+
+def _unnormalized_turtle(
+    file_content: bytes, metadata: ExtractedMetadata, error: Exception
+) -> bytes:
+    """Return the file itself when it is Turtle; no other format can be stored as .ttl."""
+    if metadata.format_detected == "turtle":
+        return file_content
+    raise HTTPException(
+        status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+        detail=str(error),
+    ) from error
 
 
 class ProjectService:
@@ -183,9 +196,8 @@ class ProjectService:
             )
             normalization_report_json = json.dumps(normalization_report.to_dict())
         except (UnsupportedFormatError, OntologyParseError) as e:
-            # Should not happen since extract_metadata already succeeded, but handle gracefully
             logger.warning(f"Failed to normalize ontology to Turtle: {e}")
-            normalized_content = file_content
+            normalized_content = _unnormalized_turtle(file_content, metadata, e)
 
         project_name = _new_project_name(name_override, metadata.title, filename)
 
@@ -364,7 +376,7 @@ class ProjectService:
             normalization_report_json = json.dumps(normalization_report.to_dict())
         except (UnsupportedFormatError, OntologyParseError) as e:
             logger.warning(f"Failed to normalize ontology to Turtle: {e}")
-            normalized_content = file_content
+            normalized_content = _unnormalized_turtle(file_content, metadata, e)
 
         project_name = _new_project_name(name_override, metadata.title, filename)
         project_description = description_override or metadata.description

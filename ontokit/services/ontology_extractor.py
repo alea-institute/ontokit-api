@@ -181,7 +181,7 @@ class OntologyMetadataExtractor:
 
         Raises:
             UnsupportedFormatError: If the file format is not supported
-            OntologyParseError: If the file cannot be parsed
+            OntologyParseError: If the file cannot be parsed, or not written as Turtle
         """
         extension = Path(filename).suffix.lower()
 
@@ -242,15 +242,18 @@ class OntologyMetadataExtractor:
         # Detect ontology IRI to preserve as @base directive
         base_iri = self._find_ontology_iri(output_graph)
 
-        # Serialize to Turtle (canonical format)
-        normalized_raw = output_graph.serialize(format="turtle", base=base_iri)
-        normalized: bytes = (
-            normalized_raw.encode("utf-8") if isinstance(normalized_raw, str) else normalized_raw
-        )
-
-        # Parse the normalized output to get actual prefixes used
-        normalized_graph = Graph()
-        normalized_graph.parse(data=normalized, format="turtle")
+        # Serialize to Turtle (canonical format), and read it back for the prefixes in use
+        try:
+            normalized_raw = output_graph.serialize(format="turtle", base=base_iri)
+            normalized: bytes = (
+                normalized_raw.encode("utf-8")
+                if isinstance(normalized_raw, str)
+                else normalized_raw
+            )
+            normalized_graph = Graph()
+            normalized_graph.parse(data=normalized, format="turtle")
+        except Exception as e:
+            raise OntologyParseError(f"Turtle cannot hold this ontology: {e}") from e
         prefixes_after = sorted([prefix for prefix, _ in normalized_graph.namespaces() if prefix])
 
         # Calculate prefix changes
