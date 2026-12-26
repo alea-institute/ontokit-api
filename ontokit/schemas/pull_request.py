@@ -282,6 +282,30 @@ class GitHubIntegrationUpdate(BaseModel):
     turtle_file_path: str | None = Field(default=None, max_length=500)
 
 
+class MirrorDivergence(BaseModel):
+    """Why the mirror cannot update GitHub, and what settles it."""
+
+    state: Literal["edits_waiting", "same_content", "commits_only_on_github"] = Field(
+        description=(
+            "edits_waiting: GitHub merged pull requests whose edits are not here; merge or "
+            "approve them here. same_content: nothing is missing here, but GitHub recorded it "
+            "in other commits; reset GitHub's branch. commits_only_on_github: GitHub has "
+            "changes that no pull request here explains; review them, then reset GitHub's branch."
+        )
+    )
+    pull_requests: list[int] = Field(
+        default_factory=list, description="Pull requests here to merge or approve."
+    )
+    commits_only_on_github: int
+    reset_to: str | None = Field(
+        default=None,
+        description=(
+            "Newest commit that both sides have. Once GitHub's branch is reset to it, the next "
+            "sync updates GitHub. Null when they share no history."
+        ),
+    )
+
+
 class GitHubIntegrationResponse(BaseModel):
     """Schema for GitHub integration responses."""
 
@@ -299,6 +323,9 @@ class GitHubIntegrationResponse(BaseModel):
     sync_enabled: bool
     sync_status: str = "idle"
     sync_error: str | None = None
+    divergence: MirrorDivergence | None = Field(
+        default=None, description='Details for sync_status "diverged"; sync_error says the same.'
+    )
     last_sync_at: datetime | None = None
     created_at: datetime
     updated_at: datetime | None = None
