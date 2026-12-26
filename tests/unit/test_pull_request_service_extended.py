@@ -178,7 +178,7 @@ def mock_db() -> AsyncMock:
     session.add = Mock()
     session.merge = AsyncMock(side_effect=lambda instance: instance)
     session.delete = AsyncMock()
-    session.scalar = AsyncMock()
+    session.scalar = AsyncMock(return_value=None)
     return session
 
 
@@ -549,7 +549,7 @@ class TestMergePullRequestExtended:
         result = await service.merge_pull_request(PROJECT_ID, 1, merge_req, user)
 
         assert result.success is True
-        mock_git_service.delete_branch.assert_called_once_with(PROJECT_ID, "feature")
+        mock_git_service.delete_branch.assert_called_once_with(PROJECT_ID, "feature", force=True)
 
     @pytest.mark.asyncio
     @patch("ontokit.services.pull_request_service.NotificationService")
@@ -589,6 +589,8 @@ class TestMergePullRequestExtended:
             MagicMock(),  # target branch lock
             _scalar_result(None),  # _get_github_integration
         ]
+
+        mock_db.scalar.return_value = None  # No suggestion stands behind this pull request.
 
         merge_req = PRMergeRequest()
         result = await service.merge_pull_request(PROJECT_ID, 1, merge_req, user)
@@ -1181,6 +1183,8 @@ class TestHandleGitHubPRWebhook:
     @pytest.mark.asyncio
     async def test_closed_merged_pr(self, service: PullRequestService, mock_db: AsyncMock) -> None:
         """Sets status to MERGED when action=closed and merged=True."""
+        # Without a repository there is no work to look for.
+        service.git_service.repository_exists.return_value = False
         integration = MagicMock()
         integration.sync_enabled = True
 

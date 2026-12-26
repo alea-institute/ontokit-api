@@ -10,6 +10,7 @@ from datetime import UTC, datetime, timedelta
 from typing import Any, cast
 from uuid import UUID
 
+import pygit2
 from fastapi import HTTPException, status
 from sqlalchemy import ColumnElement, and_, func, or_, select, update
 from sqlalchemy import delete as sa_delete
@@ -585,6 +586,7 @@ class PullRequestService:
                 )
 
             pr.status = PRStatus.CLOSED.value
+            await self._settle_closed_suggestion(pr, user)
 
             # The local transition is authoritative and commits before network I/O.
             await self.db.commit()
@@ -592,6 +594,14 @@ class PullRequestService:
         await self._sync_pull_request_to_github(project_id, pr)
 
         return await self._to_pr_response(pr, project_id)
+
+    async def _settle_closed_suggestion(self, pr: PullRequest, user: CurrentUser) -> None:
+        """Resolve the suggestion behind a pull request that is being closed on its own."""
+        from ontokit.services.suggestion_service import SuggestionService
+
+        await SuggestionService(self.db, self.git_service).settle_closed_pull_request(
+            pr.project_id, pr.id, user
+        )
 
     async def _close_pull_request_for_discard_already_locked(
         self, project_id: UUID, pr_number: int, source_branch: str
@@ -1128,6 +1138,10 @@ class PullRequestService:
                 detail="Another open pull request already exists for this source branch",
             ) from exc
 
+        from ontokit.services.suggestion_service import SuggestionService
+
+        await SuggestionService(self.db, self.git_service).restore_reopened_suggestion(pr.id)
+
     async def merge_pull_request(
         self,
         project_id: UUID,
@@ -1296,15 +1310,17 @@ class PullRequestService:
             # Persist the authoritative local merge and its replayable GitHub title
             # before the best-effort remote operation.
             pr.github_sync_merge_title = merge_message
+            # An approval tells the contributor itself that the suggestion was merged.
+            suggestion_answered = require_mergeable is not None
             try:
                 if require_mergeable is None:
                     # Merged from the pull request's own page, not by an approval,
                     # which records its suggestion's outcome itself.
                     from ontokit.services.suggestion_service import SuggestionService
 
-                    await SuggestionService(self.db, self.git_service).finish_merged_suggestion(
-                        project, pr.id, user
-                    )
+                    suggestion_answered = await SuggestionService(
+                        self.db, self.git_service
+                    ).finish_merged_suggestion(project, pr.id, user)
                 await self.db.commit()
             except Exception:
                 self._undo_unrecorded_merge(
@@ -1323,8 +1339,8 @@ class PullRequestService:
             merge_title=merge_message,
         )
 
-        # Notify PR author that their PR was merged
-        if pr.author_id != user.id:
+        # Notify PR author that their PR was merged, unless their suggestion's answer says so
+        if pr.author_id != user.id and not suggestion_answered:
             notif = NotificationService(self.db)
             await notif.create_notification(
                 user_id=pr.author_id,
@@ -1390,7 +1406,9 @@ class PullRequestService:
                 if heads.get(source_branch) != merged_head:
                     logger.warning("Kept a source branch that moved after its merge")
                 else:
-                    self.git_service.delete_branch(project_id, source_branch)
+                    # The target has every commit. The unforced check looks only at the
+                    # default branch, and would refuse after a merge into any other.
+                    self.git_service.delete_branch(project_id, source_branch, force=True)
                     await self.db.execute(
                         sa_delete(BranchMetadata).where(
                             BranchMetadata.project_id == project_id,
@@ -1990,7 +2008,7 @@ class PullRequestService:
         if not integration:
             return None
 
-        return self._to_github_integration_response(integration)
+        return await self._describe_github_integration(integration)
 
     async def _sync_remote_config_for_webhooks(
         self,
@@ -2168,7 +2186,7 @@ class PullRequestService:
         await self.db.commit()
         await self.db.refresh(integration)
 
-        return self._to_github_integration_response(integration)
+        return await self._describe_github_integration(integration)
 
     async def get_webhook_secret(
         self, project_id: UUID, user: CurrentUser
@@ -2355,7 +2373,7 @@ class PullRequestService:
             )
 
         integration = await self._get_github_integration(project_id)
-        github_resp = self._to_github_integration_response(integration) if integration else None
+        github_resp = await self._describe_github_integration(integration) if integration else None
 
         return PRSettingsResponse(
             pr_approval_required=project.pr_approval_required,
@@ -2384,7 +2402,7 @@ class PullRequestService:
         await self.db.refresh(project)
 
         integration = await self._get_github_integration(project_id)
-        github_resp = self._to_github_integration_response(integration) if integration else None
+        github_resp = await self._describe_github_integration(integration) if integration else None
 
         return PRSettingsResponse(
             pr_approval_required=project.pr_approval_required,
@@ -2442,8 +2460,13 @@ class PullRequestService:
                             await self._record_github_merge(project_id, pr, pr_data)
                         # GitHub cannot close a merged pull request without a merge, so
                         # such an event is out of date. It must not hide a missing edit.
-                        elif not is_github_actor(pr.merged_by):
+                        elif not is_github_actor(pr.merged_by) and not self._is_superseded(
+                            pr, pr_data
+                        ):
                             pr.status = PRStatus.CLOSED.value
+                            await self._settle_closed_suggestion(
+                                pr, CurrentUser(id=GITHUB_ACTOR, name="GitHub")
+                            )
                     await self.db.commit()
 
         elif action == "reopened":
@@ -2452,7 +2475,7 @@ class PullRequestService:
                     await self.db.refresh(pr)
                     # GitHub cannot reopen a merged pull request, so this event was
                     # sent before the merge. A recorded merge is final.
-                    if pr.status != PRStatus.CLOSED.value:
+                    if pr.status != PRStatus.CLOSED.value or self._is_superseded(pr, pr_data):
                         await self.db.commit()
                         return
                     try:
@@ -2472,6 +2495,24 @@ class PullRequestService:
             pr.title = pr_data["title"]
             pr.description = pr_data.get("body")
             await self.db.commit()
+
+    @staticmethod
+    def _is_superseded(pr: PullRequest, pr_data: dict[str, Any]) -> bool:
+        """Tell whether a close or reopen on GitHub is older than our last push.
+
+        That push gave GitHub our own state, so the event reports one that is gone.
+        GitHub can deliver events late, and obeying this one would undo a decision
+        that was made here in the meantime.
+        """
+        sent = pr_data.get("updated_at")
+        if not sent or pr.github_sync_status not in (
+            GitHubSyncStatus.PENDING.value,
+            GitHubSyncStatus.SYNCED.value,
+        ):
+            return False
+        pushed = pr.github_sync_last_attempted_at
+        # GitHub's times carry whole seconds. Within one, the event may be the newer.
+        return pushed is not None and datetime.fromisoformat(sent) < pushed.replace(microsecond=0)
 
     async def _record_github_merge(
         self, project_id: UUID, pr: PullRequest, pr_data: dict[str, Any]
@@ -2892,6 +2933,25 @@ class PullRequestService:
             updated_at=comment.updated_at,
             replies=replies,
         )
+
+    async def _describe_github_integration(
+        self, integration: GitHubIntegration
+    ) -> GitHubIntegrationResponse:
+        """Convert an integration, and explain a mirror that cannot update GitHub."""
+        from ontokit.services.mirror_divergence import describe_divergence
+
+        response = self._to_github_integration_response(integration)
+        if response.sync_status != "diverged":
+            return response
+        try:
+            described = await describe_divergence(self.db, self.git_service, integration)
+        except (pygit2.GitError, ValueError):
+            # The settings page must open even when the repository cannot be read.
+            logger.exception("Could not compare project %s with GitHub", integration.project_id)
+            return response
+        if described is not None:
+            response.divergence, response.sync_error = described
+        return response
 
     def _to_github_integration_response(
         self, integration: GitHubIntegration
