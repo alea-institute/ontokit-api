@@ -29,6 +29,7 @@ from ontokit.core.demo_targets import (
     is_demo_repository,
     repository_from_remote_url,
 )
+from ontokit.core.rdf_serialization import serialize_graph
 
 logger = logging.getLogger(__name__)
 
@@ -139,6 +140,15 @@ class _PushCallbacks(pygit2.RemoteCallbacks):
         del refname
         if message is not None:
             self.rejection = message
+
+
+@dataclass(frozen=True)
+class RemoteLead:
+    """What a remote's copy of a branch has that ours does not."""
+
+    commits: int
+    common_commit: str | None  # The newest commit that both copies contain.
+    adds_nothing: bool  # Merging the remote's copy would leave our files as they are.
 
 
 class BareOntologyRepository:
@@ -524,6 +534,24 @@ class BareOntologyRepository:
         """Get file content at a specific version as string."""
         return self.read_file(version, filepath).decode("utf-8")
 
+    def remote_lead(self, branch: str, remote: str = "origin") -> RemoteLead | None:
+        """Describe the last fetched copy of a branch, or return None if ours has it all."""
+        try:
+            ours = self.repo.references[f"refs/heads/{branch}"].peel(pygit2.Commit)
+            theirs = self.repo.references[f"refs/remotes/{remote}/{branch}"].peel(pygit2.Commit)
+        except KeyError:
+            return None
+        _, behind = self.repo.ahead_behind(ours.id, theirs.id)
+        if behind == 0:
+            return None
+        merged = self.repo.merge_commits(ours, theirs)
+        base = self.repo.merge_base(ours.id, theirs.id)
+        return RemoteLead(
+            commits=behind,
+            common_commit=str(base) if base is not None else None,
+            adds_nothing=not merged.conflicts and not len(ours.tree.diff_to_index(merged)),
+        )
+
     def get_merge_base(self, first: str, second: str) -> str | None:
         """Return the best common ancestor of two versions, or None without one."""
         base = self.repo.merge_base(self._resolve_ref(first).id, self._resolve_ref(second).id)
@@ -644,6 +672,10 @@ class BareOntologyRepository:
                 return ref_name.replace("refs/heads/", "")
 
         return "main"
+
+    def has_branch(self, name: str) -> bool:
+        """Tell whether a branch of exactly this name exists."""
+        return f"refs/heads/{name}" in self.repo.references
 
     def get_branch_commit_hash(self, ref: str) -> str:
         """Get the commit hash for a branch name or ref.
@@ -1677,7 +1709,7 @@ def serialize_deterministic(graph: Graph) -> str:
     # RDFLib allocates generated prefixes in the order it visits predicates.
     for triple in sorted(source, key=lambda t: (str(t[0]), str(t[1]), t[2].n3())):
         ordered.add(triple)
-    return ordered.serialize(format="turtle", base=base)
+    return serialize_graph(ordered, base=base)
 
 
 def semantic_diff(old_graph: Graph, new_graph: Graph) -> dict[str, Any]:

@@ -14,6 +14,7 @@ from rdflib import Graph, URIRef
 from rdflib import Literal as RDFLiteral
 from rdflib.namespace import OWL, RDF, RDFS, SKOS
 
+from ontokit.core.rdf_serialization import serialize_graph
 from ontokit.schemas.owl_class import (
     AnnotationProperty,
     EntitySearchResponse,
@@ -296,7 +297,7 @@ class OntologyService:
         """Serialize ontology to string in specified format."""
         graph = await self._get_graph(ontology_id, branch)
         base = self._find_ontology_iri(graph)
-        return graph.serialize(format=format, base=base)
+        return serialize_graph(graph, format, base)
 
     @staticmethod
     def _find_ontology_iri(graph: Graph) -> str | None:
@@ -885,7 +886,7 @@ class OntologyService:
         result = []
         for uri in path:
             response = await self._class_to_response(graph, uri, label_preferences)
-            result.append(self._class_to_tree_node(response, label_preferences))
+            result.append(self._class_to_tree_node(graph, response, label_preferences))
 
         return result
 
@@ -897,7 +898,8 @@ class OntologyService:
     ) -> list[OWLClassTreeNode]:
         """Get root classes as tree nodes (optimized for tree view)."""
         root_classes = await self.get_root_classes(project_id, label_preferences, branch)
-        return [self._class_to_tree_node(cls, label_preferences) for cls in root_classes]
+        graph = await self._get_graph(project_id, branch)
+        return [self._class_to_tree_node(graph, cls, label_preferences) for cls in root_classes]
 
     async def get_children_tree_nodes(
         self,
@@ -908,20 +910,18 @@ class OntologyService:
     ) -> list[OWLClassTreeNode]:
         """Get children of a class as tree nodes (optimized for tree view)."""
         children = await self.get_class_children(project_id, class_iri, label_preferences, branch)
-        return [self._class_to_tree_node(cls, label_preferences) for cls in children]
+        graph = await self._get_graph(project_id, branch)
+        return [self._class_to_tree_node(graph, cls, label_preferences) for cls in children]
 
     def _class_to_tree_node(
         self,
+        graph: Graph,
         cls: OWLClassResponse,
-        label_preferences: list[str] | None = None,  # noqa: ARG002
+        label_preferences: list[str] | None = None,
     ) -> OWLClassTreeNode:
-        """Convert an OWLClassResponse to a tree node."""
-        # The preferred label should already be computed during _class_to_response
-        # For tree nodes, we want a single label - use first from labels list
-        # which should be ordered by preference
-        if cls.labels:
-            label = cls.labels[0].value
-        else:
+        """Convert an OWLClassResponse to a tree node, labelled as the index labels it."""
+        label = select_preferred_label(graph, URIRef(str(cls.iri)), label_preferences)
+        if not label:
             # Extract local name from IRI (after # or last /)
             iri = str(cls.iri)
             label = iri.split("#")[-1] if "#" in iri else iri.rsplit("/", 1)[-1]
@@ -1091,6 +1091,14 @@ class OntologyService:
             return False
         self._used[key] = time.monotonic()
         return revision is None or self._revisions.get(key) in (revision, _PINNED)
+
+    def graph_at(self, project_id: UUID, branch: str, revision: str) -> Graph | None:
+        """Return the cached graph if it was read at exactly this commit.
+
+        Other requests may be reading it, so the caller must not change it.
+        """
+        key = (project_id, branch)
+        return self._graphs.get(key) if self._revisions.get(key) == revision else None
 
     def unload(self, project_id: UUID, branch: str | None = None) -> None:
         """Remove a project's ontology graph from memory.

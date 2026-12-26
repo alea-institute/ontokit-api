@@ -1,6 +1,7 @@
 """ARQ worker for background task processing."""
 
 import asyncio
+import contextlib
 import json
 import logging
 from collections.abc import AsyncIterator
@@ -108,6 +109,27 @@ def _parse_and_run_consistency_check(
 # which a dead run's hold on the index expires.
 ONTOLOGY_INDEX_RETRY_SECONDS = 15
 ONTOLOGY_INDEX_MAX_TRIES = 10
+
+
+async def _deleted_target(db: AsyncSession, project_id: str, branch: str) -> str | None:
+    """Explain a failed job whose project or branch was deleted, or return None.
+
+    People delete branches and projects while jobs for them wait or run. That is no
+    fault, unlike a project that lost its repository. Any doubt counts as a fault.
+    """
+    project_uuid = UUID(project_id)
+    try:
+        await db.rollback()  # The failure may have left the transaction unusable.
+        if await db.scalar(select(Project.id).where(Project.id == project_uuid)) is None:
+            return "The project was deleted"
+        git_service = BareGitRepositoryService()
+        if git_service.repository_exists(project_uuid) and not git_service.get_repository(
+            project_uuid
+        ).has_branch(branch):
+            return f"Branch {branch} was deleted"
+    except Exception:
+        logger.warning("Could not check whether project %s still exists", project_id, exc_info=True)
+    return None
 
 
 async def run_ontology_index_task(
@@ -255,13 +277,17 @@ async def run_ontology_index_task(
 
     except BaseException as e:
         # BaseException: ARQ's timeout arrives as CancelledError.
-        error = str(e) or "Indexing was interrupted before it finished"
-        logger.exception(
-            "Ontology index failed for project %s branch %s: %s",
-            project_id,
-            branch,
-            error,
-        )
+        gone = await _deleted_target(db, project_id, branch) if isinstance(e, Exception) else None
+        error = gone or str(e) or "Indexing was interrupted before it finished"
+        if gone:
+            logger.info("Ontology index for project %s branch %s: %s", project_id, branch, gone)
+        else:
+            logger.exception(
+                "Ontology index failed for project %s branch %s: %s",
+                project_id,
+                branch,
+                error,
+            )
 
         # Notify failure
         await redis.publish(
@@ -276,6 +302,8 @@ async def run_ontology_index_task(
             ),
         )
 
+        if gone:
+            return {"status": "skipped", "reason": gone}
         raise
 
 
@@ -832,7 +860,9 @@ async def run_consistency_check_task(
             content_str = content_bytes.decode("utf-8")
         elif project.source_file_path:
             storage = get_storage_service()
-            content_bytes = await storage.download_file(project.source_file_path)
+            # The stored path names the bucket too; download_file adds its own.
+            object_name = project.source_file_path.removeprefix(f"{storage.bucket}/")
+            content_bytes = await storage.download_file(object_name)
             content_str = content_bytes.decode("utf-8")
         else:
             raise ValueError(f"Project {project_id} has no git repository and no storage file")
@@ -964,7 +994,7 @@ async def run_duplicate_detection_task(
 
         # Run duplicate detection via PostgreSQL trigram similarity
         from ontokit.services.duplicate_detection_service import find_duplicates_sql
-        from ontokit.services.ontology_index import OntologyIndexService
+        from ontokit.services.ontology_index import IndexingInProgressError, OntologyIndexService
 
         # Detection reads the index. Without one it would find nothing and report
         # "no duplicates". An index that was ready once keeps its rows through a
@@ -977,6 +1007,23 @@ async def run_duplicate_detection_task(
                 f"The index of branch {branch} is not ready yet; "
                 "run duplicate detection again once indexing finishes"
             )
+
+        # Rows of an older commit would report entities that are gone and miss new ones.
+        git_service = BareGitRepositoryService()
+        head = None
+        if git_service.repository_exists(project_uuid):
+            with contextlib.suppress(ValueError):
+                head = git_service.get_repository(project_uuid).get_branch_commit_hash(branch)
+        if head is not None and index_status.commit_hash != head:
+            try:
+                # Raises Retry, for this job too, while another run holds the index.
+                await run_ontology_index_task(ctx, project_id, branch, head)
+            except IndexingInProgressError:
+                raise ValueError(
+                    f"The index of branch {branch} is still being updated; "
+                    "run duplicate detection again once indexing finishes"
+                ) from None
+            await db.refresh(index_status)
 
         detection_result = await find_duplicates_sql(db, project_uuid, branch, threshold)
 
@@ -1018,6 +1065,10 @@ async def run_duplicate_detection_task(
             "clusters_found": len(detection_result.clusters),
             "status": "completed",
         }
+
+    except Retry:
+        # The job runs again, so its status stays "pending".
+        raise
 
     except BaseException as e:
         # BaseException: ARQ's timeout arrives as CancelledError.
@@ -1077,6 +1128,17 @@ async def run_embedding_generation_task(
 
     except BaseException as e:
         # Includes asyncio.CancelledError, which is how arq's job timeout lands.
+        gone = await _deleted_target(db, project_id, branch) if isinstance(e, Exception) else None
+        if gone:
+            logger.info("Embeddings for project %s branch %s: %s", project_id, branch, gone)
+            await _mark_embedding_job_failed(ctx, job_id, e)
+            return {
+                "project_id": project_id,
+                "branch": branch,
+                "job_id": job_id,
+                "status": "skipped",
+                "reason": gone,
+            }
         logger.exception(f"Embedding generation failed for project {project_id}: {e!r}")
         await _mark_embedding_job_failed(ctx, job_id, e)
         raise
@@ -1143,6 +1205,14 @@ async def run_single_entity_embed_task(
         return {"project_id": project_id, "entity_iri": entity_iri, "status": "completed"}
 
     except Exception as e:
+        if gone := await _deleted_target(db, project_id, branch):
+            logger.info("Embedding of %s in project %s: %s", entity_iri, project_id, gone)
+            return {
+                "project_id": project_id,
+                "entity_iri": entity_iri,
+                "status": "skipped",
+                "reason": gone,
+            }
         logger.exception(f"Single entity embed failed for {entity_iri}: {e}")
         raise
 
@@ -1170,6 +1240,14 @@ async def run_batch_entity_embed_task(
         }
 
     except Exception as e:
+        if gone := await _deleted_target(db, project_id, branch):
+            logger.info("Embeddings for project %s branch %s: %s", project_id, branch, gone)
+            return {
+                "project_id": project_id,
+                "entity_count": 0,
+                "status": "skipped",
+                "reason": gone,
+            }
         logger.exception(f"Batch entity embed failed for project {project_id}: {e}")
         raise
 
@@ -1316,6 +1394,14 @@ async def sync_github_integration(
         await SuggestionService(db, git_service).finish_landed_suggestions(project_id, branch)
     except Exception:
         logger.exception("Failed to resolve suggestions merged on GitHub for %s", project_id)
+        await db.rollback()
+
+    from ontokit.services.pull_request_service import PullRequestService
+
+    try:
+        await PullRequestService(db, git_service).finish_landed_merges(project_id, branch)
+    except Exception:
+        logger.exception("Failed to settle pull requests merged on GitHub for %s", project_id)
         await db.rollback()
     return GITHUB_SYNC_SYNCED
 
@@ -1864,7 +1950,11 @@ class WorkerSettings:
         func(run_ontology_index_task, max_tries=ONTOLOGY_INDEX_MAX_TRIES),
         run_lint_task,
         func(run_consistency_check_task, timeout=QUALITY_JOB_TIMEOUT_SECONDS),
-        func(run_duplicate_detection_task, timeout=QUALITY_JOB_TIMEOUT_SECONDS),
+        func(
+            run_duplicate_detection_task,
+            timeout=QUALITY_JOB_TIMEOUT_SECONDS,
+            max_tries=ONTOLOGY_INDEX_MAX_TRIES,
+        ),
         check_normalization_status_task,
         run_normalization_task,
         check_all_projects_normalization,

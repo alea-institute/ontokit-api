@@ -124,12 +124,14 @@ async def sync_github_project(
             try:
                 local_oid = pygit2_repo.references[local_ref_name].target
             except KeyError:
-                # Local branch doesn't exist — nothing to sync
-                integration.sync_status = "idle"
-                integration.sync_error = None
-                integration.last_sync_at = datetime.now(UTC)
+                # "Idle" would read as a working mirror that in fact copies nothing.
+                integration.sync_status = "error"
+                integration.sync_error = (
+                    f'Nothing was sent to GitHub, because this project has no branch "{branch}". '
+                    "Create it, or choose another branch in the GitHub settings."
+                )
                 await db.commit()
-                return {"status": "idle", "reason": "no_local_branch"}
+                return {"status": "error", "reason": "no_local_branch"}
 
             try:
                 remote_oid = pygit2_repo.references[remote_ref_name].target
@@ -168,9 +170,11 @@ async def sync_github_project(
                 # whether the remote is simply ahead or genuinely diverged. Report
                 # it and leave the local refs alone.
                 integration.sync_status = "diverged"
+                # Whoever reads the integration gets the current details and the way out
+                # from ``mirror_divergence``.
                 integration.sync_error = (
-                    f"Remote has {behind} commit(s) not in the canonical repository. The mirror "
-                    "is outbound-only; resolve on the GitHub side or reset the mirror."
+                    f"GitHub's branch {branch} has {behind} commit(s) that this project does "
+                    "not have. The mirror is outbound-only, so GitHub gets no updates."
                 )
                 await db.commit()
                 logger.warning(

@@ -37,10 +37,9 @@ def main() -> int:
     VERSION_FILE.write_text(content)
     print(f"Updated {VERSION_FILE}: {current} -> {release}")
 
-    # Git commit
-    subprocess.run(["git", "add", str(VERSION_FILE)], check=True)
+    # Name the file: a bare commit would sweep in whatever else is staged.
     subprocess.run(
-        ["git", "commit", "-m", f"chore: releasing {release}"],
+        ["git", "commit", "-m", f"chore: releasing {release}", "--", str(VERSION_FILE)],
         check=True,
     )
     print(f"Created commit: chore: releasing {release}")

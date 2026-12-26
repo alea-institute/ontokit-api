@@ -1,12 +1,103 @@
 """Ontology metadata extraction and update service using RDFLib."""
 
+import codecs
+import re
 from dataclasses import dataclass
 from pathlib import Path
+from xml.parsers import expat
 
-from rdflib import Graph, Literal, Namespace, URIRef
+from rdflib import Dataset, Graph, Literal, Namespace, URIRef
 from rdflib.compare import to_canonical_graph
 from rdflib.namespace import DC, DCTERMS, OWL, RDF, RDFS
 from rdflib.term import Node
+
+from ontokit.core.rdf_serialization import serialize_graph
+
+
+def _read_graph(content: bytes, rdf_format: str) -> Graph:
+    """Parse an ontology file, with the statements of every graph it holds."""
+    graph = Graph()
+    # RDFLib reads bytes as UTF-8, whatever the file says.
+    text = decode_ontology(content, rdf_format)
+    if rdf_format == "xml" and _is_owl_xml(content):
+        raise OntologyParseError(OWL_XML_MESSAGE)
+    if rdf_format != "json-ld":
+        graph.parse(data=text, format=rdf_format)
+        return graph
+
+    # JSON-LD can name its graphs. A plain Graph drops those statements without a word.
+    dataset = Dataset()
+    dataset.parse(data=text, format=rdf_format)
+    for prefix, namespace in dataset.namespaces():
+        graph.bind(prefix, namespace)
+    for s, p, o, _ in dataset.quads():
+        graph.add((s, p, o))
+    return graph
+
+
+OWL_XML_MESSAGE = (
+    "This file is in OWL/XML format, which OntoKit cannot read. "
+    "Save it as RDF/XML or Turtle, then import it again."
+)
+
+
+def _is_owl_xml(content: bytes) -> bool:
+    """Tell OWL/XML from RDF/XML, whose parser can accept it and read it as nonsense.
+
+    Both may start with owl:Ontology, and in both the ontology may lack a name. OWL/XML
+    names it with ontologyIRI, and its elements are types, such as Declaration. The
+    elements in RDF/XML there are properties, such as owl:imports, and start in lower case.
+    """
+    parser = expat.ParserCreate(namespace_separator=" ")
+    # The answer, once the root or its first child has given it.
+    found: list[bool] = []
+    inside_root = False
+
+    def look(name: str, attributes: dict[str, str]) -> None:
+        nonlocal inside_root
+        if found:
+            return
+        namespace, _, local_name = name.rpartition(" ")
+        if inside_root:
+            found.append(namespace == str(OWL) and local_name[:1].isupper())
+        elif name != f"{OWL} Ontology":
+            found.append(False)
+        elif "ontologyIRI" in attributes:
+            found.append(True)
+        inside_root = True
+
+    parser.StartElementHandler = look
+    try:
+        for start in range(0, len(content), 65_536):
+            parser.Parse(content[start : start + 65_536])
+            if found:
+                break
+    except expat.ExpatError:
+        pass  # The RDF/XML parser reports a damaged file itself.
+    return found == [True]
+
+
+# Longest first: the UTF-32 mark starts with the UTF-16 one.
+_BYTE_ORDER_MARKS = (
+    (codecs.BOM_UTF32_LE, "utf-32"),
+    (codecs.BOM_UTF32_BE, "utf-32"),
+    (codecs.BOM_UTF8, "utf-8-sig"),
+    (codecs.BOM_UTF16_LE, "utf-16"),
+    (codecs.BOM_UTF16_BE, "utf-16"),
+)
+_XML_ENCODING = re.compile(rb"""\A\s*<\?xml[^>]*?\sencoding\s*=\s*["']([A-Za-z][\w.-]*)["']""")
+
+
+def decode_ontology(content: bytes, rdf_format: str) -> str:
+    """Decode a file by its byte order mark or XML declaration, else as UTF-8."""
+    for mark, encoding in _BYTE_ORDER_MARKS:
+        if content.startswith(mark):
+            return content.decode(encoding)
+    declared = _XML_ENCODING.match(content) if rdf_format == "xml" else None
+    encoding = codecs.lookup(declared[1].decode("ascii")).name if declared else "utf-8"
+    if encoding in ("idna", "punycode"):
+        raise LookupError(f"unknown encoding: {encoding}")  # These encode domain names.
+    return content.decode(encoding)
 
 
 @dataclass
@@ -142,8 +233,9 @@ class OntologyMetadataExtractor:
             raise UnsupportedFormatError(f"Could not determine format for: {extension}")
 
         try:
-            graph = Graph()
-            graph.parse(data=content, format=rdf_format)
+            graph = _read_graph(content, rdf_format)
+        except OntologyParseError:
+            raise
         except Exception as e:
             raise OntologyParseError(f"Failed to parse ontology: {e}") from e
 
@@ -181,7 +273,7 @@ class OntologyMetadataExtractor:
 
         Raises:
             UnsupportedFormatError: If the file format is not supported
-            OntologyParseError: If the file cannot be parsed
+            OntologyParseError: If the file cannot be parsed, or not written as Turtle
         """
         extension = Path(filename).suffix.lower()
 
@@ -205,8 +297,9 @@ class OntologyMetadataExtractor:
         original_format_name = format_names.get(rdf_format, rdf_format)
 
         try:
-            graph = Graph()
-            graph.parse(data=content, format=rdf_format)
+            graph = _read_graph(content, rdf_format)
+        except OntologyParseError:
+            raise
         except Exception as e:
             raise OntologyParseError(f"Failed to parse ontology: {e}") from e
 
@@ -242,15 +335,13 @@ class OntologyMetadataExtractor:
         # Detect ontology IRI to preserve as @base directive
         base_iri = self._find_ontology_iri(output_graph)
 
-        # Serialize to Turtle (canonical format)
-        normalized_raw = output_graph.serialize(format="turtle", base=base_iri)
-        normalized: bytes = (
-            normalized_raw.encode("utf-8") if isinstance(normalized_raw, str) else normalized_raw
-        )
-
-        # Parse the normalized output to get actual prefixes used
-        normalized_graph = Graph()
-        normalized_graph.parse(data=normalized, format="turtle")
+        # Serialize to Turtle (canonical format), and read it back for the prefixes in use
+        try:
+            normalized = serialize_graph(output_graph, base=base_iri).encode("utf-8")
+            normalized_graph = Graph()
+            normalized_graph.parse(data=normalized, format="turtle")
+        except Exception as e:
+            raise OntologyParseError(f"Turtle cannot hold this ontology: {e}") from e
         prefixes_after = sorted([prefix for prefix, _ in normalized_graph.namespaces() if prefix])
 
         # Calculate prefix changes
@@ -594,8 +685,9 @@ class OntologyMetadataUpdater:
 
         # Parse the graph
         try:
-            graph = Graph()
-            graph.parse(data=content, format=rdf_format)
+            graph = _read_graph(content, rdf_format)
+        except OntologyParseError:
+            raise
         except Exception as e:
             raise OntologyParseError(f"Failed to parse ontology: {e}") from e
 
@@ -649,10 +741,7 @@ class OntologyMetadataUpdater:
                 changes.append("Description (dc:description): added")
 
         # Serialize to Turtle (canonical format), preserving @base directive
-        updated_raw = graph.serialize(format="turtle", base=str(ontology_iri))
-        updated_content: bytes = (
-            updated_raw.encode("utf-8") if isinstance(updated_raw, str) else updated_raw
-        )
+        updated_content = serialize_graph(graph, base=str(ontology_iri)).encode("utf-8")
 
         return updated_content, changes
 
