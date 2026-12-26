@@ -2,6 +2,7 @@
 
 from dataclasses import dataclass
 from pathlib import Path
+from xml.parsers import expat
 
 from rdflib import Dataset, Graph, Literal, Namespace, URIRef
 from rdflib.compare import to_canonical_graph
@@ -14,6 +15,8 @@ from ontokit.core.rdf_serialization import serialize_graph
 def _read_graph(content: bytes, rdf_format: str) -> Graph:
     """Parse an ontology file, with the statements of every graph it holds."""
     graph = Graph()
+    if rdf_format == "xml" and _is_owl_xml(content):
+        raise OntologyParseError(OWL_XML_MESSAGE)
     if rdf_format != "json-ld":
         graph.parse(data=content, format=rdf_format)
         return graph
@@ -26,6 +29,48 @@ def _read_graph(content: bytes, rdf_format: str) -> Graph:
     for s, p, o, _ in dataset.quads():
         graph.add((s, p, o))
     return graph
+
+
+OWL_XML_MESSAGE = (
+    "This file is in OWL/XML format, which OntoKit cannot read. "
+    "Save it as RDF/XML or Turtle, then import it again."
+)
+
+
+def _is_owl_xml(content: bytes) -> bool:
+    """Tell OWL/XML from RDF/XML, whose parser can accept it and read it as nonsense.
+
+    Both may start with owl:Ontology, and in both the ontology may lack a name. OWL/XML
+    names it with ontologyIRI, and its elements are types, such as Declaration. The
+    elements in RDF/XML there are properties, such as owl:imports, and start in lower case.
+    """
+    parser = expat.ParserCreate(namespace_separator=" ")
+    # The answer, once the root or its first child has given it.
+    found: list[bool] = []
+    inside_root = False
+
+    def look(name: str, attributes: dict[str, str]) -> None:
+        nonlocal inside_root
+        if found:
+            return
+        namespace, _, local_name = name.rpartition(" ")
+        if inside_root:
+            found.append(namespace == str(OWL) and local_name[:1].isupper())
+        elif name != f"{OWL} Ontology":
+            found.append(False)
+        elif "ontologyIRI" in attributes:
+            found.append(True)
+        inside_root = True
+
+    parser.StartElementHandler = look
+    try:
+        for start in range(0, len(content), 65_536):
+            parser.Parse(content[start : start + 65_536])
+            if found:
+                break
+    except expat.ExpatError:
+        pass  # The RDF/XML parser reports a damaged file itself.
+    return found == [True]
 
 
 @dataclass
@@ -162,6 +207,8 @@ class OntologyMetadataExtractor:
 
         try:
             graph = _read_graph(content, rdf_format)
+        except OntologyParseError:
+            raise
         except Exception as e:
             raise OntologyParseError(f"Failed to parse ontology: {e}") from e
 
@@ -224,6 +271,8 @@ class OntologyMetadataExtractor:
 
         try:
             graph = _read_graph(content, rdf_format)
+        except OntologyParseError:
+            raise
         except Exception as e:
             raise OntologyParseError(f"Failed to parse ontology: {e}") from e
 
@@ -609,6 +658,8 @@ class OntologyMetadataUpdater:
         # Parse the graph
         try:
             graph = _read_graph(content, rdf_format)
+        except OntologyParseError:
+            raise
         except Exception as e:
             raise OntologyParseError(f"Failed to parse ontology: {e}") from e
 
