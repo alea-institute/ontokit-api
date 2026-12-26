@@ -177,7 +177,14 @@ def _validate_embedding_dimensions(embedding: list[float], *, expected: int) -> 
 
 
 def _distance_operands(dimensions: int) -> tuple[str, str]:
-    """Return SQL operands matching an installed partial HNSW expression index."""
+    """Return SQL operands matching an installed partial HNSW expression index.
+
+    Searches order by the distance ``+ 0``, not by the distance itself, to keep
+    PostgreSQL off that index. It covers every project and branch, and returns about 40
+    neighbours before the filters apply, so a search could lose all of its own matches.
+    Comparing each vector of the project instead is exact. Do not order by ``score
+    DESC``: an all-zero vector scores NaN, which PostgreSQL would then sort first.
+    """
     if dimensions in _HNSW_VECTOR_DIMENSIONS:
         return (
             f"embedding::vector({dimensions})",
@@ -191,6 +198,8 @@ def _distance_operands(dimensions: int) -> tuple[str, str]:
     return ("embedding", "CAST(:query_vec AS vector)")
 
 
+_LABEL_LENGTH = 500  # entity_embeddings.label and entity_embedding_staging.label
+
 _EMBEDDING_UPDATE_COLUMNS = (
     "entity_type",
     "label",
@@ -201,6 +210,16 @@ _EMBEDDING_UPDATE_COLUMNS = (
     "model_name",
     "deprecated",
 )
+
+
+def _stored_label(graph: Graph, uri: URIRef) -> str | None:
+    """Return the entity's first label, cut to what the label column holds.
+
+    The column only serves display; the vector covers the full label. PostgreSQL
+    refuses a longer value, which would fail the whole job.
+    """
+    label = next((o for o in graph.objects(uri, RDFS.label) if isinstance(o, RDFLiteral)), None)
+    return None if label is None else str(label)[:_LABEL_LENGTH]
 
 
 def _active_embedding_upsert(values: dict[str, object]) -> Insert:
@@ -680,14 +699,7 @@ class EmbeddingService:
                 for (uri, etype, embed_text), embedding in zip(batch, embeddings, strict=True):
                     _validate_embedding_dimensions(embedding, expected=expected_dimensions)
                     iri = str(uri)
-                    label = next(
-                        (
-                            str(o)
-                            for o in graph.objects(uri, RDFS.label)
-                            if isinstance(o, RDFLiteral)
-                        ),
-                        None,
-                    )
+                    label = _stored_label(graph, uri)
                     deprecated = _is_deprecated(graph, uri)
                     staged_rows.append(
                         {
@@ -890,14 +902,7 @@ class EmbeddingService:
                         "branch": branch,
                         "entity_iri": entity_iri,
                         "entity_type": etype,
-                        "label": next(
-                            (
-                                str(o)
-                                for o in graph.objects(uri, RDFS.label)
-                                if isinstance(o, RDFLiteral)
-                            ),
-                            None,
-                        ),
+                        "label": _stored_label(graph, uri),
                         "embedding_text": embed_text,
                         "embedding": embedded[1],
                         "dimensions": provider.dimensions,
@@ -994,7 +999,7 @@ class EmbeddingService:
                        1 - ({column_operand} <=> {query_operand}) AS score
                 FROM entity_embeddings
                 WHERE project_id = :pid AND branch = :br AND dimensions = :dimensions
-                ORDER BY {column_operand} <=> {query_operand}
+                ORDER BY ({column_operand} <=> {query_operand}) + 0
                 LIMIT :lim
             """
         )  # nosec B608
@@ -1097,7 +1102,7 @@ class EmbeddingService:
                   AND dimensions = :dimensions
                   AND (1 - ({column_operand} <=> {query_operand})) >= :threshold
                   {exclusions}
-                ORDER BY {column_operand} <=> {query_operand}
+                ORDER BY ({column_operand} <=> {query_operand}) + 0
                 LIMIT :lim
             """
         )  # nosec B608
@@ -1150,7 +1155,7 @@ class EmbeddingService:
                 FROM entity_embeddings
                 WHERE project_id = :pid AND branch = :br
                   AND dimensions = :dimensions AND entity_iri != :self_iri
-                ORDER BY {column_operand} <=> {query_operand}
+                ORDER BY ({column_operand} <=> {query_operand}) + 0
                 LIMIT :lim
             """
         )  # nosec B608

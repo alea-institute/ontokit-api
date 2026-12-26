@@ -538,6 +538,7 @@ class TestAddMember:
         mock_result_no_existing = MagicMock()
         mock_result_no_existing.scalar_one_or_none.return_value = None
         mock_db.execute.side_effect = [mock_result_project, mock_result_no_existing]
+        mock_db.scalar.return_value = None  # No open join request
 
         owner = _make_user(user_id=OWNER_ID)
         member_data = MemberCreate(user_id="new-user-id", role="editor")

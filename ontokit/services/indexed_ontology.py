@@ -65,6 +65,13 @@ class IndexedOntologyService:
         await request_ontology_index(project_id, branch, head)
         return False
 
+    async def index_shows_head(self, project_id: UUID, branch: str) -> bool:
+        """Tell a caller with its own fallback whether to read the index; else queue a rebuild."""
+        if await self._should_use_index(project_id, branch):
+            return True
+        await self._enqueue_reindex_if_stale(project_id, branch)
+        return False
+
     def _branch_head(self, project_id: UUID, branch: str) -> str | None:
         """Return the branch's commit, or None when the project has no repository."""
         if self.git is None or not self.git.repository_exists(project_id):

@@ -41,6 +41,7 @@ from ontokit.services.branch_lock import branch_write_lock
 from ontokit.services.change_history_reconciler import enqueue_change_history
 from ontokit.services.commit_identity import resolve_commit_author
 from ontokit.services.demo_project_provisioning import resolve_current_demo_project
+from ontokit.services.join_request_service import JoinRequestService
 from ontokit.services.ontology_extractor import (
     ExtractedMetadata,
     NormalizationReport,
@@ -175,7 +176,8 @@ class ProjectService:
 
         # Extract metadata from the ontology file
         try:
-            metadata = extractor.extract_metadata(file_content, filename)
+            # Parsing takes seconds on a large ontology; keep other requests moving.
+            metadata = await asyncio.to_thread(extractor.extract_metadata, file_content, filename)
         except UnsupportedFormatError as e:
             raise HTTPException(
                 status_code=status.HTTP_400_BAD_REQUEST,
@@ -193,10 +195,11 @@ class ProjectService:
         normalization_report_json: str | None = None
         normalization_report: NormalizationReport | None = None
         try:
-            normalized_content, normalization_report = extractor.normalize_to_turtle(
-                file_content, filename, use_canonical=False
+            normalized_content, report = await asyncio.to_thread(
+                extractor.normalize_to_turtle, file_content, filename, use_canonical=False
             )
-            normalization_report_json = json.dumps(normalization_report.to_dict())
+            normalization_report = report
+            normalization_report_json = json.dumps(report.to_dict())
         except (UnsupportedFormatError, OntologyParseError) as e:
             logger.warning(f"Failed to normalize ontology to Turtle: {e}")
             normalized_content = _unnormalized_turtle(file_content, metadata, e)
@@ -356,7 +359,8 @@ class ProjectService:
 
         # Extract metadata
         try:
-            metadata = extractor.extract_metadata(file_content, filename)
+            # Parsing takes seconds on a large ontology; keep other requests moving.
+            metadata = await asyncio.to_thread(extractor.extract_metadata, file_content, filename)
         except UnsupportedFormatError as e:
             raise HTTPException(
                 status_code=status.HTTP_400_BAD_REQUEST,
@@ -372,10 +376,11 @@ class ProjectService:
         normalization_report_json: str | None = None
         normalization_report: NormalizationReport | None = None
         try:
-            normalized_content, normalization_report = extractor.normalize_to_turtle(
-                file_content, filename, use_canonical=False
+            normalized_content, report = await asyncio.to_thread(
+                extractor.normalize_to_turtle, file_content, filename, use_canonical=False
             )
-            normalization_report_json = json.dumps(normalization_report.to_dict())
+            normalization_report = report
+            normalization_report_json = json.dumps(report.to_dict())
         except (UnsupportedFormatError, OntologyParseError) as e:
             logger.warning(f"Failed to normalize ontology to Turtle: {e}")
             normalized_content = _unnormalized_turtle(file_content, metadata, e)
@@ -1103,6 +1108,9 @@ class ProjectService:
                 detail="Cannot add a member as owner. Transfer ownership instead.",
             )
 
+        # Answer the request first: approving one locks it and then adds the member, so
+        # the opposite order here could deadlock.
+        await JoinRequestService(self.db).approve_pending_request(project_id, member.user_id, user)
         db_member = ProjectMember(
             project_id=project_id,
             user_id=member.user_id,

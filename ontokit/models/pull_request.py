@@ -283,7 +283,7 @@ class GitHubIntegration(Base):
     last_sync_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     sync_enabled: Mapped[bool] = mapped_column(Boolean, default=True)
     sync_status: Mapped[str] = mapped_column(String(50), default="idle")
-    # sync_status values: "idle", "syncing", "conflict", "error"
+    # sync_status values: "idle", "syncing", "conflict", "diverged", "error"
     sync_error: Mapped[str | None] = mapped_column(Text, nullable=True)
 
     # Timestamps

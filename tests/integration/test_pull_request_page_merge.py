@@ -101,6 +101,28 @@ class Case:
         )
         return sorted(kinds)
 
+    async def message(self) -> tuple[str, str | None]:
+        row = (
+            await self.db.execute(
+                select(Notification.title, Notification.body).where(
+                    Notification.project_id == self.project_id
+                )
+            )
+        ).one()
+        return row[0], row[1]
+
+    async def approve(self) -> None:
+        with (
+            patch("ontokit.api.utils.redis.get_arq_pool", AsyncMock(return_value=None)),
+            patch(
+                "ontokit.services.suggestion_service.get_pull_request_service",
+                return_value=PullRequestService(self.db, self.git),
+            ),
+        ):
+            await SuggestionService(self.db, self.git).approve(
+                self.project_id, f"s-{self.project_id.hex}", OWNER
+            )
+
     def main(self) -> str:
         return self.git.get_repository(self.project_id).get_branch_commit_hash("main")
 
@@ -130,7 +152,12 @@ async def test_merge_resolves_the_suggestion_and_credits_its_author(
 
     assert await case.state() == ("merged", "merged")
     assert await case.outcomes() == [("accepted", "owner")]
-    assert await case.told() == ["pr_merged", "suggestion_approved"]
+    # One message, although the merge and the approval happen together.
+    assert await case.told() == ["suggestion_approved"]
+    assert await case.message() == (
+        "Your suggestion was approved and merged",
+        "PR #1: Suggestion",
+    )
 
 
 @pytest.mark.asyncio
@@ -151,6 +178,22 @@ async def test_decided_suggestion_keeps_its_decision(case: Case) -> None:
 
     assert await case.state() == ("rejected", "merged")
     assert await case.outcomes() == []
+    # Nobody approved the suggestion, so its author hears about the merge itself.
+    assert await case.told() == ["pr_merged"]
+
+
+@pytest.mark.asyncio
+async def test_approval_sends_one_message(case: Case) -> None:
+    await case.suggest("writer", "submitted")
+
+    await case.approve()
+
+    assert await case.state() == ("merged", "merged")
+    assert await case.told() == ["suggestion_approved"]
+    assert await case.message() == (
+        "Your suggestion was approved and merged",
+        "PR #1: Suggestion",
+    )
 
 
 @pytest.mark.asyncio

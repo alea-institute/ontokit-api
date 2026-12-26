@@ -5,13 +5,13 @@ they enter the draft pipeline. All 6 VALID-* rules are enforced here:
 
   VALID-01 — parent required (no free-floating entities)
   VALID-02 — English rdfs:label required
-  VALID-03 — cycle detection (lightweight SQL ancestor path check)
+  VALID-03 — cycle detection (lightweight SQL ancestor check)
   VALID-04 — namespace ownership (entity IRI must be in project namespace)
   VALID-05 — structured error returns (field + code + message)
   VALID-06 — IRI minting ({namespace}{uuid4} per D-11/D-12)
 
 Design notes:
-  - VALID-03 uses OntologyIndexService.get_ancestor_path() (SQL BFS/CTE),
+  - VALID-03 uses OntologyIndexService.get_ancestor_iris() (SQL BFS/CTE),
     NOT the full RDFLib DFS in reasoner_service.py — per Pitfall 2 in
     RESEARCH.md: the SQL-based check is the lightweight gate here.
   - VALID-04 skips the check when entity IRI is empty/None (pre-mint state).
@@ -31,6 +31,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from ontokit.models.ontology_index import IndexedEntity
 from ontokit.schemas.generation import ValidationError
+from ontokit.services.class_reader import ClassReader, GraphClassReader
 from ontokit.services.ontology_index import OntologyIndexService
 
 logger = logging.getLogger(__name__)
@@ -69,12 +70,14 @@ async def detect_project_namespace(
     db: AsyncSession,
     project_id: UUID,
     branch: str,
+    reader: ClassReader | None = None,
 ) -> str:
     """Detect or derive the canonical namespace for a project's ontology.
 
     Resolution order (D-12):
     1. Use provided ontology_iri (e.g., from owl:Ontology declaration)
-    2. Query IndexedEntity for most common namespace prefix in the DB
+    2. Query IndexedEntity for most common namespace prefix in the DB, or the
+       branch's own classes when ``reader`` reads the graph
     3. Fallback: "http://example.org/ontology/{project_id}#"
 
     The result always ends with '#' or '/'.
@@ -88,15 +91,18 @@ async def detect_project_namespace(
 
     # 2. Query DB for most common namespace prefix
     try:
-        result = await db.execute(
-            select(IndexedEntity.iri)
-            .where(
-                IndexedEntity.project_id == project_id,
-                IndexedEntity.branch == branch,
+        if isinstance(reader, GraphClassReader):
+            iris = await reader.class_iris(project_id, branch)
+        else:
+            result = await db.execute(
+                select(IndexedEntity.iri)
+                .where(
+                    IndexedEntity.project_id == project_id,
+                    IndexedEntity.branch == branch,
+                )
+                .limit(500)
             )
-            .limit(500)
-        )
-        iris = [row[0] for row in result.all()]
+            iris = [row[0] for row in result.all()]
         if iris:
             ns_counts: dict[str, int] = {}
             for iri in iris:
@@ -125,9 +131,9 @@ class ValidationService:
     endpoint.
     """
 
-    def __init__(self, db: AsyncSession) -> None:
+    def __init__(self, db: AsyncSession, reader: ClassReader | None = None) -> None:
         self._db = db
-        self._index = OntologyIndexService(db)
+        self._index = reader or OntologyIndexService(db)
 
     # ──────────────────────────────────────────────────────────────────────
     # Public API
@@ -214,11 +220,11 @@ class ValidationService:
     ) -> list[ValidationError]:
         """VALID-03: detect would-be cycles in the class hierarchy.
 
-        For each proposed parent IRI, query the SQL ancestor path of that parent.
-        If the entity's own IRI appears in any ancestor path, assigning that
-        parent would create a cycle.
+        For each proposed parent IRI, query every class above that parent, through all
+        of its parents. If the entity's own IRI is among them, or is the parent itself,
+        assigning that parent would create a cycle.
 
-        Uses OntologyIndexService.get_ancestor_path() — the lightweight SQL CTE
+        Uses OntologyIndexService.get_ancestor_iris() — the lightweight SQL CTE
         check (Pitfall 2: NOT full OWL parse).
         """
         errors: list[ValidationError] = []
@@ -229,12 +235,19 @@ class ValidationService:
 
         parent_iris: list[str] = entity.get("parent_iris", [])
         for parent_iri in parent_iris:
+            if parent_iri == entity_iri:
+                errors.append(
+                    ValidationError(
+                        field="parent_iris",
+                        code="VALID-03",
+                        message=f"'{entity_iri}' cannot be its own parent.",
+                    )
+                )
+                continue
             try:
-                ancestor_path = await self._index.get_ancestor_path(project_id, branch, parent_iri)
-                ancestor_iris = {
-                    node.get("iri") for node in ancestor_path if isinstance(node, dict)
-                }
-                if entity_iri in ancestor_iris:
+                if entity_iri in await self._index.get_ancestor_iris(
+                    project_id, branch, parent_iri
+                ):
                     errors.append(
                         ValidationError(
                             field="parent_iris",

@@ -299,6 +299,38 @@ class JoinRequestService:
 
         return self._to_response(jr)
 
+    async def approve_pending_request(
+        self, project_id: UUID, user_id: str, responder: CurrentUser
+    ) -> None:
+        """Approve the open request, if any, of someone an admin adds directly.
+
+        Left open, it would keep asking the admins, and approving it later would bring
+        back a member who has left. The caller adds the member and commits.
+        """
+        jr = await self.db.scalar(
+            select(JoinRequest)
+            .where(
+                JoinRequest.project_id == project_id,
+                JoinRequest.user_id == user_id,
+                JoinRequest.status == JoinRequestStatus.PENDING,
+            )
+            .with_for_update()
+        )
+        if jr is None:
+            return
+        jr.status = JoinRequestStatus.APPROVED
+        jr.responded_by = responder.id
+        jr.responded_at = datetime.now(UTC)
+        project = await self._get_project(project_id)
+        await NotificationService(self.db).create_notification(
+            user_id=user_id,
+            notification_type="join_request",
+            title=f"Your request to join {project.name} was approved",
+            project_id=project_id,
+            project_name=project.name,
+            target_id=str(jr.id),
+        )
+
     async def decline_request(
         self,
         project_id: UUID,

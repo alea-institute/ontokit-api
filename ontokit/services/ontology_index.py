@@ -85,6 +85,28 @@ def _extract_local_name(iri: str) -> str:
     return iri.rsplit("/", 1)[-1]
 
 
+def labels_in_graph(
+    graph: Graph, entity_iri: str | None = None
+) -> list[tuple[str, str, str | None, str]]:
+    """Return the (entity, property, language, value) rows that the index would hold."""
+    wanted = URIRef(entity_iri) if entity_iri is not None else None
+    subjects = {
+        subject
+        for rdf_type, _ in RDF_TYPE_MAP
+        for subject in ([wanted] if wanted is not None else graph.subjects(RDF.type, rdf_type))
+        if isinstance(subject, URIRef)
+        and subject != OWL.Thing
+        and (wanted is None or (subject, RDF.type, rdf_type) in graph)
+    }
+    return [
+        (str(subject), prop_iri, obj.language, str(obj))
+        for subject in subjects
+        for prop_iri, prop in LABEL_PROPERTIES
+        for obj in graph.objects(subject, prop)
+        if isinstance(obj, RDFLiteral)
+    ]
+
+
 class IndexingInProgressError(RuntimeError):
     """Another run holds this branch's index, so the requested reindex did not happen."""
 
@@ -759,6 +781,40 @@ class OntologyIndexService:
             "annotations": annotation_list,
         }
 
+    async def get_ancestor_iris(self, project_id: UUID, branch: str, class_iri: str) -> list[str]:
+        """Return every class above ``class_iri``, through all of its parents."""
+        # UNION, not UNION ALL: visit each class once. Shared ancestors otherwise repeat
+        # for every path to them, and the number of paths doubles level by level.
+        result = await self.db.execute(
+            text("""
+                WITH RECURSIVE ancestors AS (
+                    SELECT parent_iri
+                    FROM indexed_hierarchy
+                    WHERE project_id = :project_id
+                      AND branch = :branch
+                      AND child_iri = :class_iri
+                      AND parent_iri != :owl_thing
+
+                    UNION
+
+                    SELECT h.parent_iri
+                    FROM indexed_hierarchy h
+                    JOIN ancestors a ON h.child_iri = a.parent_iri
+                    WHERE h.project_id = :project_id
+                      AND h.branch = :branch
+                      AND h.parent_iri != :owl_thing
+                )
+                SELECT parent_iri FROM ancestors ORDER BY parent_iri
+            """),
+            {
+                "project_id": str(project_id),
+                "branch": branch,
+                "class_iri": class_iri,
+                "owl_thing": str(OWL.Thing),
+            },
+        )
+        return [row[0] for row in result.all()]
+
     async def get_ancestor_path(
         self,
         project_id: UUID,
@@ -786,40 +842,7 @@ class OntologyIndexService:
         if exists_result.scalar_one_or_none() is None:
             return []
 
-        # Use raw SQL for recursive CTE as it's cleaner
-        cte_sql = text("""
-            WITH RECURSIVE ancestors AS (
-                SELECT parent_iri, child_iri, 1 as depth
-                FROM indexed_hierarchy
-                WHERE project_id = :project_id
-                  AND branch = :branch
-                  AND child_iri = :class_iri
-                  AND parent_iri != :owl_thing
-
-                UNION ALL
-
-                SELECT h.parent_iri, h.child_iri, a.depth + 1
-                FROM indexed_hierarchy h
-                JOIN ancestors a ON h.child_iri = a.parent_iri
-                WHERE h.project_id = :project_id
-                  AND h.branch = :branch
-                  AND h.parent_iri != :owl_thing
-                  AND a.depth < 100
-            )
-            SELECT DISTINCT parent_iri FROM ancestors
-            ORDER BY parent_iri
-        """)
-
-        result = await self.db.execute(
-            cte_sql,
-            {
-                "project_id": str(project_id),
-                "branch": branch,
-                "class_iri": class_iri,
-                "owl_thing": owl_thing_iri,
-            },
-        )
-        ancestor_iris = [row[0] for row in result.all()]
+        ancestor_iris = await self.get_ancestor_iris(project_id, branch, class_iri)
 
         if not ancestor_iris:
             return []

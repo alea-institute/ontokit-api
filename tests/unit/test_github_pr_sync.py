@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import uuid
+from dataclasses import replace
 from datetime import UTC, datetime, timedelta
+from typing import Literal
 from unittest.mock import AsyncMock, MagicMock, call
 
 import pytest
@@ -544,3 +546,38 @@ async def test_transient_stored_mirror_verification_failure_never_falls_through_
     github.list_pull_requests.assert_not_awaited()
     github.create_pull_request.assert_not_awaited()
     github.update_pull_request.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("state", ["open", "closed"])
+async def test_pull_request_merged_on_github_still_mirrors_its_text(
+    state: Literal["open", "closed"],
+) -> None:
+    """GitHub cannot reopen or close it, so the state stays out of the request."""
+    github = MagicMock()
+    github.get_pull_request_or_none = AsyncMock(
+        return_value=replace(_github_pr(number=42), merged=True)
+    )
+    github.update_pull_request = AsyncMock(return_value=_github_pr(number=42))
+    github.merge_pull_request = AsyncMock()
+    intent = GitHubPRSyncIntent(
+        title="New title",
+        body="Body",
+        head="feature/exact",
+        base="main",
+        state=state,
+        merge_title=None,
+        stored_number=42,
+        stored_repo_owner="org",
+        stored_repo_name="repo",
+        merged_on_github=True,
+    )
+
+    await GitHubPullRequestReconciler(github).reconcile(
+        token="token", owner="org", repo="repo", intent=intent
+    )
+
+    sent = github.update_pull_request.await_args.kwargs
+    assert sent["title"] == "New title"
+    assert "state" not in sent
+    github.merge_pull_request.assert_not_awaited()
