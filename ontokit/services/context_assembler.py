@@ -11,6 +11,7 @@ from uuid import UUID
 
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from ontokit.services.class_reader import ClassReader
 from ontokit.services.ontology_index import OntologyIndexService
 
 
@@ -18,12 +19,12 @@ class OntologyContextAssembler:
     """Assembles ~2-4K tokens of ontology context for LLM prompt generation.
 
     Shared utility across all suggestion types (per D-03 in the architecture).
-    Uses OntologyIndexService to fetch class details, parents, siblings, and
-    existing children from the PostgreSQL ontology index.
+    Fetches class details, parents, siblings, and existing children through
+    ``reader``: the PostgreSQL ontology index, or the graph when that is behind.
     """
 
-    def __init__(self, db: AsyncSession) -> None:
-        self._index = OntologyIndexService(db)
+    def __init__(self, db: AsyncSession, reader: ClassReader | None = None) -> None:
+        self._index = reader or OntologyIndexService(db)
 
     async def assemble(
         self,

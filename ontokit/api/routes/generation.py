@@ -30,6 +30,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from ontokit.api.routes.llm import _LOCAL_PROVIDERS
 from ontokit.core.auth import RequiredUser
 from ontokit.core.database import async_session_maker, engine, get_db
+from ontokit.git.bare_repository import get_bare_git_service
 from ontokit.models.llm_config import ProjectLLMConfig
 from ontokit.models.llm_generated_entity import LLMGeneratedEntity
 from ontokit.models.project import Project, ProjectMember
@@ -41,6 +42,7 @@ from ontokit.schemas.generation import (
     ValidateEntityRequest,
     ValidateEntityResponse,
 )
+from ontokit.services.class_reader import current_class_reader
 from ontokit.services.context_assembler import OntologyContextAssembler
 from ontokit.services.duplicate_check_service import DuplicateCheckService
 from ontokit.services.llm import (
@@ -119,6 +121,17 @@ async def _require_project_member(
                 detail="Not a member of this project",
             )
     return role or "admin"
+
+
+async def _branch_or_default(project_id: UUID, branch: str) -> str:
+    """Return the branch, or the project's default branch when none is given."""
+    if branch:
+        return branch
+    git = get_bare_git_service()
+    # Without a repository there is no default branch to look up.
+    if not await asyncio.to_thread(git.repository_exists, project_id):
+        return "main"
+    return await asyncio.to_thread(git.get_default_branch, project_id)
 
 
 async def _get_llm_config(db: AsyncSession, project_id: UUID) -> ProjectLLMConfig | None:
@@ -251,6 +264,9 @@ async def generate_suggestions(
             status_code=status.HTTP_403_FORBIDDEN,
             detail=f"LLM features are not available for your role ({role})",
         )
+    request = request.model_copy(
+        update={"branch": await _branch_or_default(project_id, request.branch)}
+    )
 
     # 3. Load LLM config — 400 if not configured
     config = await _get_llm_config(db, project_id)
@@ -361,13 +377,14 @@ async def generate_suggestions(
     )
 
     # 8. Detect project namespace for IRI minting (VALID-06 / D-12)
+    reader = await current_class_reader(db, get_bare_git_service(), project_id, request.branch)
     project_namespace = await detect_project_namespace(
-        project.ontology_iri, db, project_id, request.branch
+        project.ontology_iri, db, project_id, request.branch, reader
     )
 
     # 9. Construct services
-    assembler = OntologyContextAssembler(db)
-    validator = ValidationService(db)
+    assembler = OntologyContextAssembler(db, reader)
+    validator = ValidationService(db, reader)
     dedup = DuplicateCheckService(db)
     svc = SuggestionGenerationService(
         db=db,
@@ -491,9 +508,10 @@ async def validate_entity(
     await _require_project_member(db, project_id, user.id, user.is_superadmin)
 
     # Detect or derive project namespace
-    branch = "main"  # validate-entity doesn't require a branch param; default to main
+    branch = await _branch_or_default(project_id, "")
+    reader = await current_class_reader(db, get_bare_git_service(), project_id, branch)
     project_namespace = request.namespace or await detect_project_namespace(
-        project.ontology_iri, db, project_id, branch
+        project.ontology_iri, db, project_id, branch, reader
     )
 
     # Build entity dict matching ValidationService.validate_entity() expectations
@@ -505,7 +523,7 @@ async def validate_entity(
     }
 
     # Run all VALID-* rules
-    validator = ValidationService(db)
+    validator = ValidationService(db, reader)
     errors = await validator.validate_entity(
         project_id=project_id,
         branch=branch,

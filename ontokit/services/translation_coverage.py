@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import logging
 from dataclasses import dataclass, field
 from typing import Any
 from typing import Literal as TypeLiteral
@@ -23,8 +24,12 @@ from ontokit.models.translation import (
     TranslationRecord,
     hash_literal_value,
 )
-from ontokit.services.ontology import rdf_format_for_filename
+from ontokit.services.indexed_ontology import IndexedOntologyService
+from ontokit.services.ontology import get_ontology_service, rdf_format_for_filename
+from ontokit.services.ontology_index import labels_in_graph
 from ontokit.services.translation_annotations import read_annotation, translation_record_digest
+
+logger = logging.getLogger(__name__)
 
 CoverageState = TypeLiteral["verified", "provisional", "pending", "missing"]
 
@@ -114,14 +119,7 @@ class TranslationCoverageService:
     ) -> tuple[list[LabelValue], list[TranslationRecord]]:
         if self._db is None:
             raise RuntimeError("coverage service I/O dependencies are not configured")
-        label_result = await self._db.execute(
-            select(
-                IndexedEntity.iri, IndexedLabel.property_iri, IndexedLabel.lang, IndexedLabel.value
-            )
-            .join(IndexedLabel, IndexedLabel.entity_id == IndexedEntity.id)
-            .where(IndexedEntity.project_id == project_id, IndexedEntity.branch == branch)
-        )
-        labels = [LabelValue(*row) for row in label_result.all()]
+        labels, _ = await self._load_labels(project_id, branch)
         record_query = select(TranslationRecord).where(
             TranslationRecord.project_id == project_id,
             TranslationRecord.state == "provisional",
@@ -137,21 +135,15 @@ class TranslationCoverageService:
         if self._db is None or self._git is None:
             raise RuntimeError("coverage service I/O dependencies are not configured")
         languages = await self._load_languages(project_id)
-        label_result = await self._db.execute(
-            select(
-                IndexedEntity.iri, IndexedLabel.property_iri, IndexedLabel.lang, IndexedLabel.value
-            )
-            .join(IndexedLabel, IndexedLabel.entity_id == IndexedEntity.id)
-            .where(IndexedEntity.project_id == project_id, IndexedEntity.branch == branch)
-        )
-        labels = [LabelValue(*row) for row in label_result.all()]
+        labels, graph = await self._load_labels(project_id, branch)
         record_result = await self._db.execute(
             select(TranslationRecord).where(TranslationRecord.project_id == project_id)
         )
         records = list(record_result.scalars().all())
         # Only verified records consult graph provenance during classification.
         if any(record.state == "verified" for record in records):
-            graph = await self._load_branch_graph(project_id, branch)
+            if graph is None:
+                graph = await self._load_branch_graph(project_id, branch)
         else:
             graph = Graph()
         return languages, labels, records, graph
@@ -163,18 +155,7 @@ class TranslationCoverageService:
         if self._db is None or self._git is None:
             raise RuntimeError("coverage service I/O dependencies are not configured")
         languages = await self._load_languages(project_id)
-        label_result = await self._db.execute(
-            select(
-                IndexedEntity.iri, IndexedLabel.property_iri, IndexedLabel.lang, IndexedLabel.value
-            )
-            .join(IndexedLabel, IndexedLabel.entity_id == IndexedEntity.id)
-            .where(
-                IndexedEntity.project_id == project_id,
-                IndexedEntity.branch == branch,
-                IndexedEntity.iri == entity_iri,
-            )
-        )
-        labels = [LabelValue(*row) for row in label_result.all()]
+        labels, graph = await self._load_labels(project_id, branch, entity_iri)
         record_result = await self._db.execute(
             select(TranslationRecord).where(
                 TranslationRecord.project_id == project_id,
@@ -185,12 +166,42 @@ class TranslationCoverageService:
         # The graph only feeds ``_is_verified``, which returns False before
         # reading it for any non-verified record; skip the full-file parse then.
         if any(record.state == "verified" for record in records):
-            graph = self._entity_subgraph(
-                await self._load_branch_graph(project_id, branch), entity_iri
-            )
+            if graph is None:
+                graph = await self._load_branch_graph(project_id, branch)
+            graph = self._entity_subgraph(graph, entity_iri)
         else:
             graph = Graph()
         return languages, labels, records, graph
+
+    async def _load_labels(
+        self, project_id: UUID, branch: str, entity_iri: str | None = None
+    ) -> tuple[list[LabelValue], Graph | None]:
+        """Read labels from the index, or from the branch when the index is behind it.
+
+        Returns the parsed graph too when it had to load one.
+        """
+        if self._db is None or self._git is None:
+            raise RuntimeError("coverage service I/O dependencies are not configured")
+        indexed = IndexedOntologyService(get_ontology_service(), self._db, self._git)
+        if not await indexed.index_shows_head(project_id, branch):
+            try:
+                graph = await self._load_branch_graph(project_id, branch)
+            except (FileNotFoundError, KeyError, ValueError):
+                # No such branch or file: the index's rows, if any, are all there is.
+                logger.info("No ontology to read for project %s branch %s", project_id, branch)
+            else:
+                rows = await asyncio.to_thread(labels_in_graph, graph, entity_iri)
+                return [LabelValue(*row) for row in rows], graph
+        query = (
+            select(
+                IndexedEntity.iri, IndexedLabel.property_iri, IndexedLabel.lang, IndexedLabel.value
+            )
+            .join(IndexedLabel, IndexedLabel.entity_id == IndexedEntity.id)
+            .where(IndexedEntity.project_id == project_id, IndexedEntity.branch == branch)
+        )
+        if entity_iri is not None:
+            query = query.where(IndexedEntity.iri == entity_iri)
+        return [LabelValue(*row) for row in (await self._db.execute(query)).all()], None
 
     async def _load_languages(self, project_id: UUID) -> list[str]:
         if self._db is None:

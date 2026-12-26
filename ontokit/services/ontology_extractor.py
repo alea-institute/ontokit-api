@@ -11,6 +11,8 @@ from rdflib.compare import to_canonical_graph
 from rdflib.namespace import DC, DCTERMS, OWL, RDF, RDFS
 from rdflib.term import Node
 
+from ontokit.core.rdf_serialization import serialize_graph
+
 
 def _read_graph(content: bytes, rdf_format: str) -> Graph:
     """Parse an ontology file, with the statements of every graph it holds."""
@@ -334,10 +336,7 @@ class OntologyMetadataExtractor:
         base_iri = self._find_ontology_iri(output_graph)
 
         # Serialize to Turtle (canonical format)
-        normalized_raw = output_graph.serialize(format="turtle", base=base_iri)
-        normalized: bytes = (
-            normalized_raw.encode("utf-8") if isinstance(normalized_raw, str) else normalized_raw
-        )
+        normalized = serialize_graph(output_graph, base=base_iri).encode("utf-8")
 
         # Parse the normalized output to get actual prefixes used
         normalized_graph = Graph()
@@ -741,10 +740,7 @@ class OntologyMetadataUpdater:
                 changes.append("Description (dc:description): added")
 
         # Serialize to Turtle (canonical format), preserving @base directive
-        updated_raw = graph.serialize(format="turtle", base=str(ontology_iri))
-        updated_content: bytes = (
-            updated_raw.encode("utf-8") if isinstance(updated_raw, str) else updated_raw
-        )
+        updated_content = serialize_graph(graph, base=str(ontology_iri)).encode("utf-8")
 
         return updated_content, changes
 

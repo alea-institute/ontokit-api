@@ -65,7 +65,7 @@ async def test_valid01_parent_required_rejects_no_parent():
     svc, _ = _make_service()
     entity = _entity(parent_iris=[])
 
-    with patch.object(svc._index, "get_ancestor_path", new=AsyncMock(return_value=[])):
+    with patch.object(svc._index, "get_ancestor_iris", new=AsyncMock(return_value=[])):
         errors = await svc.validate_entity(PROJECT_ID, BRANCH, entity, PROJECT_NS)
 
     codes = [e.code for e in errors]
@@ -78,7 +78,7 @@ async def test_valid01_parent_required_accepts_with_parent():
     svc, _ = _make_service()
     entity = _entity(parent_iris=["http://example.org/ontology#ParentClass"])
 
-    with patch.object(svc._index, "get_ancestor_path", new=AsyncMock(return_value=[])):
+    with patch.object(svc._index, "get_ancestor_iris", new=AsyncMock(return_value=[])):
         errors = await svc.validate_entity(PROJECT_ID, BRANCH, entity, PROJECT_NS)
 
     codes = [e.code for e in errors]
@@ -96,7 +96,7 @@ async def test_valid02_english_label_rejects_missing():
     svc, _ = _make_service()
     entity = _entity(labels=[{"lang": "fr", "value": "Chose"}])
 
-    with patch.object(svc._index, "get_ancestor_path", new=AsyncMock(return_value=[])):
+    with patch.object(svc._index, "get_ancestor_iris", new=AsyncMock(return_value=[])):
         errors = await svc.validate_entity(PROJECT_ID, BRANCH, entity, PROJECT_NS)
 
     codes = [e.code for e in errors]
@@ -109,7 +109,7 @@ async def test_valid02_english_label_accepts_en():
     svc, _ = _make_service()
     entity = _entity(labels=[{"lang": "en", "value": "Thing"}])
 
-    with patch.object(svc._index, "get_ancestor_path", new=AsyncMock(return_value=[])):
+    with patch.object(svc._index, "get_ancestor_iris", new=AsyncMock(return_value=[])):
         errors = await svc.validate_entity(PROJECT_ID, BRANCH, entity, PROJECT_NS)
 
     codes = [e.code for e in errors]
@@ -122,7 +122,7 @@ async def test_valid02_english_label_accepts_empty_lang():
     svc, _ = _make_service()
     entity = _entity(labels=[{"lang": "", "value": "Untagged Label"}])
 
-    with patch.object(svc._index, "get_ancestor_path", new=AsyncMock(return_value=[])):
+    with patch.object(svc._index, "get_ancestor_iris", new=AsyncMock(return_value=[])):
         errors = await svc.validate_entity(PROJECT_ID, BRANCH, entity, PROJECT_NS)
 
     codes = [e.code for e in errors]
@@ -142,16 +142,13 @@ async def test_valid03_cycle_detection_blocks_cycle():
     parent_iri = "http://example.org/ontology#ParentClass"
     entity = _entity(iri=entity_iri, parent_iris=[parent_iri])
 
-    # ancestor path of proposed parent contains the entity IRI → cycle
-    ancestor_path = [
-        {"iri": "http://example.org/ontology#RootClass"},
-        {"iri": entity_iri},
-    ]
+    # ancestors of the proposed parent contain the entity IRI → cycle
+    ancestor_iris = ["http://example.org/ontology#RootClass", entity_iri]
 
     with patch.object(
         svc._index,
-        "get_ancestor_path",
-        new=AsyncMock(return_value=ancestor_path),
+        "get_ancestor_iris",
+        new=AsyncMock(return_value=ancestor_iris),
     ):
         errors = await svc.validate_entity(PROJECT_ID, BRANCH, entity, PROJECT_NS)
 
@@ -167,15 +164,13 @@ async def test_valid03_cycle_detection_passes_no_cycle():
     parent_iri = "http://example.org/ontology#ParentClass"
     entity = _entity(iri=entity_iri, parent_iris=[parent_iri])
 
-    # ancestor path of proposed parent does NOT contain entity_iri
-    ancestor_path = [
-        {"iri": "http://example.org/ontology#RootClass"},
-    ]
+    # ancestors of the proposed parent do NOT contain entity_iri
+    ancestor_iris = ["http://example.org/ontology#RootClass"]
 
     with patch.object(
         svc._index,
-        "get_ancestor_path",
-        new=AsyncMock(return_value=ancestor_path),
+        "get_ancestor_iris",
+        new=AsyncMock(return_value=ancestor_iris),
     ):
         errors = await svc.validate_entity(PROJECT_ID, BRANCH, entity, PROJECT_NS)
 
@@ -194,7 +189,7 @@ async def test_valid04_namespace_rejects_foreign():
     svc, _ = _make_service()
     entity = _entity(iri="http://foreign.org/ontology#SomeClass")
 
-    with patch.object(svc._index, "get_ancestor_path", new=AsyncMock(return_value=[])):
+    with patch.object(svc._index, "get_ancestor_iris", new=AsyncMock(return_value=[])):
         errors = await svc.validate_entity(
             PROJECT_ID, BRANCH, entity, "http://example.org/ontology#"
         )
@@ -209,7 +204,7 @@ async def test_valid04_namespace_accepts_owned():
     svc, _ = _make_service()
     entity = _entity(iri="http://example.org/ontology#OwnedClass")
 
-    with patch.object(svc._index, "get_ancestor_path", new=AsyncMock(return_value=[])):
+    with patch.object(svc._index, "get_ancestor_iris", new=AsyncMock(return_value=[])):
         errors = await svc.validate_entity(
             PROJECT_ID, BRANCH, entity, "http://example.org/ontology#"
         )
@@ -234,7 +229,7 @@ async def test_valid05_returns_structured_errors():
         iri="http://example.org/ontology#NewClass",
     )
 
-    with patch.object(svc._index, "get_ancestor_path", new=AsyncMock(return_value=[])):
+    with patch.object(svc._index, "get_ancestor_iris", new=AsyncMock(return_value=[])):
         errors = await svc.validate_entity(PROJECT_ID, BRANCH, entity, PROJECT_NS)
 
     assert len(errors) >= 2, f"Expected at least 2 errors, got {len(errors)}"

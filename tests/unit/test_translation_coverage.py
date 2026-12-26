@@ -18,6 +18,7 @@ from rdflib.namespace import SKOS
 from ontokit.api.routes.translation import get_translation_coverage
 from ontokit.core.auth import CurrentUser
 from ontokit.models.translation import TranslationRecord, hash_literal_value
+from ontokit.services import translation_coverage
 from ontokit.services.translation_annotations import (
     TranslationAnnotation,
     annotate,
@@ -28,6 +29,16 @@ from ontokit.services.translation_coverage import LabelValue, TranslationCoverag
 PROJECT_ID = uuid.UUID("12345678-1234-5678-1234-567812345678")
 EX = Namespace("https://example.org/")
 CREATED = datetime(2026, 8, 9, 12, tzinfo=UTC)
+
+
+@pytest.fixture(autouse=True)
+def current_index(monkeypatch: pytest.MonkeyPatch) -> None:
+    """These tests script the statements that follow once the index shows the branch head."""
+    monkeypatch.setattr(
+        translation_coverage.IndexedOntologyService,
+        "index_shows_head",
+        AsyncMock(return_value=True),
+    )
 
 
 def _record(

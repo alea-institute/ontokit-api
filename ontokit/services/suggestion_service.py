@@ -35,7 +35,7 @@ from ontokit.git import GitRepositoryService, get_git_service
 from ontokit.models.embedding import EmbeddingJob
 from ontokit.models.project import Project, ProjectMember, get_git_ontology_path
 from ontokit.models.pull_request import PRStatus, PullRequest, ReviewStatus
-from ontokit.models.suggestion_outcome import SuggestionOutcomeType
+from ontokit.models.suggestion_outcome import SuggestionOutcome, SuggestionOutcomeType
 from ontokit.models.suggestion_session import SuggestionSession, SuggestionSessionStatus
 from ontokit.schemas.anonymous_suggestion import (
     AnonymousSessionCreateResponse,
@@ -73,6 +73,8 @@ from ontokit.services.pull_request_service import (
     GITHUB_ACTOR,
     PullRequestService,
     get_pull_request_service,
+    is_github_actor,
+    merged_by_github,
 )
 from ontokit.services.rdf_utils import get_entity_type
 from ontokit.services.trust_rate_limiter import (
@@ -302,12 +304,6 @@ _UNRESOLVED_STATUSES = (
 )
 
 
-def _is_github_actor(merged_by: str | None) -> bool:
-    return (
-        merged_by is None or merged_by == GITHUB_ACTOR or merged_by.startswith(f"{GITHUB_ACTOR}:")
-    )
-
-
 def _merged_outside_ontokit() -> ColumnElement[bool]:
     """Match pull requests that GitHub merged, or may have merged without telling us.
 
@@ -317,11 +313,7 @@ def _merged_outside_ontokit() -> ColumnElement[bool]:
         PullRequest.status == PRStatus.OPEN.value,
         and_(
             PullRequest.status == PRStatus.MERGED.value,
-            or_(
-                PullRequest.merged_by.is_(None),
-                PullRequest.merged_by == GITHUB_ACTOR,
-                PullRequest.merged_by.like(f"{GITHUB_ACTOR}:%"),
-            ),
+            or_(PullRequest.merged_by.is_(None), merged_by_github()),
         ),
     )
 
@@ -737,6 +729,22 @@ class SuggestionService:
 
     # --- Public methods ---
 
+    def _create_suggestion_branch(self, project: Project, branch: str) -> None:
+        try:
+            self.git_service.create_branch(project.id, branch)
+        except Exception as e:
+            if not project.source_file_path:
+                # Nothing to branch from until someone adds an ontology.
+                raise HTTPException(
+                    status_code=status.HTTP_400_BAD_REQUEST,
+                    detail="Project does not have an ontology file",
+                ) from e
+            logger.error(f"Failed to create suggestion branch: {e}")
+            raise HTTPException(
+                status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+                detail="Failed to create suggestion branch",
+            ) from e
+
     async def create_session(
         self, project_id: UUID, user: CurrentUser
     ) -> SuggestionSessionResponse:
@@ -771,14 +779,7 @@ class SuggestionService:
         beacon_token = create_beacon_token(session_id)
 
         # Create the git branch
-        try:
-            self.git_service.create_branch(project_id, branch)
-        except Exception as e:
-            logger.error(f"Failed to create suggestion branch: {e}")
-            raise HTTPException(
-                status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-                detail="Failed to create suggestion branch",
-            ) from e
+        self._create_suggestion_branch(project, branch)
 
         # Create the database record
         db_session = SuggestionSession(
@@ -2062,16 +2063,24 @@ class SuggestionService:
             outcome_actor_name,
         )
         if session.user_id != user.id:
+            pr_title = await self.db.scalar(
+                select(PullRequest.title).where(PullRequest.id == session.pr_id)
+            )
             await self._notify_decision(
-                project, session, "approved", "Your suggestion was approved"
+                project,
+                session,
+                "approved",
+                "Your suggestion was approved and merged",
+                f"PR #{session.pr_number}: {pr_title}",
             )
 
     async def finish_merged_suggestion(
         self, project: Project, pull_request_id: UUID, user: CurrentUser
-    ) -> None:
+    ) -> bool:
         """Resolve the suggestion behind a pull request merged from its own page.
 
-        The caller holds the branch lock and commits this with the merge.
+        Returns whether there was one to resolve, and so whether its contributor has
+        been told. The caller holds the branch lock and commits this with the merge.
         """
         session = await self.db.scalar(
             select(SuggestionSession)
@@ -2083,6 +2092,19 @@ class SuggestionService:
         )
         if session is not None:
             await self._mark_merged(project, session, user)
+        return session is not None
+
+    async def has_unresolved_session(self, pull_request_id: UUID) -> bool:
+        """Tell whether a suggestion behind this pull request still waits for a decision."""
+        found = await self.db.scalar(
+            select(SuggestionSession.id)
+            .where(
+                SuggestionSession.pr_id == pull_request_id,
+                SuggestionSession.status.in_(_UNRESOLVED_STATUSES),
+            )
+            .limit(1)
+        )
+        return found is not None
 
     async def finish_github_merge(self, project_id: UUID, pull_request: PullRequest) -> bool:
         """Resolve the suggestion behind a pull request that GitHub merged.
@@ -2138,15 +2160,15 @@ class SuggestionService:
     ) -> bool:
         """Reopen a pull request that only GitHub merged, so an approval can merge it here."""
         project_id = session.project_id
-        if not _is_github_actor(pull_request.merged_by) or self._work_landed(
-            project_id, pull_request
-        ):
+        if not (
+            pull_request.merged_by is None or is_github_actor(pull_request.merged_by)
+        ) or self._work_landed(project_id, pull_request):
             return False
         async with self._deciding(session, "approve"):
             await self.db.refresh(pull_request)
             unlanded = (
                 pull_request.status == PRStatus.MERGED.value
-                and _is_github_actor(pull_request.merged_by)
+                and (pull_request.merged_by is None or is_github_actor(pull_request.merged_by))
                 and not self._work_landed(project_id, pull_request)
             )
             if unlanded:
@@ -2181,6 +2203,78 @@ class SuggestionService:
         # the landing, unless the branch has gained edits that GitHub never saw.
         merge = pull_request.merge_commit_hash
         return bool(merge and head == pull_request.head_commit_hash and target_contains(merge))
+
+    async def settle_closed_pull_request(
+        self, project_id: UUID, pull_request_id: UUID, user: CurrentUser
+    ) -> None:
+        """Resolve the suggestion behind a pull request that someone closed.
+
+        A reviewer's close dismisses it. The contributor's own close withdraws it,
+        which is no reviewer's decision, so it leaves no outcome. The caller holds the
+        branch lock and commits this with the close.
+        """
+        session = await self.db.scalar(
+            select(SuggestionSession)
+            .where(
+                SuggestionSession.pr_id == pull_request_id,
+                SuggestionSession.status.in_(_UNRESOLVED_STATUSES),
+            )
+            .execution_options(populate_existing=True)
+        )
+        if session is None:
+            return
+        session.status = SuggestionSessionStatus.DISCARDED.value
+        session.last_activity = datetime.now(UTC)
+        self._halt_auto_accept(session)
+        if user.id == session.user_id:
+            return
+        session.reviewer_id = user.id
+        session.reviewer_name = user.name
+        session.reviewer_email = user.email
+        session.reviewed_at = datetime.now(UTC)
+        await self._record_terminal_outcome(
+            await self._get_project(project_id),
+            session,
+            SuggestionOutcomeType.DISMISSED,
+            user.id,
+            user.name,
+        )
+
+    async def restore_reopened_suggestion(self, pull_request_id: UUID) -> None:
+        """Bring back the refused or withdrawn suggestion behind a reopened pull request.
+
+        The caller holds the branch lock and commits this with the reopen.
+        """
+        session = await self.db.scalar(
+            select(SuggestionSession)
+            .where(
+                SuggestionSession.pr_id == pull_request_id,
+                SuggestionSession.status.in_(
+                    (
+                        SuggestionSessionStatus.DISCARDED.value,
+                        SuggestionSessionStatus.REJECTED.value,
+                    )
+                ),
+            )
+            .execution_options(populate_existing=True)
+        )
+        if session is None:
+            return
+        # The log keeps the earlier decision. Only its link goes, as when a session is
+        # deleted, because one suggestion may link to one outcome.
+        await self.db.execute(
+            update(SuggestionOutcome)
+            .where(SuggestionOutcome.session_id == session.id)
+            .values(session_id=None)
+        )
+        session.last_activity = datetime.now(UTC)
+        # A resubmission clears the feedback, so what remains is still unanswered.
+        if session.reviewer_feedback:
+            session.status = SuggestionSessionStatus.CHANGES_REQUESTED.value
+            return
+        session.status = SuggestionSessionStatus.SUBMITTED.value
+        session.reviewer_id = session.reviewer_name = session.reviewer_email = None
+        session.reviewed_at = None
 
     async def dismiss(
         self, project_id: UUID, session_id: str, user: CurrentUser, note: str | None = None
@@ -2685,14 +2779,7 @@ class SuggestionService:
         anon_user_id = f"anonymous-{secrets.token_hex(6)}"
 
         # Create the git branch
-        try:
-            self.git_service.create_branch(project_id, branch)
-        except Exception as e:
-            logger.error(f"Failed to create anonymous suggestion branch: {e}")
-            raise HTTPException(
-                status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-                detail="Failed to create suggestion branch",
-            ) from e
+        self._create_suggestion_branch(project, branch)
 
         # Create the database record
         db_session = SuggestionSession(

@@ -5,6 +5,7 @@ import json
 import logging
 from collections import deque
 from datetime import UTC, datetime, timedelta
+from functools import partial
 from typing import Any, TypedDict, cast
 from uuid import UUID
 
@@ -236,6 +237,7 @@ class ChangeHistoryReconciler:
                     break
                 baseline = baseline.parents[0] if baseline.parent_ids else None
 
+            depths = await asyncio.to_thread(_first_parent_depths, repository.repo, head)
             recorder = ChangeEventService(self._db)
             skips = ChangeEventSkips()
             resolve_origin = AIOriginService(self._db).resolve
@@ -282,6 +284,7 @@ class ChangeHistoryReconciler:
                             default_origin=origin,
                             auto_commit=False,
                             skips=skips,
+                            is_later_commit=partial(_is_later, repository.repo, depths, commit),
                         )
                         result["recorded"] += len(events)
                     else:
@@ -379,6 +382,32 @@ class ChangeHistoryReconciler:
             origin = ChangeOrigin.HUMAN if normalization is None else ChangeOrigin.SYSTEM
             return mapped_id, event_display_name(author.name), origin
         return system
+
+
+def _first_parent_depths(repo: pygit2.Repository, head: pygit2.Commit) -> dict[str, int]:
+    """Number the branch's own commits, newest first."""
+    walk = repo.walk(head.id, pygit2.enums.SortMode.TOPOLOGICAL)
+    walk.simplify_first_parent()
+    return {str(commit.id): depth for depth, commit in enumerate(walk)}
+
+
+def _is_later(
+    repo: pygit2.Repository, depths: dict[str, int], commit: pygit2.Commit, other_hash: str
+) -> bool | None:
+    """Tell whether ``other_hash`` came after ``commit``, or None when neither contains the other.
+
+    ``depths`` answers for the branch's own commits. Asking git about each pair
+    walks the history again every time, while the caller holds the branch lock.
+    """
+    depth, other_depth = depths.get(str(commit.id)), depths.get(other_hash)
+    if depth is not None and other_depth is not None:
+        return other_depth < depth
+    other = repo.get(other_hash)
+    if not isinstance(other, pygit2.Commit):
+        return None
+    if repo.descendant_of(other.id, commit.id):
+        return True
+    return False if repo.descendant_of(commit.id, other.id) else None
 
 
 def _select_history(

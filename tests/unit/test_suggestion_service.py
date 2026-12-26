@@ -2622,8 +2622,9 @@ class TestCreateSessionEdgeCases:
         mock_db: AsyncMock,
         mock_git: MagicMock,
     ) -> None:
-        """Raises 500 when git branch creation fails."""
+        """Raises 500 when git branch creation fails although there is an ontology."""
         project = _make_project()
+        project.source_file_path = "projects/ontology.ttl"
 
         mock_project_result = MagicMock()
         mock_project_result.scalar_one_or_none.return_value = project
@@ -3242,7 +3243,9 @@ async def test_editor_approve_merges_deletes_branch_and_notifies(
         author_email=noreply_alias(ctx.reviewer.id, ctx.reviewer.name),
     )
     assert service.git_service.merge_branch.call_args.kwargs["author_email"] != ctx.reviewer.email
-    service.git_service.delete_branch.assert_called_once_with(PROJECT_ID, ctx.session.branch)
+    service.git_service.delete_branch.assert_called_once_with(
+        PROJECT_ID, ctx.session.branch, force=True
+    )
     decisions = [
         call.kwargs
         for call in ctx.notifications.create_notification.await_args_list

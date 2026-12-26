@@ -127,6 +127,9 @@ class _Ontology:
     def is_loaded(self, project_id: Any, branch: str) -> bool:
         return (project_id, branch) in self.loaded
 
+    def graph_at(self, *_args: Any) -> None:
+        """This stand-in tracks no revisions, so nothing is known to be current."""
+
     async def load_from_git(self, project_id: Any, branch: str, *_args: Any) -> Any:
         from rdflib import Graph
 
