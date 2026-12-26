@@ -28,7 +28,6 @@ No migrations, dependencies, or settings change.
 - **Concurrent edits.** Parallel source saves, merges, closes, branch deletions, and branch creations lost no edit and left no half-finished state.
 - **Job retries and cancellation.** The index, lint, normalization, consistency, and duplicate jobs were each cancelled at ten different moments and then run again. Every one recorded its failure or finished in time, and every second run gave the full result. The normalization had nothing to change, so a cancel in the middle of its commit is not covered. The embedding and translation jobs were only read.
 - **Circular hierarchies.** #263, now on `dev`, visits each class once.
-
 - **Syncs that overlap, fail, or stop.** With #309, 480 rounds of four syncs of one project, with saves in between and with failures and cancellations in most, never ran two transfers at once and lost no commit. A worker process killed during a sync, 40 times, left nothing that stopped the next one.
 
 ## Known and left alone
