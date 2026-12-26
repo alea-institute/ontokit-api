@@ -3,12 +3,29 @@
 from dataclasses import dataclass
 from pathlib import Path
 
-from rdflib import Graph, Literal, Namespace, URIRef
+from rdflib import Dataset, Graph, Literal, Namespace, URIRef
 from rdflib.compare import to_canonical_graph
 from rdflib.namespace import DC, DCTERMS, OWL, RDF, RDFS
 from rdflib.term import Node
 
 from ontokit.core.rdf_serialization import serialize_graph
+
+
+def _read_graph(content: bytes, rdf_format: str) -> Graph:
+    """Parse an ontology file, with the statements of every graph it holds."""
+    graph = Graph()
+    if rdf_format != "json-ld":
+        graph.parse(data=content, format=rdf_format)
+        return graph
+
+    # JSON-LD can name its graphs. A plain Graph drops those statements without a word.
+    dataset = Dataset()
+    dataset.parse(data=content, format=rdf_format)
+    for prefix, namespace in dataset.namespaces():
+        graph.bind(prefix, namespace)
+    for s, p, o, _ in dataset.quads():
+        graph.add((s, p, o))
+    return graph
 
 
 @dataclass
@@ -144,8 +161,7 @@ class OntologyMetadataExtractor:
             raise UnsupportedFormatError(f"Could not determine format for: {extension}")
 
         try:
-            graph = Graph()
-            graph.parse(data=content, format=rdf_format)
+            graph = _read_graph(content, rdf_format)
         except Exception as e:
             raise OntologyParseError(f"Failed to parse ontology: {e}") from e
 
@@ -207,8 +223,7 @@ class OntologyMetadataExtractor:
         original_format_name = format_names.get(rdf_format, rdf_format)
 
         try:
-            graph = Graph()
-            graph.parse(data=content, format=rdf_format)
+            graph = _read_graph(content, rdf_format)
         except Exception as e:
             raise OntologyParseError(f"Failed to parse ontology: {e}") from e
 
@@ -593,8 +608,7 @@ class OntologyMetadataUpdater:
 
         # Parse the graph
         try:
-            graph = Graph()
-            graph.parse(data=content, format=rdf_format)
+            graph = _read_graph(content, rdf_format)
         except Exception as e:
             raise OntologyParseError(f"Failed to parse ontology: {e}") from e
 
