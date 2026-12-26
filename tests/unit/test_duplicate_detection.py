@@ -46,10 +46,13 @@ def _mock_db(
             result.fetchall.return_value = entities
             return result
 
-        # Subsequent calls: per-entity similar labels lookup
-        if params and "label" in params:
-            label = params["label"]
-            matches = similar_map.get(label, [])
+        # Subsequent calls: similar labels for a batch of entities
+        if params and "labels" in params:
+            matches = [
+                _row(source_id=source_id, **vars(match))
+                for source_id, label in zip(params["entity_ids"], params["labels"], strict=True)
+                for match in similar_map.get(label, [])
+            ]
             result = MagicMock()
             # Make result iterable (for `for match in similar:`)
             result.__iter__ = lambda self: iter(matches)  # noqa: ARG005
