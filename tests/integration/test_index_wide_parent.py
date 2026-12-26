@@ -79,6 +79,43 @@ async def test_every_class_comes_with_its_label(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("listing", ["roots", "children"])
+async def test_a_wide_listing_stays_fast_on_a_plan_made_without_its_size(
+    real_db_session: AsyncSession, project_id: UUID, listing: str
+) -> None:
+    """After five runs on one connection, PostgreSQL may keep one plan for every class.
+
+    That plan expects the few children of an ordinary class.
+    """
+    db = real_db_session
+    if listing == "children":
+        await _put_all_under_the_parent(db, project_id)
+    await db.execute(
+        text(
+            "INSERT INTO indexed_hierarchy (project_id, branch, child_iri, parent_iri) "
+            "SELECT CAST(:pid AS uuid), 'main', 'http://example.test/below/' || i, "
+            ":iri || (i / 8 + 1) FROM generate_series(0, 29999) i"
+        ),
+        {"pid": project_id, "iri": IRI},
+    )
+    await db.commit()
+    for table in ("indexed_entities", "indexed_labels", "indexed_hierarchy"):
+        await db.execute(text(f"ANALYZE {table}"))  # As the index job does.
+    await db.execute(text("SET LOCAL plan_cache_mode = force_generic_plan"))
+    await db.execute(text("SET LOCAL statement_timeout = '10s'"))
+
+    index = OntologyIndexService(db)
+    if listing == "roots":
+        nodes = await index.get_root_classes(project_id, "main")
+    else:
+        nodes = await index.get_class_children(project_id, "main", PARENT)
+
+    assert len(nodes) == CHILDREN
+    counts = {node["iri"]: node["child_count"] for node in nodes if node["child_count"]}
+    assert counts == {f"{IRI}{i}": 8 for i in range(1, 3_751)}
+
+
+@pytest.mark.asyncio
 async def test_child_counts_of_a_wide_parent_come_in_one_pass(
     real_db_session: AsyncSession, project_id: UUID
 ) -> None:
