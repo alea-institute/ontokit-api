@@ -177,7 +177,14 @@ def _validate_embedding_dimensions(embedding: list[float], *, expected: int) -> 
 
 
 def _distance_operands(dimensions: int) -> tuple[str, str]:
-    """Return SQL operands matching an installed partial HNSW expression index."""
+    """Return SQL operands matching an installed partial HNSW expression index.
+
+    Searches order by the distance ``+ 0``, not by the distance itself, to keep
+    PostgreSQL off that index. It covers every project and branch, and returns about 40
+    neighbours before the filters apply, so a search could lose all of its own matches.
+    Comparing each vector of the project instead is exact. Do not order by ``score
+    DESC``: an all-zero vector scores NaN, which PostgreSQL would then sort first.
+    """
     if dimensions in _HNSW_VECTOR_DIMENSIONS:
         return (
             f"embedding::vector({dimensions})",
@@ -992,7 +999,7 @@ class EmbeddingService:
                        1 - ({column_operand} <=> {query_operand}) AS score
                 FROM entity_embeddings
                 WHERE project_id = :pid AND branch = :br AND dimensions = :dimensions
-                ORDER BY {column_operand} <=> {query_operand}
+                ORDER BY ({column_operand} <=> {query_operand}) + 0
                 LIMIT :lim
             """
         )  # nosec B608
@@ -1095,7 +1102,7 @@ class EmbeddingService:
                   AND dimensions = :dimensions
                   AND (1 - ({column_operand} <=> {query_operand})) >= :threshold
                   {exclusions}
-                ORDER BY {column_operand} <=> {query_operand}
+                ORDER BY ({column_operand} <=> {query_operand}) + 0
                 LIMIT :lim
             """
         )  # nosec B608
@@ -1148,7 +1155,7 @@ class EmbeddingService:
                 FROM entity_embeddings
                 WHERE project_id = :pid AND branch = :br
                   AND dimensions = :dimensions AND entity_iri != :self_iri
-                ORDER BY {column_operand} <=> {query_operand}
+                ORDER BY ({column_operand} <=> {query_operand}) + 0
                 LIMIT :lim
             """
         )  # nosec B608
