@@ -831,6 +831,9 @@ async def sweep_open_prs(
             logger.exception(
                 "PR Party sweep failed for %s#%s: %s", item.repo_full_name, item.number, exc
             )
+            # The rollback expired every row loaded above, and the rest of the sweep
+            # reads them.
+            known = await _load_known_prs(db)
 
     if result.discovery_complete:
         _reconcile_missing(known, items=items, moment=moment, result=result)
